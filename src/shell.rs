@@ -487,7 +487,7 @@ impl Shell {
                 "    margin: 0; padding: 2px 12px; }}\n",
                 "#mainnb tab #tab-head.active-tab {{ background: #ffffff; }}\n",
                 "#mainnb tab label {{ color: #444; font-size: 13px; }}\n",
-                "#mainnb tab:checked label {{ color: #222; font-weight: bold; }}\n",
+                "#mainnb tab:checked label {{ color: #1a73e8; font-weight: bold; }}\n",
                 "#mainnb tab button {{ opacity: 0.0; min-width: 18px; min-height: 18px;\n",
                 "    padding: 0 2px; font-size: 12px; }}\n",
                 "#mainnb tab:hover button {{ opacity: 1.0; }}\n",

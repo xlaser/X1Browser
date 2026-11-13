@@ -641,6 +641,13 @@ impl Shell {
                 // ② 不在 action 按钮区（两侧控件的屏幕 x 范围）
                 // ③ 不在 tab 卡上（hit.is_none）
                 if e.event_type() == gdk::EventType::DoubleButtonPress && hit.is_none() {
+                    // 条件④：scrollable（tab 溢出滚动）时禁用——滚动箭头是
+                    // GTK3 notebook 内部直接绘制的（非子 widget），allocation
+                    // 与事件 window 均无法区分，快速连点箭头必误触；溢出时
+                    // 空白本就稀少，一刀切最可靠
+                    if nb.is_scrollable() {
+                        return glib::Propagation::Proceed;
+                    }
                     let Some((rx, ry)) = e.root_coords() else {
                         return glib::Propagation::Proceed;
                     };

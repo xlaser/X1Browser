@@ -390,6 +390,35 @@ impl Shell {
         notebook.set_action_widget(&drag_handle, gtk::PackType::Start);
         drag_handle.show_all();
 
+        // tab 左右切换按钮（紧邻"+"伪 tab：End 区首位）。内置滚动箭头
+        // 无法移动（GTK 内部绘制），此处自建一对集中放置，免大范围移动
+        // 鼠标；点击 = 上一个/下一个标签（环绕，视口自动跟随滚动）
+        let prev_btn = gtk::Button::with_label("◀");
+        prev_btn.set_relief(gtk::ReliefStyle::None);
+        prev_btn.set_tooltip_text(Some("上一个标签"));
+        {
+            let nb2 = notebook.clone();
+            prev_btn.connect_clicked(move |_| {
+                let n = nb2.n_pages() as i32 - 1; // 末位是伪"+"，不参与
+                if n > 1 {
+                    let cur = nb2.current_page().unwrap_or(0) as i32;
+                    nb2.set_current_page(Some(((cur + n - 1) % n) as u32));
+                }
+            });
+        }
+        let next_btn = gtk::Button::with_label("▶");
+        next_btn.set_relief(gtk::ReliefStyle::None);
+        next_btn.set_tooltip_text(Some("下一个标签"));
+        {
+            let nb2 = notebook.clone();
+            next_btn.connect_clicked(move |_| {
+                let n = nb2.n_pages() as i32 - 1;
+                if n > 1 {
+                    let cur = nb2.current_page().unwrap_or(0) as i32;
+                    nb2.set_current_page(Some(((cur + 1) % n) as u32));
+                }
+            });
+        }
         // 标签列表（标签过多被压缩/排不下时的快速入口）与窗口控制钮。
         // 注：新建"+" = tab 流末尾的伪标签页（见 fake_page），不在此处
         let list_btn = gtk::Button::with_label("▾");
@@ -424,6 +453,8 @@ impl Shell {
             });
         }
         let end_actions = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        end_actions.pack_start(&prev_btn, false, false, 0);
+        end_actions.pack_start(&next_btn, false, false, 0);
         end_actions.pack_start(&list_btn, false, false, 0);
         // Chrome 式分组：标签列表与窗口控制（— □ ✕）间竖分隔
         let ctl_sep = gtk::Separator::new(gtk::Orientation::Vertical);
@@ -491,6 +522,9 @@ impl Shell {
                 "#mainnb tab button {{ opacity: 0.0; min-width: 18px; min-height: 18px;\n",
                 "    padding: 0 2px; font-size: 12px; }}\n",
                 "#mainnb tab:hover button {{ opacity: 1.0; }}\n",
+                /* 关闭钮 hover：蓝底白图标（近圆），与灰底明显区分 */
+                "#mainnb tab button:hover {{ background: #1a73e8; color: #ffffff;\n",
+                "    border-radius: 9px; }}\n",
                 /* 伪+：常显（tab button 默认 hover 才现，+必须始终可见）*/
                 "#mainnb tab button#fake-tab {{ opacity: 1.0; font-size: 16px;\n",
                 "    font-weight: bold; color: #5f6368; min-width: 26px; min-height: 22px;\n",

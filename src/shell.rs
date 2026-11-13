@@ -852,13 +852,20 @@ impl Shell {
         if n == 0 {
             return;
         }
-        // 可用宽度 = notebook 分配宽 - action 区/伪+/边距 ≈ 280px
-        let total = self.notebook.allocated_width();
+        // 基准用**窗口**宽度（notebook 会被 tab request 顶宽，用它判定会
+        // 死锁在"已撑宽"状态）；action 区/伪+/边距 ≈ 280px
+        let total = self.window.allocated_width();
         let avail = if total > 300 { total - 280 } else { maxw };
         // 关键语义：能装下 max 就全用 max（绝不提前收缩）；
         // 装不下才均分收缩，且不低于 minw
         let fits = (n * maxw) <= avail;
         let target = if fits { maxw } else { (avail / n).clamp(minw, maxw) };
+        // 溢出预判：按 target 排满是否超过窗口可用空间（含余量防抖）。
+        // **先设 scrollable 再设 tab 宽度**：scrollable=true 时 tab 的
+        // size_request 不参与 notebook 自然宽度计算，从根上断开
+        // "tab request 顶宽窗口"的路径（顺序反了窗口会先被撑宽）
+        let overflow = n * target + 280 > total;
+        self.notebook.set_scrollable(overflow);
         let chars = ((target - 40) / 14).clamp(4, 40) as i32;
         for t in self.tabs.borrow().iter() {
             // 像素级钉宽：tab_label(page) 才是 tab 头 widget（t.head 存的
@@ -876,9 +883,6 @@ impl Shell {
                 t.label.set_text(&title);
             }
         }
-        // 溢出：均分已触底 minw 仍放不下 → 开滚动（▾ 列表另有兜底）
-        let overflow = target <= minw && (n * minw) > avail;
-        self.notebook.set_scrollable(overflow);
     }
 
     /// 对所有现有标签即时应用宽度设置（设置保存后调用，无需重启）

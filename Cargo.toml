@@ -1,0 +1,15 @@
+[package]
+name = "x1-browser"
+version = "0.1.0"
+edition = "2021"
+description = "极简 Chromium 内核浏览器（CEF 156 / Chromium 156），银河麒麟 V10 SP1 aarch64"
+
+[dependencies]
+cef = { path = "vendor/cef-rs/cef" }
+gtk = "0.18"
+gdkx11 = "0.18"
+glib = "0.18"
+
+[profile.release]
+opt-level = 2
+strip = true

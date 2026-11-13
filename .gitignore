@@ -1,0 +1,20 @@
+# 构建产物与运行时（由 make-dist.sh 重新组装）
+dist/
+
+# CEF 二进制与依赖（体积巨大，来源见 README）
+cef-downloads/
+sysroot/
+vendor/
+
+# 截图与调试产物
+*.png
+*.xwd
+*.log
+*.deb
+
+# 构建目录
+target/
+
+# 工具脚本缓存
+.mimosa/
+.zcode/

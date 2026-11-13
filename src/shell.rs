@@ -860,18 +860,42 @@ impl Shell {
             return;
         }
         // 基准用**窗口**宽度（notebook 会被 tab request 顶宽，用它判定会
-        // 死锁在"已撑宽"状态）；action 区/伪+/边距 ≈ 280px
+        // 死锁在"已撑宽"状态）。占位**实测**而非估算（估小临界区间会
+        // 误判"放得下"→ 顶宽窗口）：
         let total = self.window.allocated_width();
-        let avail = if total > 300 { total - 280 } else { maxw };
+        // ① action 区实际宽（⠿ + ▾│—□✕；布局前 fallback）
+        let mut chrome_w = 280i32;
+        let a_start = self.notebook.action_widget(gtk::PackType::Start);
+        let a_end = self.notebook.action_widget(gtk::PackType::End);
+        if let (Some(s), Some(e)) = (a_start.as_ref(), a_end.as_ref()) {
+            let (sw, ew) = (s.allocation().width(), e.allocation().width());
+            if sw > 0 || ew > 0 {
+                chrome_w = sw + ew + 16;
+            }
+        }
+        // ② 伪"+"tab 头实际宽
+        let fake = self.fake_page.borrow().clone();
+        if let Some(f) = fake {
+            if let Some(fw) = self.notebook.tab_label(&f) {
+                let w = fw.allocation().width();
+                if w > 0 {
+                    chrome_w += w + 4;
+                }
+            }
+        }
+        // ③ 每张 tab 的 CSS 左右 margin 各 1px + 防抖余量
+        let margin = 2;
+        let pad = 24;
+        let avail = if total > 300 { total - chrome_w } else { maxw };
         // 关键语义：能装下 max 就全用 max（绝不提前收缩）；
         // 装不下才均分收缩，且不低于 minw
         let fits = (n * maxw) <= avail;
         let target = if fits { maxw } else { (avail / n).clamp(minw, maxw) };
-        // 溢出预判：按 target 排满是否超过窗口可用空间（含余量防抖）。
+        // 溢出预判：按 target 排满（含 margin/chrome/pad）是否超窗宽。
         // **先设 scrollable 再设 tab 宽度**：scrollable=true 时 tab 的
         // size_request 不参与 notebook 自然宽度计算，从根上断开
         // "tab request 顶宽窗口"的路径（顺序反了窗口会先被撑宽）
-        let overflow = n * target + 280 > total;
+        let overflow = n * (target + margin) + chrome_w + pad > total;
         self.notebook.set_scrollable(overflow);
         let chars = ((target - 40) / 14).clamp(4, 40) as i32;
         for t in self.tabs.borrow().iter() {

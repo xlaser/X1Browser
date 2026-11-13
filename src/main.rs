@@ -143,6 +143,17 @@ fn main() {
     gtk::main();
 
     shutdown();
+
+    // CEF headless 已知退出竞态：shutdown 后 libc exit 的 atexit/ld.so
+    // fini 链中某回调为野指针（core 实测：exit→ld-linux→0x2d48 段错误，
+    // 伴随 SharedImage mailbox 清理错误）。_exit 直接终止跳过析构链。
+    // 数据安全：收藏/设置均即时 fs::write 落盘，缓存已随 shutdown 刷出。
+    extern "C" {
+        fn _exit(code: i32) -> !;
+    }
+    unsafe {
+        _exit(0);
+    }
 }
 
 /// /dev/shm 可用字节（statfs；失败返回 0 → 调用方降级磁盘）

@@ -522,8 +522,8 @@ impl Shell {
                 "#mainnb tab button {{ opacity: 0.0; min-width: 18px; min-height: 18px;\n",
                 "    padding: 0 2px; font-size: 12px; }}\n",
                 "#mainnb tab:hover button {{ opacity: 1.0; }}\n",
-                /* 关闭钮 hover：蓝底白图标（近圆），与灰底明显区分 */
-                "#mainnb tab button:hover {{ background: #1a73e8; color: #ffffff;\n",
+                /* 关闭钮 hover：浅蓝底黑图标（近圆），与灰底区分 */
+                "#mainnb tab button:hover {{ background: #8ab4f8; color: #202124;\n",
                 "    border-radius: 9px; }}\n",
                 /* 伪+：常显（tab button 默认 hover 才现，+必须始终可见）*/
                 "#mainnb tab button#fake-tab {{ opacity: 1.0; font-size: 16px;\n",

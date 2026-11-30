@@ -4,7 +4,7 @@
 #   LITE_LOG=1 ./run.sh         打开 CEF stderr 日志
 #   LITE_DEBUG=1 ./run.sh       开 CDP 调试端口 9223（默认关闭）
 set -euo pipefail
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"   # 项目根
 cd "$DIR/dist"
 
 # GTK 走 Wayland；CEF 用 headless ozone（OSR 离屏渲染，无 X 依赖，

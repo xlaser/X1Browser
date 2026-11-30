@@ -2,8 +2,8 @@
 dist/
 
 # CEF 二进制与依赖（体积巨大，来源见 README）
-cef-downloads/
-sysroot/
+cef/
+platform/linux/sysroot/
 vendor/
 
 # 截图与调试产物

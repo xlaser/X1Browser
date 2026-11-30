@@ -1,0 +1,7 @@
+[package]
+name = "lite-core"
+version = "0.1.0"
+edition = "2021"
+description = "X1Browser 平台无关核心：收藏/设置/URL/路径/缓存"
+
+[dependencies]

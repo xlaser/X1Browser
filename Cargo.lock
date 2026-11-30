@@ -994,8 +994,13 @@ dependencies = [
  "gdkx11",
  "glib",
  "gtk",
+ "lite-core",
  "url",
 ]
+
+[[package]]
+name = "lite-core"
+version = "0.1.0"
 
 [[package]]
 name = "litemap"

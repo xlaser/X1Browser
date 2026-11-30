@@ -1,22 +1,6 @@
-//! x1-browser — 极简 Chromium 内核浏览器
-//!
-//! 架构：GTK3 原生壳（标签栏/地址栏/工具栏） + CEF 156 (Chromium 156) 渲染。
-//! 单线程模型：GTK 主循环驱动，每 10ms 泵一次 CEF 消息循环，
-//! 所有 CEF 回调与 GTK 同线程，回调内可直接操作 UI。
-
-mod bookmarks;
-mod bridge;
-mod shell;
+//! Linux 壳主流程（原 main.rs 主体，机械迁出；crate 根见 main.rs）。
 
 use cef::*;
-use std::cell::RefCell;
-
-thread_local! {
-    /// 主壳的强引用：CEF 回调（无捕获上下文）经由它触达 UI。
-    /// 必须是强引用——若用 Weak，on_context_initialized 结束后 Rc 落到 0，
-    /// 所有 shell 功能（标签标题/快捷键/导航）会静默失效。
-    pub static SHELL: RefCell<Option<std::rc::Rc<shell::Shell>>> = const { RefCell::new(None) };
-}
 
 fn main() {
     // CEF API 版本校验（必须在其他 CEF 调用前）
@@ -55,7 +39,7 @@ fn main() {
     let initial_url = std::env::args()
         .skip(1)
         .find(|a| !a.starts_with('-'))
-        .unwrap_or_else(|| shell::START_URL.to_string());
+        .unwrap_or_else(|| crate::shell::START_URL.to_string());
 
     // ---- CEF 全局设置：缓存路径决策（隐私模式 = /dev/shm，网址零落盘）----
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
@@ -63,7 +47,7 @@ fn main() {
         &std::fs::metadata("/dev/shm").unwrap_or_else(|_| std::fs::metadata(".").unwrap()),
     );
     let disk_cache = format!("{home}/.cache/X1Browser-cef");
-    let prefs0 = shell::Prefs::load();
+    let prefs0 = crate::shell::Prefs::load();
     let (cache, using_memory) = if prefs0.cache_backend == "memory" {
         let shm = format!("/dev/shm/X1Browser-cef-{uid}");
         // shm 剩余空间不足配额的 90% → 本次降级磁盘（下次启动可再试）
@@ -98,7 +82,7 @@ fn main() {
         ..Default::default()
     };
 
-    let mut app = bridge::LiteApp::new(initial_url);
+    let mut app = crate::bridge::LiteApp::new(initial_url);
     if initialize(
         Some(args.as_main_args()),
         Some(&settings),
@@ -111,7 +95,7 @@ fn main() {
     }
     // on_context_initialized 已同步触发：主窗口与首个标签就绪
 
-    // 低频兜底泵（正常调度走 bridge::on_schedule_message_pump_work，
+    // 低频兜底泵（正常调度走 crate::bridge::on_schedule_message_pump_work，
     // 该回调把 CEF 的泵请求按需派发回主线程，空闲时 CPU 可回落）
     // 心跳（诊断用，LITE_HEARTBEAT=1 才打印）：主循环卡死（X 死锁）时日志停止滚动
     let beats = std::rc::Rc::new(std::cell::Cell::new(0u32));

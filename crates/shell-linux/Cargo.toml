@@ -1,0 +1,15 @@
+[package]
+name = "x1-browser"
+version = "0.1.0"
+edition = "2021"
+description = "极简 Chromium 内核浏览器（CEF 156 / Chromium 156）——Linux 壳（GTK3 + OSR）"
+
+[dependencies]
+lite-core = { path = "../lite-core" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cef = { path = "../../vendor/cef-rs/cef" }
+url = "2"
+gtk = "0.18"
+gdkx11 = "0.18"
+glib = "0.18"

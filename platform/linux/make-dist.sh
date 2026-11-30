@@ -3,10 +3,10 @@
 # 用法: ./make-dist.sh [debug|release]   默认 debug
 set -euo pipefail
 
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"   # 项目根
 PROFILE="${1:-debug}"
-CEF="$DIR/cef-downloads/cef-dist"
-SYSROOT="$DIR/sysroot/root"
+CEF="$DIR/cef/cef-dist"
+SYSROOT="$DIR/platform/linux/sysroot/root"
 DIST="$DIR/dist"
 
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
@@ -18,9 +18,9 @@ export LIBRARY_PATH="$SYSROOT/usr/lib/aarch64-linux-gnu"
 echo "[dist] cargo build ($PROFILE)"
 cd "$DIR"
 if [ "$PROFILE" = "release" ]; then
-    cargo build --release
+    cargo build --release -p x1-browser
 else
-    cargo build
+    cargo build -p x1-browser
 fi
 
 BIN="$CARGO_TARGET_DIR/$PROFILE/x1-browser"
@@ -41,4 +41,4 @@ fi
 cp -f /lib/aarch64-linux-gnu/libgbm.so.1.0.0 "$DIST/libgbm.so.1"
 
 echo "[dist] 完成: $DIST"
-echo "[dist] 启动: $DIR/run.sh [url]  |  软渲染: LITE_SOFTWARE=1 $DIR/run.sh"
+echo "[dist] 启动: $DIR/platform/linux/run.sh [url]  |  软渲染: LITE_SOFTWARE=1 $DIR/platform/linux/run.sh"

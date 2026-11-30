@@ -32,7 +32,7 @@ define_class! {
             build_main_menu();
             let mtm = MainThreadMarker::new().unwrap();
             let app = NSApp(mtm);
-            app.activateIgnoringOtherApps(true);
+            app.activate();
         }
 
         #[unsafe(method(liteNewTab:))]

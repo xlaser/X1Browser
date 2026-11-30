@@ -58,6 +58,17 @@ fn main() {
     let prefs = lite_core::prefs::Prefs::load();
     let tmp_cache = std::env::temp_dir().join(format!("X1Browser-cef-{}", std::process::id()));
     let (cache, using_memory) = if prefs.cache_backend == "memory" {
+        // 隐私模式：先清理上次异常退出（强杀）残留的临时缓存——正常退出
+        // 走 main 末尾清理，但 pkill/强制退出不会执行，启动时统一清旧残留
+        if let Some(parent) = tmp_cache.parent() {
+            if let Ok(rd) = std::fs::read_dir(parent) {
+                for e in rd.flatten() {
+                    if e.file_name().to_string_lossy().starts_with("X1Browser-cef-") {
+                        let _ = std::fs::remove_dir_all(e.path());
+                    }
+                }
+            }
+        }
         (tmp_cache.to_string_lossy().to_string(), true)
     } else {
         (lite_core::paths::cache_dir().to_string_lossy().to_string(), false)

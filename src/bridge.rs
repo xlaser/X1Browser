@@ -32,6 +32,128 @@ fn shell_up() -> Option<Rc<Shell>> {
     SHELL.with(|s| s.borrow().clone())
 }
 
+/// cookie 收集器：visit_url_cookies 的访问者，攒 "name=value"，
+/// 遍历完成时回主线程 spawn 探测（带完整 cookie jar）
+wrap_cookie_visitor! {
+    struct CookieCollector {
+        url: String,
+        referrer: String,
+        jar: RefCell<Vec<String>>,
+    }
+
+    impl CookieVisitor {
+        fn visit(
+            &self,
+            cookie: Option<&Cookie>,
+            count: i32,
+            total: i32,
+            _delete_cookie: Option<&mut i32>,
+        ) -> i32 {
+            if let Some(c) = cookie {
+                self.jar
+                    .borrow_mut()
+                    .push(format!("{}={}", c.name, c.value));
+            }
+            if count + 1 >= total {
+                let jar = self.jar.borrow().join("; ");
+                let u = self.url.clone();
+                let r = self.referrer.clone();
+                // visit 在 CEF IO 线程：回主线程后再起探测线程
+                glib::MainContext::default().invoke(move || {
+                    spawn_probe(u, r, jar);
+                });
+            }
+            1 // 继续（total==0 时不会被调，兜底见 visit_url_cookies 失败分支）
+        }
+    }
+}
+
+/// 起 popup 目标探测线程（cookie 已就绪/不可用）
+fn spawn_probe(url: String, referrer: String, cookie: String) {
+    std::thread::spawn(move || {
+        let (is_dl, fname, total) = probe_download(&url, &referrer, &cookie);
+        let (u, r, c) = (url.clone(), referrer.clone(), cookie.clone());
+        glib::MainContext::default().invoke(move || {
+            crate::shell::with_shell(|sh| {
+                if is_dl {
+                    sh.shell_download(&u, &r, &fname, total, &c);
+                } else {
+                    sh.new_tab_ref(&u, if r.is_empty() { None } else { Some(&r) });
+                }
+            });
+        });
+    });
+}
+
+/// 探测 popup 目标是否为附件下载（后台线程调用）。
+/// 返回 (是否下载, 建议文件名, 总大小)。HEAD 带 Referer（站点校验
+/// 需要）；HEAD 失败/非 200 时保守返回非下载（走正常开标签）。
+fn probe_download(url: &str, referrer: &str, cookie: &str) -> (bool, String, u64) {
+    let out = std::process::Command::new("curl")
+        .args(["-sI", "-L", "--max-time", "10"])
+        .args(if referrer.is_empty() { vec![] } else { vec!["-e".into(), referrer.clone()] })
+        .args(if cookie.is_empty() { vec![] } else { vec!["-b".into(), cookie.clone()] })
+        .arg(url)
+        .output();
+    let Ok(o) = out else { return (false, String::new(), 0) };
+    if !o.status.success() {
+        return (false, String::new(), 0);
+    }
+    let headers = String::from_utf8_lossy(&o.stdout).to_lowercase();
+    let total = headers
+        .lines()
+        .find(|l| l.starts_with("content-length:"))
+        .and_then(|l| l.split(':').nth(1))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    // attachment → 下载；文件名取 filename="..." 或 URL 尾段
+    if headers.contains("content-disposition:") && headers.contains("attachment") {
+        let name = headers
+            .lines()
+            .find(|l| l.contains("filename="))
+            .and_then(|l| l.split("filename=").nth(1))
+            .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| url_tail_name(url));
+        return (true, name, total);
+    }
+    // octet-stream 且无 disposition：也按下载处理（文件名取尾段）
+    if headers.contains("content-type: application/octet-stream") {
+        return (true, url_tail_name(url), total);
+    }
+    (false, String::new(), 0)
+}
+
+/// URL 尾段作文件名（无后缀时给 download.bin）
+fn url_tail_name(url: &str) -> String {
+    let tail = url.rsplit('/').next().unwrap_or("");
+    let tail = tail.split('?').next().unwrap_or("");
+    let decoded = percent_decode(tail);
+    if decoded.len() < 24 && !decoded.is_empty() {
+        decoded
+    } else {
+        "download.bin".into()
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// CEF 光标类型 → gdk cursor 名（CSS cursor 规范名，gdk 3.94+ 支持）
 fn cursor_type_to_name(t: &CursorType) -> &'static str {
     use CursorType as C;
@@ -215,12 +337,33 @@ function report(){ var r=caretRect(); if(r)send(r.x,r.y,r.h); }
 ['focusin','keyup','click','selectionchange','input'].forEach(function(ev){
   document.addEventListener(ev,report,true);
 });
+// 下载按钮探测器：点击疑似下载控件时回报（定位"点击无反应"类问题）
+document.addEventListener('click', e => {
+  const el = e.target && e.target.closest ? e.target.closest('a,button,[role=button]') : null;
+  if (!el) return;
+  const t = (el.textContent||'').trim().slice(0,20);
+  if (/下载|download|zip|下载包/i.test(t) || el.hasAttribute('download')) {
+    console.log('DLBTN: tag='+el.tagName+' text='+t+
+      ' href='+(el.href||'')+' dl='+(el.getAttribute('download')||''));
+  }
+}, true);
+// fetch/XHR 探测：下载类请求发起时回报
+const _fetch = window.fetch;
+if (_fetch) window.fetch = function(u, o){
+  try { console.log('FETCH: '+String(typeof u==='object'?u.url:u).slice(0,120)); } catch(e){}
+  return _fetch.apply(this, arguments);
+};
 })();
 "#;
 
 /// OSR 模式创建 CEF browser（由 Tab 宿主 map 后调用）
-/// 离屏渲染：on_paint 给 BGRA 帧，宿主（DrawingArea）自绘，无 X 子窗口
-pub fn spawn_browser_osr(tab: &Rc<Tab>, url: &str) {
+/// 离屏渲染：on_paint 给 BGRA 帧，宿主（DrawingArea）自绘，无 X 子窗口。
+/// referrer：来源页 URL（popup 接管场景）——带 Referer 的 load_request
+/// 加载；部分站点（如 noi.cn 下载接口）校验 Referer，缺失即拒绝
+pub fn spawn_browser_osr(tab: &Rc<Tab>, url: &str, _referrer: Option<&str>) {
+    // Referer 不在此处理：初始导航的实际注入由 LiteRequestHandler 的
+    // on_before_browse 完成（网络层，一定生效；load_request 在本环境
+    // 探针实测静默无效，两版尝试均失败）
     let window_info = WindowInfo::default().set_as_windowless(0);
     let mut client = TabClient::new(tab.clone());
     let u = CefString::from(url);
@@ -233,11 +376,87 @@ pub fn spawn_browser_osr(tab: &Rc<Tab>, url: &str) {
         None,
         None,
     ) {
-        // 本环境实测：sync 创建不消费初始 URL，手动补导航
-        browser
-            .main_frame()
-            .expect("main frame")
-            .load_url(Some(&u));
+        let frame = browser.main_frame().expect("main frame");
+        if std::env::var("LITE_IME_LOG").is_ok() {
+            println!("[spawn] url={url}");
+        }
+        frame.load_url(Some(&u));
+    }
+}
+
+/// 构造带 Referer 的导航请求
+fn request_with_referrer(url: &str, referrer: &str) -> Option<Request> {
+    let mut req = request_create()?;
+    req.set_url(Some(&CefString::from(url)));
+    req.set_referrer(
+        Some(&CefString::from(referrer)),
+        ReferrerPolicy::NEVER_CLEAR_REFERRER,
+    );
+    Some(req)
+}
+
+// LiteResourceHandler 已移除：本环境（CEF headless）实测在
+// on_before_resource_load 里 set_header_map 会导致请求被丢弃（echo
+// 探针：注入执行但服务端零请求），且干扰新 tab 一切加载。下载类
+// popup 改由壳层 curl 接管（见 on_before_popup / shell::Download）
+
+// ============ RequestHandler：初始导航 Referer 注入（网络层）============
+
+wrap_request_handler! {
+    struct LiteRequestHandler {
+        tab: Rc<Tab>,
+    }
+
+    impl RequestHandler {
+        /// popup 接管的新标签首导航在此注入 Referer（tab.referrer 由
+        /// on_before_popup 经 new_tab_ref 存入，取后即清——只对首个
+        /// 主框架导航生效，后续导航不碰）。网络层拦截，探针实测
+        /// load_request 静默无效后的可靠替代。
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _user_gesture: i32,
+            is_redirect: i32,
+        ) -> i32 {
+            if is_redirect != 0 {
+                return 0;
+            }
+            let (Some(f), Some(req)) = (frame, request) else { return 0 };
+            if f.is_main() != 1 {
+                return 0;
+            }
+            let ref_url = std::mem::take(&mut *self.tab.referrer.borrow_mut());
+            if ref_url.is_empty() {
+                return 0;
+            }
+            let mut map = CefStringMultimap::new();
+            req.header_map(Some(&mut map));
+            map.append("Referer", &ref_url);
+            req.set_header_map(Some(&mut map));
+            if std::env::var("LITE_IME_LOG").is_ok() {
+                println!("[ref] 首导航注入 Referer: {ref_url}");
+            }
+            0
+        }
+
+        /// 资源请求处理：已禁用——本环境（CEF headless）实测在
+        /// on_before_resource_load 里 set_header_map 会导致请求被丢弃
+        ///（echo 探针：注入执行但服务端零请求），且干扰新 tab 一切加载。
+        /// 下载类 popup 改由壳层 curl 接管（见 on_before_popup）
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            _is_navigation: i32,
+            _is_download: i32,
+            _request_initiator: Option<&CefStringUtf16>,
+            _disable_default_handling: Option<&mut i32>,
+        ) -> Option<ResourceRequestHandler> {
+            None
+        }
     }
 }
 
@@ -348,6 +567,15 @@ wrap_client! {
 
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
             Some(LiteContextMenu::new())
+        }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            // 诊断开关：LITE_NO_REQH=1 时禁用（二分定位 RequestHandler
+            // 注册与页面加载死寂的因果关系）
+            if std::env::var("LITE_NO_REQH").is_ok() {
+                return None;
+            }
+            Some(LiteRequestHandler::new(self.tab.clone()))
         }
     }
 }
@@ -545,6 +773,10 @@ wrap_display_handler! {
         ) -> i32 {
             let Some(msg) = message else { return 0 };
             let text = msg.to_string();
+            // 页面 console 全量透传（LITE_IME_LOG 下）——JS 报错可见
+            if std::env::var("LITE_IME_LOG").is_ok() && !text.starts_with("__ime_caret:") {
+                println!("[console] {text}");
+            }
             // 输入探针通道（LITE_IME_LOG=1 时打印页面事件流）
             if let Some(ev) = text.strip_prefix("EV:") {
                 if std::env::var("LITE_IME_LOG").is_ok() {
@@ -662,8 +894,37 @@ wrap_life_span_handler! {
             let url = target_url
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| shell::START_URL.to_string());
-            if let Some(sh) = shell_up() {
-                sh.new_tab(&url);
+            // 源页 URL 作 Referer（站点的下载/资源接口常校验）
+            let referrer = crate::shell::with_shell(|sh| {
+                sh.current_tab().map(|t| t.url.borrow().clone())
+            })
+            .flatten()
+            .unwrap_or_default();
+            if std::env::var("LITE_IME_LOG").is_ok() {
+                println!("[popup] url={url} referrer={referrer:?}");
+            }
+            // 壳层下载接管：CEF 网络栈在本机不可靠（注入 Referer 的
+            // 三种姿势全部失败且干扰加载），下载类 popup（Content-
+            // Disposition: attachment）改由壳进程 curl 直下。探测在
+            // 后台线程（不阻塞 UI），结果回主线程分发：
+            //   attachment → shell_download（保存框 + curl 带 Referer）
+            //   其他 → 正常开新标签（带 Referer 基础设施，on_before_browse）
+            {
+                let u = url.clone();
+                let r = referrer.clone();
+                // 先异步收集浏览器会话 cookie（goj.wiki 等需登录站点：
+                // curl 无 cookie 时探测/下载都被 302 到登录页），
+                // 完成后回主线程再 spawn 探测线程
+                let Some(cm) = cookie_manager_get_global_manager(None) else {
+                    spawn_probe(u, r, String::new());
+                    return 1;
+                };
+                let mut vis =
+                    CookieCollector::new(u.clone(), r.clone(), RefCell::new(Vec::new()));
+                let ok = cm.visit_url_cookies(Some(&CefString::from(u.as_str())), 1, Some(&mut vis));
+                if ok != 1 {
+                    spawn_probe(u, r, String::new());
+                }
             }
             1 // 已自行处理，取消 CEF 默认弹窗
         }
@@ -815,10 +1076,21 @@ wrap_download_handler! {
         fn on_before_download(
             &self,
             _browser: Option<&mut Browser>,
-            _download_item: Option<&mut DownloadItem>,
+            download_item: Option<&mut DownloadItem>,
             suggested_name: Option<&CefString>,
             callback: Option<&mut BeforeDownloadCallback>,
         ) -> i32 {
+            if std::env::var("LITE_IME_LOG").is_ok() {
+                let url = download_item
+                    .map(|d| {
+                        let u = d.url();
+                        let raw: Option<&cef::sys::_cef_string_utf16_t> = (&u).into();
+                        raw.map(|r| CefString::from(r as *const _ as *mut _).to_string())
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                println!("[dl] CEF 下载管线触发: {url}");
+            }
             let Some(cb) = callback.cloned() else { return 0 };
             let name: String = suggested_name
                 .map(|s| s.to_string())
@@ -872,19 +1144,9 @@ wrap_download_handler! {
                     glib::ControlFlow::Break
                 });
             } else if item.is_canceled() != 0 || item.is_interrupted() != 0 {
-                sh.set_status(None);
+                // 取消/中断不弹（浮动通知只发有意义的事件）
             } else if item.is_in_progress() != 0 {
-                let pct = item.percent_complete();
-                let recv = item.received_bytes() as f64;
-                let total = item.total_bytes() as f64;
-                if pct >= 0 {
-                    sh.set_status(Some(&format!("↓ {name} {pct}%")));
-                } else if total > 0.0 {
-                    let mb = recv / 1048576.0;
-                    sh.set_status(Some(&format!("↓ {name} {mb:.1}MB")));
-                } else {
-                    sh.set_status(Some(&format!("↓ {name}")));
-                }
+                // 进行中不弹 toast（高频）；完成事件走 is_complete 分支
             }
         }
     }

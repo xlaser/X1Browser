@@ -35,6 +35,10 @@ pub struct Prefs {
     pub cache_backend: String,
     /// 内存缓存配额（MB），超限触发按站点 LRU 驱逐
     pub cache_quota_mb: u32,
+    /// 每次下载前询问保存位置（false = 直接存默认目录）
+    pub ask_download_path: bool,
+    /// 默认下载目录（未开启询问时使用）
+    pub download_dir: String,
 }
 
 impl Default for Prefs {
@@ -47,6 +51,12 @@ impl Default for Prefs {
             tab_max_width: 450,
             cache_backend: "memory".into(),
             cache_quota_mb: 1024,
+            ask_download_path: true,
+            download_dir: {
+                let h = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+                let d = format!("{h}/Downloads");
+                if std::path::Path::new(&d).is_dir() { d } else { h }
+            },
         }
     }
 }
@@ -97,6 +107,15 @@ impl Prefs {
                             if (256..=16384).contains(&n) { p.cache_quota_mb = n; }
                         }
                     }
+                    "ask_download_path" => {
+                        p.ask_download_path = v.trim() != "false"
+                    }
+                    "download_dir" => {
+                        let d = v.trim().to_string();
+                        if !d.is_empty() && std::path::Path::new(&d).is_dir() {
+                            p.download_dir = d;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -109,9 +128,10 @@ impl Prefs {
     }
     fn save(&self) {
         let plain = format!(
-            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\n",
+            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\n",
             self.auto_switch_new_tab, self.search_engine, self.homepage,
-            self.tab_min_width, self.tab_max_width, self.cache_backend, self.cache_quota_mb
+            self.tab_min_width, self.tab_max_width, self.cache_backend, self.cache_quota_mb,
+            self.ask_download_path, self.download_dir
         );
         let enc = format!("LSET1:{}", crate::bookmarks::encrypt_ini(&plain));
         let _ = std::fs::write(Prefs::path(), enc);
@@ -135,6 +155,13 @@ pub struct Tab {
     /// 页面内容宿主
     pub host: gtk::DrawingArea,
     pub url: RefCell<String>,
+    /// 本 tab 的来源页 URL（popup 接管时携带，作初始导航的 Referer——
+    /// 部分站点如 noi.cn 的下载接口校验 Referer，缺失即"ID传入错误"）
+    pub referrer: RefCell<String>,
+    /// 需要补 Referer 的目标 URL 列表 (url, referrer)：popup 时登记，
+    /// on_before_resource_load 对匹配请求注入（覆盖导航+下载两条管线，
+    /// 下载器重发请求时仍带上）。容量 8 防膨胀。
+    pub ref_urls: RefCell<std::collections::VecDeque<(String, String)>>,
     pub view: Cell<(i32, i32)>,
     pub frame: RefCell<Option<(Vec<u8>, i32, i32)>>,
     /// browser 是否已创建（防重）
@@ -150,7 +177,7 @@ pub struct Tab {
     pub fwd: gtk::Button,
     pub reload: gtk::Button,
     pub progress: gtk::ProgressBar,
-    pub status: gtk::Label,
+    // status Label 已移除：状态提示走右下角浮动通知（Shell::notify）
     /// 收藏/取消收藏当前页（已收藏时 ★ 实心）
     pub star: gtk::Button,
     /// 本标签的收藏夹栏容器（数据共享，变更时全局刷新）
@@ -174,6 +201,13 @@ pub struct Shell {
     pub prefs: RefCell<Prefs>,
     /// 收藏夹数据（全标签共享）
     pub bookmarks: Rc<crate::bookmarks::Bookmarks>,
+    /// 下载记录（壳层 curl 下载的管理数据；UI 按 id 关联）
+    pub downloads: RefCell<Vec<Rc<DownloadRec>>>,
+    /// 下载管理列表容器（窗口打开期间存在；进度刷新只重建其内容，
+    /// 不再叠新窗——每拍弹新对话框曾致进度显示错乱）
+    pub dl_list: RefCell<Option<gtk::ListBox>>,
+    /// 右下角浮动通知容器（Overlay 层，notify() 使用）
+    pub toast_box: gtk::Box,
     /// 待弹出的右键菜单（CEF 在右键按下时回调构造，GTK 收到右键释放
     /// 事件时才真正弹出——事件流同步，无定时器竞态）
     pub pending_menu: RefCell<Option<PendingMenu>>,
@@ -191,6 +225,33 @@ pub struct PendingMenu {
     pub menu: gtk::Menu,
     pub x: i32,
     pub y: i32,
+}
+
+/// 一条下载记录（壳层 curl 下载；进度由轮询线程回主线程更新）
+pub struct DownloadRec {
+    pub id: usize,
+    pub url: String,
+    pub filename: String,
+    pub path: String,
+    pub received: Cell<u64>,
+    pub total: Cell<u64>, // 0 = 未知大小
+    pub done: Cell<bool>,
+    pub failed: Cell<bool>,
+}
+
+impl DownloadRec {
+    pub fn status_text(&self) -> String {
+        if self.failed.get() {
+            "失败".into()
+        } else if self.done.get() {
+            "已完成".into()
+        } else if self.total.get() > 0 {
+            format!("{}%", (self.received.get() as f64 / self.total.get() as f64 * 100.0) as u32)
+        } else {
+            let mb = self.received.get() as f64 / 1048576.0;
+            format!("下载中 {mb:.1}MB")
+        }
+    }
 }
 
 fn url_encode(s: &str) -> String {
@@ -272,6 +333,26 @@ fn same_gdk_window(a: Option<&gdk::Window>, b: Option<&gdk::Window>) -> bool {
 
 pub fn with_shell<R>(f: impl FnOnce(&Rc<Shell>) -> R) -> Option<R> {
     SHELL.with(|s| s.borrow().as_ref().map(|sh| f(sh)))
+}
+
+/// Shell 的弱引用（窗口生命周期信号用）
+fn self_ref() -> std::rc::Weak<Shell> {
+    SHELL.with(|s| s.borrow().as_ref().map(|sh| Rc::downgrade(sh))).unwrap_or_default()
+}
+
+/// 系统打开文件或所在目录（xdg-open；dir=true 时打开目录）
+fn xdg_open(path: &str, dir: bool) {
+    let target = if dir {
+        std::path::Path::new(path)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".into())
+    } else {
+        path.to_string()
+    };
+    let _ = std::process::Command::new("xdg-open")
+        .arg(&target)
+        .spawn();
 }
 
 thread_local! {
@@ -372,7 +453,18 @@ impl Shell {
         notebook.set_show_border(false);
         notebook.set_show_tabs(true); // 单页也显示标签条
         notebook.set_widget_name("mainnb"); // CSS id 选择器锚点
-        window.add(&notebook);
+        // 窗口结构：Overlay(notebook, toast 层)——右下角浮动通知叠在
+        // 页面内容之上（替代原工具栏旁的 status Label）
+        let overlay = gtk::Overlay::new();
+        overlay.add(&notebook);
+        let toast_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        toast_box.set_halign(gtk::Align::End);
+        toast_box.set_valign(gtk::Align::End);
+        toast_box.set_margin_bottom(12);
+        toast_box.set_margin_end(12);
+        toast_box.set_widget_name("toast-box");
+        overlay.add_overlay(&toast_box);
+        window.add(&overlay);
 
         // 左上角窗口拖动把手（无标题栏后的移动把手）
         let drag_handle = gtk::Button::with_label("⠿");
@@ -537,6 +629,9 @@ impl Shell {
                 "#bmbar button {{ min-width: 24px; min-height: 28px; padding: 0 10px;\n",
                 "    font-size: 14px; color: #3c4043; }}\n",
                 "#bmbar button:hover {{ background: #dde0e3; }}\n",
+                /* 右下角浮动通知 */
+                ".toast {{ background: rgba(32,33,36,0.92); color: #ffffff;\n",
+                "    border-radius: 8px; padding: 8px 14px; font-size: 13px; }}\n",
                 "/* progressbar */\n",
                 "progressbar trough {{ min-height: 3px; }}\n",
                 "progressbar progress {{ min-height: 3px; background: #4a90d9; }}\n",
@@ -559,6 +654,9 @@ impl Shell {
             tabs: RefCell::new(Vec::new()),
             prefs: RefCell::new(Prefs::load()),
             bookmarks: crate::bookmarks::Bookmarks::new(),
+            downloads: RefCell::new(Vec::new()),
+            dl_list: RefCell::new(None),
+            toast_box,
             pending_menu: RefCell::new(None),
             menu_release_seen: Cell::new(false),
             fake_page: RefCell::new(None),
@@ -965,7 +1063,16 @@ impl Shell {
     }
 
     /// 新建标签并加载 url
+    /// 新建标签（无来源页）
     pub fn new_tab(&self, url: &str) {
+        self.new_tab_ref(url, None);
+    }
+
+    /// 新建标签并携带来源页 Referer（popup 接管场景：目标站点的下载/
+    /// 资源接口常校验 Referer，缺失会拒绝服务）
+    pub fn new_tab_ref(&self, url: &str, referrer: Option<&str>) {
+        // 来源页存入 Tab（idle 建浏览器时作为初始导航 Referer）
+        let pending_ref = referrer.unwrap_or("").to_string();
         let tab = Rc::new(Tab {
             bid: Cell::new(-1),
             browser: RefCell::new(None),
@@ -975,6 +1082,14 @@ impl Shell {
             title: RefCell::new(String::new()),
             host: gtk::DrawingArea::new(),
             url: RefCell::new(url.to_string()),
+            referrer: RefCell::new(pending_ref.clone()),
+            ref_urls: {
+                let mut q = std::collections::VecDeque::new();
+                if !pending_ref.is_empty() {
+                    q.push_back((url.to_string(), pending_ref.clone()));
+                }
+                RefCell::new(q)
+            },
             view: Cell::new((1, 1)),
             frame: RefCell::new(None),
             spawned: Cell::new(false),
@@ -985,7 +1100,6 @@ impl Shell {
             fwd: gtk::Button::with_label("→"),
             reload: gtk::Button::with_label("⟳"),
             progress: gtk::ProgressBar::new(),
-            status: gtk::Label::new(None),
             star: gtk::Button::with_label("☆"),
             bmbar: gtk::Box::new(gtk::Orientation::Horizontal, 0),
             imctx: gtk::IMMulticontext::new(),
@@ -1003,9 +1117,6 @@ impl Shell {
         tab.progress.set_no_show_all(true);
         tab.progress.set_margin_start(4);
         tab.progress.set_margin_end(4);
-        tab.status.set_hexpand(false);
-        tab.status.set_margin_end(4);
-        tab.status.set_no_show_all(true);
 
         // 标签标题：交给 notebook 原生管理（set_tab_label_text）。
         // 自定义 tab label widget（Box/EventBox）在本机 UKUI 主题下文字
@@ -1026,9 +1137,17 @@ impl Shell {
         bar.pack_start(&tab.fwd, false, false, 0);
         bar.pack_start(&tab.reload, false, false, 0);
         bar.pack_start(&tab.entry, true, true, 0);
+        // 下载管理入口（↓）
+        let dl_btn = gtk::Button::with_label("↓");
+        dl_btn.set_relief(gtk::ReliefStyle::None);
+        dl_btn.set_tooltip_text(Some("下载管理"));
+        dl_btn.connect_clicked(|_| {
+            with_shell(|sh| sh.open_downloads());
+        });
         bar.pack_start(&tab.star, false, false, 0);
+        bar.pack_start(&dl_btn, false, false, 0);
         bar.pack_start(&gear, false, false, 0);
-        bar.pack_start(&tab.status, false, false, 0);
+        // status Label 已由右下角浮动通知（notify）替代
 
         // 页面：收藏栏 → 工具栏 → 进度条 → 内容（Chrome 式层级）
         tab.bmbar.set_widget_name("bmbar");
@@ -1128,7 +1247,8 @@ impl Shell {
                 tab.spawned.set(true);
                 let prefix = if engine == "baidu" { SEARCH_BAIDU } else { SEARCH_BING };
                 let url = normalize_input(&target, prefix);
-                bridge::spawn_browser_osr(&tab, &url);
+                let ref_url = tab.referrer.borrow().clone();
+                bridge::spawn_browser_osr(&tab, &url, if ref_url.is_empty() { None } else { Some(&ref_url) });
             }
             glib::ControlFlow::Break
         }));
@@ -1512,6 +1632,311 @@ impl Shell {
         }
     }
 
+    // ---- 壳层下载接管（CEF 网络栈不可靠的兜底：curl 带 Referer 直下）----
+
+    /// popup 目标是附件下载时由壳直接下载（带源页 Referer）。
+    /// 设置分支：勾选「每次询问」→ 保存框；未勾选 → 直接存默认下载
+    /// 目录（同名自动编号 name(1).ext… 不覆盖既有文件）。
+    pub fn shell_download(&self, url: &str, referrer: &str, filename: &str, total: u64, cookie: &str) {
+        // 参数转 owned：闭包 move 捕获不能持有方法参数的引用
+        let url = url.to_string();
+        let referrer = referrer.to_string();
+        let cookie = cookie.to_string();
+        if !url_allowed(&url) {
+            self.notify("✗ 不支持的下载地址（仅公网 http/https）");
+            return;
+        }
+        let (ask, dir) = {
+            let p = self.prefs.borrow();
+            (p.ask_download_path, p.download_dir.clone())
+        };
+        if !ask {
+            // 直接下载到默认目录（重名自动编号）
+            let path = unique_path(&dir, filename);
+            let _ = std::fs::create_dir_all(&dir);
+            let u = url.clone();
+            let r = referrer.clone();
+            let c = cookie.clone();
+            self.start_download(&u, &r, &path, total, &c);
+            return;
+        }
+        let dlg = gtk::FileChooserDialog::new(
+            Some("保存文件"),
+            Some(&self.window),
+            gtk::FileChooserAction::Save,
+        );
+        dlg.add_buttons(&[
+            ("取消", gtk::ResponseType::Cancel),
+            ("保存", gtk::ResponseType::Accept),
+        ]);
+        dlg.set_current_name(filename);
+        dlg.set_do_overwrite_confirmation(true);
+        dlg.connect_response(move |d, resp| {
+            if resp == gtk::ResponseType::Accept {
+                if let Some(path) = d.filename() {
+                    let p = path.to_string_lossy().to_string();
+                    let u = url.clone();
+                    let r = referrer.clone();
+                    let c = cookie.clone();
+                    let t = total;
+                    with_shell(|sh| sh.start_download(&u, &r, &p, t, &c));
+                }
+            }
+            unsafe { d.destroy(); }
+        });
+        dlg.show();
+    }
+
+    /// 登记下载记录并启动 curl + 进度轮询（主线程调用）
+    pub fn start_download(&self, url: &str, referrer: &str, path: &str, total: u64, cookie: &str) {
+        let id = self.downloads.borrow().len();
+        let rec = Rc::new(DownloadRec {
+            id,
+            url: url.to_string(),
+            filename: std::path::Path::new(path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "download".into()),
+            path: path.to_string(),
+            received: Cell::new(0),
+            total: Cell::new(total),
+            done: Cell::new(false),
+            failed: Cell::new(false),
+        });
+        self.downloads.borrow_mut().push(rec.clone());
+        self.set_status(Some(&format!("↓ {} 开始下载…", rec.filename)));
+        self.refresh_dl_list(); // 窗口开着则刷新内容
+        // 下载线程：curl spawn + 每 500ms 轮询文件大小 + try_wait 收尾
+        let u = url.to_string();
+        let r = referrer.to_string();
+        let p = path.to_string();
+        let c = cookie.to_string();
+        std::thread::spawn(move || {
+            let child = std::process::Command::new("curl")
+                .args(["-sL", "-e", &r, "--max-time", "600", "-o", &p, &u])
+                .args(if c.is_empty() { vec![] } else { vec!["-b".to_string(), c.clone()] })
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            let Ok(mut child) = child else {
+                let (u2, p2) = (u.clone(), p.clone());
+                glib::MainContext::default().invoke(move || {
+                    with_shell(|sh| sh.finish_download(&u2, &p2, false, 0));
+                });
+                return;
+            };
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                match child.try_wait() {
+                    Ok(Some(st)) => {
+                        let (u2, p2, ok) = (u.clone(), p.clone(), st.success());
+                        glib::MainContext::default().invoke(move || {
+                            with_shell(|sh| sh.finish_download(&u2, &p2, ok, size));
+                        });
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        let (u2, p2) = (u.clone(), p.clone());
+                        glib::MainContext::default().invoke(move || {
+                            with_shell(|sh| sh.finish_download(&u2, &p2, false, size));
+                        });
+                        return;
+                    }
+                }
+                // 进度回主线程（只带数据，不碰 Rc）
+                let u2 = u.clone();
+                glib::MainContext::default().invoke(move || {
+                    with_shell(|sh| sh.update_download_progress(&u2, size));
+                });
+            }
+        });
+    }
+
+    /// 进度更新（轮询线程 invoke 回主线程）
+    fn update_download_progress(&self, url: &str, size: u64) {
+        for r in self.downloads.borrow().iter() {
+            if r.url == url && !r.done.get() {
+                r.received.set(size);
+            }
+        }
+        self.refresh_dl_list();
+    }
+
+    /// 打开下载管理窗口（已开则仅刷新内容）
+    pub fn open_downloads(&self) {
+        if self.dl_list.borrow().is_some() {
+            self.refresh_dl_list();
+            return;
+        }
+        let dlg = gtk::Dialog::with_buttons(
+            Some("下载管理"),
+            Some(&self.window),
+            gtk::DialogFlags::MODAL,
+            &[("关闭", gtk::ResponseType::Close)],
+        );
+        dlg.set_default_size(640, 380);
+        let area = dlg.content_area();
+        let sw = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+        sw.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        let list = gtk::ListBox::new();
+        *self.dl_list.borrow_mut() = Some(list.clone());
+        sw.add(&list);
+        area.pack_start(&sw, true, true, 4);
+        area.show_all();
+        // 关闭（✕ 或按钮）时释放列表容器引用
+        let sh2 = self_ref();
+        dlg.connect_delete_event(move |_, _| {
+            if let Some(sh) = sh2.upgrade() {
+                *sh.dl_list.borrow_mut() = None;
+            }
+            glib::Propagation::Proceed
+        });
+        let sh3 = self_ref();
+        dlg.connect_response(move |d, _| {
+            if let Some(sh) = sh3.upgrade() {
+                *sh.dl_list.borrow_mut() = None;
+            }
+            unsafe { d.destroy(); }
+        });
+        dlg.show_all();
+        self.refresh_dl_list();
+    }
+
+    /// 重建列表内容（窗口未开时无操作）。行布局：左侧信息（名称+状态/
+    /// 进度条/URL），**右侧按钮列**（打开/所在目录/移除）——多项下载时
+    /// 操作按钮位置固定不与信息拥挤。
+    fn refresh_dl_list(&self) {
+        let Some(list) = self.dl_list.borrow().clone() else { return };
+        for c in list.children() {
+            list.remove(&c);
+        }
+        let recs = self.downloads.borrow().clone();
+        if recs.is_empty() {
+            let l = gtk::Label::new(Some("暂无下载记录"));
+            l.set_margin(12);
+            list.add(&l);
+        }
+        for r in recs.iter().rev() {
+            // 左：信息列
+            let info = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let name = gtk::Label::new(None);
+            name.set_markup(&format!("<b>{}</b>", r.filename));
+            name.set_halign(gtk::Align::Start);
+            let status = gtk::Label::new(Some(&r.status_text()));
+            status.set_halign(gtk::Align::End);
+            status.set_hexpand(true);
+            top.pack_start(&name, false, false, 0);
+            top.pack_start(&status, true, false, 0);
+            let bar = gtk::ProgressBar::new();
+            if r.total.get() > 0 {
+                bar.set_fraction((r.received.get() as f64 / r.total.get() as f64).min(1.0));
+            } else if r.done.get() && !r.failed.get() {
+                bar.set_fraction(1.0);
+            }
+            let url_l = gtk::Label::new(Some(&r.url));
+            url_l.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            url_l.set_opacity(0.6);
+            url_l.set_xalign(0.0);
+            info.pack_start(&top, false, false, 0);
+            info.pack_start(&bar, false, false, 0);
+            info.pack_start(&url_l, false, false, 0);
+            info.set_hexpand(true);
+            // 右：按钮列（垂直居中）
+            let btns = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            btns.set_valign(gtk::Align::Center);
+            let b_open = gtk::Button::with_label("打开");
+            let b_dir = gtk::Button::with_label("目录");
+            let b_rm = gtk::Button::with_label("移除");
+            b_open.set_tooltip_text(Some("打开文件"));
+            b_dir.set_tooltip_text(Some("打开所在目录"));
+            let p1 = r.path.clone();
+            b_open.connect_clicked(move |_| xdg_open(&p1, false));
+            let p2 = r.path.clone();
+            b_dir.connect_clicked(move |_| xdg_open(&p2, true));
+            let rid = r.id;
+            b_rm.connect_clicked(move |_| {
+                with_shell(|sh| {
+                    sh.downloads.borrow_mut().retain(|x| x.id != rid);
+                    sh.refresh_dl_list();
+                });
+            });
+            if r.done.get() && !r.failed.get() {
+                btns.pack_start(&b_open, false, false, 0);
+                btns.pack_start(&b_dir, false, false, 0);
+            }
+            btns.pack_start(&b_rm, false, false, 0);
+            // 行 = 左信息 + 右按钮
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            row.set_margin(8);
+            row.pack_start(&info, true, true, 0);
+            row.pack_start(&btns, false, false, 0);
+            list.add(&row);
+        }
+        list.show_all();
+    }
+
+    /// 下载完成处理（线程 invoke 回主线程）：更新记录 + 完成对话框
+    fn finish_download(&self, url: &str, path: &str, ok: bool, size: u64) {
+        for r in self.downloads.borrow().iter() {
+            if r.url == url && r.path == path {
+                r.done.set(true);
+                r.failed.set(!ok);
+                r.received.set(size);
+                break;
+            }
+        }
+        if ok {
+            self.set_status(Some(&format!("✓ 已保存 {path}")));
+        } else {
+            self.set_status(Some("✗ 下载失败（网络或来源受限）"));
+        }
+        self.refresh_dl_list();
+        self.done_dialog(path, ok);
+    }
+
+    /// 完成对话框：打开文件 / 打开所在目录 / 关闭
+    fn done_dialog(&self, path: &str, ok: bool) {
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let dlg = gtk::Dialog::with_buttons(
+            Some(if ok { "下载完成" } else { "下载失败" }),
+            Some(&self.window),
+            gtk::DialogFlags::MODAL,
+            &[],
+        );
+        dlg.add_button("关闭", gtk::ResponseType::Close);
+        let (r1, r2) = (gtk::ResponseType::Other(1), gtk::ResponseType::Other(2));
+        if ok {
+            dlg.add_button("打开文件", r1);
+            dlg.add_button("打开所在目录", r2);
+        }
+        let area = dlg.content_area();
+        let msg_text = if ok {
+            format!("已保存：{name}")
+        } else {
+            "下载失败，请重试或检查网络/来源限制".to_string()
+        };
+        let msg = gtk::Label::new(Some(&msg_text));
+        area.pack_start(&msg, false, false, 12);
+        area.show_all();
+        let p = path.to_string();
+        dlg.connect_response(move |d, resp| {
+            match resp {
+                x if x == r1 => xdg_open(&p, false),
+                x if x == r2 => xdg_open(&p, true),
+                _ => {}
+            }
+            unsafe { d.destroy(); }
+        });
+        dlg.run();
+        unsafe { dlg.destroy(); };
+    }
+
     /// 弹出 pending 的右键菜单（由右键释放事件触发，见 PendingMenu 注释）
     pub fn pop_pending_menu(&self) {
         if let Some(p) = self.pending_menu.borrow_mut().take() {
@@ -1555,17 +1980,27 @@ impl Shell {
         }
     }
 
-    /// 下载/状态提示：显示在当前标签（None 隐藏）
+    /// 状态提示：兼容入口（历史调用点）→ 右下角浮动通知
     pub fn set_status(&self, text: Option<&str>) {
-        if let Some(tab) = self.current_tab() {
-            match text {
-                Some(t) => {
-                    tab.status.set_text(t);
-                    tab.status.show();
-                }
-                None => tab.status.hide(),
-            }
+        if let Some(t) = text {
+            self.notify(t);
         }
+    }
+
+    /// 右下角浮动通知（toast）：深色圆角浮层，4 秒自动消失，多条叠放
+    pub fn notify(&self, text: &str) {
+        let l = gtk::Label::new(Some(text));
+        l.style_context().add_class("toast");
+        l.set_halign(gtk::Align::End);
+        l.set_line_wrap(true);
+        l.set_max_width_chars(48);
+        self.toast_box.pack_start(&l, false, false, 0);
+        l.show();
+        let tb = self.toast_box.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(4000), move || {
+            tb.remove(&l);
+            glib::ControlFlow::Break
+        });
     }
 
     pub fn set_tab_title(&self, bid: i64, title: &str) {
@@ -1835,6 +2270,42 @@ impl Shell {
         auto.set_active(prefs.auto_switch_new_tab);
         grid.attach(&auto, 1, row, 1, 1); row += 1;
 
+        grid.attach(&lbl("下载："), 0, row, 1, 1);
+        let ask_dl = gtk::CheckButton::with_label("每次下载前询问保存位置");
+        ask_dl.set_active(prefs.ask_download_path);
+        grid.attach(&ask_dl, 1, row, 1, 1); row += 1;
+
+        grid.attach(&lbl("默认下载目录："), 0, row, 1, 1);
+        let dl_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let dl_dir = gtk::Entry::new();
+        dl_dir.set_text(&prefs.download_dir);
+        dl_dir.set_hexpand(true);
+        let dl_browse = gtk::Button::with_label("浏览…");
+        {
+            let dlg2 = dlg.clone();
+            let entry2 = dl_dir.clone();
+            dl_browse.connect_clicked(move |_| {
+                let fd = gtk::FileChooserDialog::new(
+                    Some("选择下载目录"),
+                    Some(&dlg2),
+                    gtk::FileChooserAction::SelectFolder,
+                );
+                fd.add_buttons(&[
+                    ("取消", gtk::ResponseType::Cancel),
+                    ("选择", gtk::ResponseType::Accept),
+                ]);
+                if fd.run() == gtk::ResponseType::Accept {
+                    if let Some(p) = fd.filename() {
+                        entry2.set_text(&p.to_string_lossy());
+                    }
+                }
+                unsafe { fd.destroy(); }
+            });
+        }
+        dl_row.pack_start(&dl_dir, true, true, 0);
+        dl_row.pack_start(&dl_browse, false, false, 0);
+        grid.attach(&dl_row, 1, row, 1, 1); row += 1;
+
         // ―― 外观 ――
         section(&grid, row, "外观"); row += 1;
         let spin = |val: f64, min: f64, max: f64| -> gtk::SpinButton {
@@ -1973,6 +2444,11 @@ impl Shell {
             p.cache_backend = if mem.is_active() { "memory".into() } else { "disk".into() };
             let q = quota.value() as u32;
             p.cache_quota_mb = q.clamp(256, 16384);
+            p.ask_download_path = ask_dl.is_active();
+            let d = dl_dir.text().to_string();
+            if !d.trim().is_empty() && std::path::Path::new(d.trim()).is_dir() {
+                p.download_dir = d.trim().to_string();
+            }
             p.save();
             drop(p); // 释放借用后再操作 UI
             self.apply_tab_widths(); // 宽度设置即时生效
@@ -1982,8 +2458,40 @@ impl Shell {
 }
 
 /// /dev/shm 实测（总量, 可用），MB；失败返回 (0,0)
-fn shm_size_mb() -> (u64, u64) {
-    // statfs /dev/shm：f_blocks*f_bsize 总量，f_bavail*f_bsize 可用
+/// 壳层下载地址安全校验：仅 http/https 且拒绝内网/环回/保留地址
+/// 默认目录下的不冲突路径：存在同名则 name(1).ext、name(2).ext…
+fn unique_path(dir: &str, filename: &str) -> String {
+    let p = std::path::Path::new(dir).join(filename);
+    if !p.exists() {
+        return p.to_string_lossy().to_string();
+    }
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = p.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+    for i in 1..1000 {
+        let cand = format!("{dir}/{}({i}){ext}", stem);
+        if !std::path::Path::new(&cand).exists() {
+            return cand;
+        }
+    }
+    p.to_string_lossy().to_string() // 兜底覆盖
+}
+
+fn url_allowed(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else { return false };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    let h = u.host_str().unwrap_or("").trim_end_matches('.').to_lowercase();
+    if h.is_empty() || h == "localhost" || h.ends_with(".local") || h.ends_with(".internal") {
+        return false;
+    }
+    h.parse::<std::net::IpAddr>().map_or(true, |ip| !(ip.is_loopback()
+        || ip.is_unspecified()
+        || matches!(ip, std::net::IpAddr::V4(v) if v.is_private() || v.is_link_local() || v.is_broadcast())
+        || matches!(ip, std::net::IpAddr::V6(v) if v.is_unspecified() || v.segments()[0] & 0xfe00 == 0xfc00)))
+}
+
+fn shm_size_mb() -> (u64, u64) {    // statfs /dev/shm：f_blocks*f_bsize 总量，f_bavail*f_bsize 可用
     use std::mem::zeroed;
     #[repr(C)]
     struct StatFs {

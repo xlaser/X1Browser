@@ -9,6 +9,7 @@ cef = { path = "vendor/cef-rs/cef" }
 gtk = "0.18"
 gdkx11 = "0.18"
 glib = "0.18"
+url = "2"
 
 [profile.release]
 opt-level = 2

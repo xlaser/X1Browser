@@ -994,6 +994,7 @@ dependencies = [
  "gdkx11",
  "glib",
  "gtk",
+ "url",
 ]
 
 [[package]]

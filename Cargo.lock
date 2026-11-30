@@ -1463,6 +1463,7 @@ dependencies = [
  "anyhow",
  "block2",
  "cef",
+ "libc",
  "lite-core",
  "objc2",
  "objc2-app-kit",

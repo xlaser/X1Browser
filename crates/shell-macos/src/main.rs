@@ -28,7 +28,22 @@ fn main() {
     };
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
 
-    let args = args::Args::new();
+    // 构造带规避开关的 argv（在原始参数后追加）：
+    //   --password-store=basic  密码管理器用 basic 后端（同 Linux 版规避）
+    //   --use-mock-keychain     os_crypt 用 mock keychain，避免 macOS
+    //                           "Chromium Safe Storage" 钥匙串授权弹窗
+    // argv_strings/argv 需在 main 全程存活（main_args 持有其指针）
+    let mut argv_strings: Vec<std::ffi::CString> = std::env::args()
+        .map(|a| std::ffi::CString::new(a).unwrap())
+        .collect();
+    argv_strings.push(std::ffi::CString::new("--password-store=basic").unwrap());
+    argv_strings.push(std::ffi::CString::new("--use-mock-keychain").unwrap());
+    let argv: Vec<*const std::os::raw::c_char> = argv_strings.iter().map(|s| s.as_ptr()).collect();
+    let main_args = MainArgs {
+        argc: argv.len() as i32,
+        argv: argv.as_ptr() as *mut *mut _,
+    };
+    let args = args::Args::from(main_args);
     let Some(cmd_line) = args.as_cmd_line() else {
         eprintln!("failed to parse command line");
         std::process::exit(1);
@@ -59,11 +74,19 @@ fn main() {
     let tmp_cache = std::env::temp_dir().join(format!("X1Browser-cef-{}", std::process::id()));
     let (cache, using_memory) = if prefs.cache_backend == "memory" {
         // 隐私模式：先清理上次异常退出（强杀）残留的临时缓存——正常退出
-        // 走 main 末尾清理，但 pkill/强制退出不会执行，启动时统一清旧残留
+        // 走 main 末尾清理，但 pkill/强制退出不会执行，启动时统一清旧残留。
+        // 注意跳过仍存活的进程（多实例共存时，避免误删其他正在运行实例的缓存）
         if let Some(parent) = tmp_cache.parent() {
             if let Ok(rd) = std::fs::read_dir(parent) {
                 for e in rd.flatten() {
-                    if e.file_name().to_string_lossy().starts_with("X1Browser-cef-") {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if let Some(pid_str) = name.strip_prefix("X1Browser-cef-") {
+                        if let Ok(pid) = pid_str.parse::<i32>() {
+                            // kill(pid, 0) == 0 表示进程仍存活，跳过不删
+                            if unsafe { libc::kill(pid, 0) } == 0 {
+                                continue;
+                            }
+                        }
                         let _ = std::fs::remove_dir_all(e.path());
                     }
                 }
@@ -100,6 +123,11 @@ fn main() {
     }
     // on_context_initialized 已同步触发：主窗口与首个标签就绪
     shell::wire_targets();
+
+    // 内存缓存配额驱逐（仅内存模式）：30s 一次按站点 LRU 驱逐
+    if using_memory {
+        mac::start_cache_evict_timer(cache.clone(), prefs.cache_quota_mb);
+    }
 
     run_message_loop();
     shutdown();

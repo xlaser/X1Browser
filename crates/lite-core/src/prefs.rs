@@ -79,7 +79,8 @@ impl Prefs {
                     }
                     "cache_quota_mb" => {
                         if let Ok(n) = v.trim().parse::<u32>() {
-                            if (256..=16384).contains(&n) { p.cache_quota_mb = n; }
+                            // 64MB–2TB：支持大内存机器按物理内存百分比分配（最高 80%）
+                            if (64..=2097152).contains(&n) { p.cache_quota_mb = n; }
                         }
                     }
                     "ask_download_path" => {

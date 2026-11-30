@@ -251,6 +251,20 @@ define_class! {
         unsafe fn lite_cancel_settings(&self, _sender: Option<&AnyObject>) {
             crate::settings::close();
         }
+
+        #[unsafe(method(liteCacheSlider:))]
+        unsafe fn lite_cache_slider(&self, _sender: Option<&AnyObject>) {
+            crate::settings::update_slider_label();
+        }
+
+        #[unsafe(method(liteCacheEvict:))]
+        unsafe fn lite_cache_evict(&self, _sender: Option<&AnyObject>) {
+            EVICT_INFO.with(|info| {
+                if let Some((cache, quota)) = info.borrow().as_ref() {
+                    lite_core::cache::cache_evict(cache, *quota);
+                }
+            });
+        }
     }
 
     unsafe impl NSObjectProtocol for LiteAppDelegate {}
@@ -369,6 +383,31 @@ pub fn setup_app_delegate() -> Retained<LiteAppDelegate> {
     delegate
 }
 
+// ============ 内存缓存配额定时驱逐 ============
+
+thread_local! {
+    static EVICT_INFO: std::cell::RefCell<Option<(String, u64)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 启动缓存配额驱逐定时器（仅内存模式，30s 一次按站点 LRU 驱逐）
+pub fn start_cache_evict_timer(cache: String, quota_mb: u32) {
+    let quota = quota_mb as u64 * 1048576;
+    EVICT_INFO.with(|info| *info.borrow_mut() = Some((cache, quota)));
+    let mtm = MainThreadMarker::new().unwrap();
+    unsafe {
+        let app = NSApp(mtm);
+        if let Some(delegate) = app.delegate() {
+            objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                30.0,
+                delegate.as_ref(),
+                sel!(liteCacheEvict:),
+                None,
+                true,
+            );
+        }
+    }
+}
+
 // ============ 主菜单（key equivalents = 全局快捷键）============
 
 fn zoom_by(delta: f64) {
@@ -403,9 +442,11 @@ pub fn build_main_menu() {
             item
         };
 
-        // 应用菜单（Cmd+Q）
+        // 应用菜单（设置 Cmd+, / 退出 Cmd+Q）
         let app_item = NSMenuItem::new(mtm);
         let app_menu = NSMenu::new(mtm);
+        mk(&app_menu, ns_string!("设置…"), sel!(liteShowSettings:), ns_string!(","));
+        app_menu.addItem(&NSMenuItem::separatorItem(mtm));
         mk(&app_menu, ns_string!("退出 X1Browser"), sel!(terminate:), ns_string!("q"));
         app_item.setSubmenu(Some(&app_menu));
         main_menu.addItem(&app_item);
@@ -427,6 +468,18 @@ pub fn build_main_menu() {
         );
         file_item.setSubmenu(Some(&file_menu));
         main_menu.addItem(&file_item);
+
+        // 编辑菜单（标准 selector，target=nil 走 responder chain——地址栏/网页通用）
+        let edit_item = NSMenuItem::new(mtm);
+        let edit_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("编辑"));
+        mk(&edit_menu, ns_string!("全选"), sel!(selectAll:), ns_string!("a"));
+        mk(&edit_menu, ns_string!("拷贝"), sel!(copy:), ns_string!("c"));
+        mk(&edit_menu, ns_string!("粘贴"), sel!(paste:), ns_string!("v"));
+        mk(&edit_menu, ns_string!("剪切"), sel!(cut:), ns_string!("x"));
+        mk(&edit_menu, ns_string!("撤销"), sel!(undo:), ns_string!("z"));
+        mk(&edit_menu, ns_string!("重做"), sel!(redo:), ns_string!("Z"));
+        edit_item.setSubmenu(Some(&edit_menu));
+        main_menu.addItem(&edit_item);
 
         // 查看菜单（缩放 / 全屏 / F5）
         let view_item = NSMenuItem::new(mtm);

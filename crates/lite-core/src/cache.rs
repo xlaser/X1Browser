@@ -1,7 +1,7 @@
 //! 内存缓存按站点 LRU 驱逐（迁自原 main.rs；CEF 无页面级 API，atime 近似）。
-//! Linux 实现体；其他平台空操作（macOS 隐私模式 = 临时目录退出清理，见壳）。
+//! unix（Linux/macOS）实现体；其他平台空操作。
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod imp {
 // ---- 内存缓存按站点 LRU 驱逐（CEF 无页面级 API，atime 近似）----
 
@@ -98,8 +98,8 @@ pub fn cache_evict(root: &str, quota: u64) {
 }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub use imp::{cache_evict, dir_size};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 pub fn cache_evict(_root: &str, _quota: u64) {}

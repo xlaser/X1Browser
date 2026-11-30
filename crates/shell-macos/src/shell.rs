@@ -86,6 +86,57 @@ impl FlippedView {
     }
 }
 
+/// SF Symbols 矢量图标（macOS 原生，清晰现代）
+pub fn sf_icon(name: &str) -> Retained<objc2_app_kit::NSImage> {
+    unsafe {
+        objc2_app_kit::NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(name),
+            None,
+        )
+        .expect("SF Symbol 不存在")
+    }
+}
+
+/// 物理内存字节数（hw.memsize），缓存配额百分比换算用
+pub fn total_mem_bytes() -> u64 {
+    let mut size: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    unsafe {
+        libc::sysctlbyname(
+            b"hw.memsize\0".as_ptr() as *const _,
+            &mut size as *mut _ as *mut _,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    size
+}
+
+/// 地址栏：聚焦时自动全选（便于直接输入新网址替换）
+define_class! {
+    #[unsafe(super(NSTextField))]
+    #[thread_kind = MainThreadOnly]
+    pub struct AddressField;
+
+    impl AddressField {
+        #[unsafe(method(becomeFirstResponder))]
+        unsafe fn become_first_responder(&self) -> Bool {
+            let yes: Bool = msg_send![super(self), becomeFirstResponder];
+            if yes.as_bool() {
+                self.selectText(None);
+            }
+            yes
+        }
+    }
+}
+
+impl AddressField {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![AddressField::alloc(mtm), init] }
+    }
+}
+
 impl Shell {
     pub fn create(initial_url: &str) -> Rc<Shell> {
         let mtm = MainThreadMarker::new().unwrap();
@@ -124,28 +175,31 @@ impl Shell {
             // 工具栏（y 36..76）
             let ty = TABBAR_H + 6.0;
             let back = NSButton::buttonWithTitle_target_action(
-                &NSString::from_str("←"),
+                &NSString::from_str(""),
                 None,
                 Some(sel!(liteBack:)),
                 mtm,
             );
+            back.setImage(Some(&sf_icon("arrow.left")));
             back.setFrame(NSRect::new(NSPoint::new(8.0, ty), NSSize::new(32.0, 28.0)));
             let fwd = NSButton::buttonWithTitle_target_action(
-                &NSString::from_str("→"),
+                &NSString::from_str(""),
                 None,
                 Some(sel!(liteForward:)),
                 mtm,
             );
+            fwd.setImage(Some(&sf_icon("arrow.right")));
             fwd.setFrame(NSRect::new(NSPoint::new(44.0, ty), NSSize::new(32.0, 28.0)));
             let reload = NSButton::buttonWithTitle_target_action(
-                &NSString::from_str("⟳"),
+                &NSString::from_str(""),
                 None,
                 Some(sel!(liteReload:)),
                 mtm,
             );
+            reload.setImage(Some(&sf_icon("arrow.clockwise")));
             reload.setFrame(NSRect::new(NSPoint::new(80.0, ty), NSSize::new(32.0, 28.0)));
 
-            let entry = NSTextField::new(mtm);
+            let entry = AddressField::new(mtm).into_super();
             entry.setFrame(NSRect::new(NSPoint::new(120.0, ty), NSSize::new(w - 128.0, 28.0)));
             entry.setEditable(true);
             entry.setSelectable(true);
@@ -157,21 +211,23 @@ impl Shell {
 
             // ☆ 收藏按钮（工具栏右端）
             let star = NSButton::buttonWithTitle_target_action(
-                &NSString::from_str("☆"),
+                &NSString::from_str(""),
                 None,
                 Some(sel!(liteToggleBookmark:)),
                 mtm,
             );
+            star.setImage(Some(&sf_icon("star")));
             star.setFrame(NSRect::new(NSPoint::new(w - 44.0, ty), NSSize::new(32.0, 28.0)));
             star.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
 
-            // ⚙ 设置按钮
+            // 设置按钮（SF Symbols 齿轮）
             let gear = NSButton::buttonWithTitle_target_action(
-                &NSString::from_str("⚙"),
+                &NSString::from_str(""),
                 None,
                 Some(sel!(liteShowSettings:)),
                 mtm,
             );
+            gear.setImage(Some(&sf_icon("gear")));
             gear.setFrame(NSRect::new(NSPoint::new(w - 80.0, ty), NSSize::new(32.0, 28.0)));
             gear.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
 
@@ -415,12 +471,12 @@ impl Shell {
         self.update_star();
     }
 
-    /// ☆/★ 状态同步
+    /// ☆/★ 状态同步（SF Symbols 图标）
     pub fn update_star(&self) {
         let url = self.current_tab().map(|t| t.url.borrow().clone()).unwrap_or_default();
         let marked = self.bookmarks.contains(&url);
         unsafe {
-            self.star.setTitle(&NSString::from_str(if marked { "★" } else { "☆" }));
+            self.star.setImage(Some(&sf_icon(if marked { "star.fill" } else { "star" })));
         }
     }
 

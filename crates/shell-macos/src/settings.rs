@@ -1,11 +1,13 @@
 //! 设置对话框（独立 NSWindow 表单）。保存即写盘（lite-core Prefs），
-//! 主页/搜索引擎即时生效；缓存模式重启生效。
+//! 主页/搜索引擎即时生效；缓存模式与容量重启生效。
+//! 缓存容量用物理内存百分比滑块（1–80%）表达，默认纯内存缓存。
 
-use crate::shell::with_shell;
+use crate::shell::{total_mem_bytes, with_shell};
 use objc2::rc::Retained;
 use objc2::{sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSPopUpButton, NSTextField, NSWindow, NSWindowStyleMask,
+    NSBackingStoreType, NSButton, NSPopUpButton, NSSlider, NSTextField, NSWindow,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use std::cell::RefCell;
@@ -16,6 +18,8 @@ struct SettingsWindow {
     engine: Retained<NSPopUpButton>,
     homepage: Retained<NSTextField>,
     cache: Retained<NSPopUpButton>,
+    slider: Retained<NSSlider>,
+    slider_label: Retained<NSTextField>,
     download_dir: Retained<NSTextField>,
 }
 
@@ -35,6 +39,11 @@ fn label(mtm: MainThreadMarker, text: &str, x: f64, y: f64) -> Retained<NSTextFi
     }
 }
 
+/// 物理内存对应的 MB 数
+fn total_mb() -> f64 {
+    total_mem_bytes() as f64 / 1048576.0
+}
+
 /// 打开设置窗口（已存在则置前并刷新值）
 pub fn show() {
     let mtm = MainThreadMarker::new().unwrap();
@@ -51,8 +60,34 @@ pub fn show() {
             sw.engine.selectItemAtIndex(if prefs.search_engine == "baidu" { 1 } else { 0 });
             sw.homepage.setStringValue(&NSString::from_str(&prefs.homepage));
             sw.cache.selectItemAtIndex(if prefs.cache_backend == "disk" { 1 } else { 0 });
+            // 滑块：由 quota_mb 反推物理内存百分比
+            let pct = (prefs.cache_quota_mb as f64 * 100.0 / total_mb()).clamp(1.0, 80.0);
+            sw.slider.setDoubleValue(pct);
             sw.download_dir.setStringValue(&NSString::from_str(&prefs.download_dir));
+            // 打开时居中于当前屏幕（而非默认左下角）
+            sw.window.center();
             sw.window.makeKeyAndOrderFront(None);
+        }
+    });
+    // 注意：update_slider_label 内部也 s.borrow()，必须在上面 borrow_mut
+    // 释放后调用，否则 RefCell 重入借用 panic（经 objc2 → ObjC 异常 → CEF abort）
+    update_slider_label();
+}
+
+/// 滑块拖动时实时更新"X% · Y MB"标签
+pub fn update_slider_label() {
+    SETTINGS.with(|s| {
+        if let Some(sw) = s.borrow().as_ref() {
+            let pct = sw.slider.doubleValue();
+            let mb = pct / 100.0 * total_mb();
+            let text = if mb >= 1024.0 {
+                format!("{pct:.0}% · {:.1} GB", mb / 1024.0)
+            } else {
+                format!("{pct:.0}% · {mb:.0} MB")
+            };
+            unsafe {
+                sw.slider_label.setStringValue(&NSString::from_str(&text));
+            }
         }
     });
 }
@@ -61,16 +96,15 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
     unsafe {
         let window = NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 330.0)),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(460.0, 380.0)),
             NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
             NSBackingStoreType::Buffered,
             false,
         );
         window.setTitle(&NSString::from_str("设置"));
 
-        // flipped 根视图
         let root = crate::shell::FlippedView::new(mtm);
-        root.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 330.0)));
+        root.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(460.0, 380.0)));
         window.setContentView(Some(&root));
 
         let app = objc2_app_kit::NSApp(mtm);
@@ -84,35 +118,48 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
             None,
             mtm,
         );
-        auto_switch.setFrame(NSRect::new(NSPoint::new(220.0, 24.0), NSSize::new(20.0, 20.0)));
+        auto_switch.setFrame(NSRect::new(NSPoint::new(230.0, 24.0), NSSize::new(20.0, 20.0)));
         root.addSubview(&auto_switch);
 
         root.addSubview(&label(mtm, "搜索引擎", 20.0, 64.0));
         let engine = NSPopUpButton::new(mtm);
-        engine.setFrame(NSRect::new(NSPoint::new(220.0, 60.0), NSSize::new(180.0, 26.0)));
+        engine.setFrame(NSRect::new(NSPoint::new(230.0, 60.0), NSSize::new(180.0, 26.0)));
         engine.addItemWithTitle(&NSString::from_str("必应"));
         engine.addItemWithTitle(&NSString::from_str("百度"));
         root.addSubview(&engine);
 
         root.addSubview(&label(mtm, "主页（新标签页）", 20.0, 104.0));
         let homepage = NSTextField::new(mtm);
-        homepage.setFrame(NSRect::new(NSPoint::new(220.0, 100.0), NSSize::new(200.0, 24.0)));
+        homepage.setFrame(NSRect::new(NSPoint::new(230.0, 100.0), NSSize::new(200.0, 24.0)));
         homepage.setPlaceholderString(Some(&NSString::from_str("about:start 或任意网址")));
         root.addSubview(&homepage);
 
         root.addSubview(&label(mtm, "缓存模式", 20.0, 144.0));
         let cache = NSPopUpButton::new(mtm);
-        cache.setFrame(NSRect::new(NSPoint::new(220.0, 140.0), NSSize::new(180.0, 26.0)));
-        cache.addItemWithTitle(&NSString::from_str("隐私（重启清空）"));
+        cache.setFrame(NSRect::new(NSPoint::new(230.0, 140.0), NSSize::new(180.0, 26.0)));
+        cache.addItemWithTitle(&NSString::from_str("内存（重启清空）"));
         cache.addItemWithTitle(&NSString::from_str("磁盘（保留登录态）"));
         root.addSubview(&cache);
 
-        root.addSubview(&label(mtm, "下载目录", 20.0, 184.0));
+        // 缓存容量滑块（物理内存百分比 1–80%）
+        root.addSubview(&label(mtm, "缓存容量", 20.0, 184.0));
+        let slider = NSSlider::new(mtm);
+        slider.setFrame(NSRect::new(NSPoint::new(170.0, 184.0), NSSize::new(170.0, 24.0)));
+        slider.setMinValue(1.0);
+        slider.setMaxValue(80.0);
+        slider.setContinuous(true);
+        slider.setTarget(target);
+        slider.setAction(Some(sel!(liteCacheSlider:)));
+        root.addSubview(&slider);
+        let slider_label = label(mtm, "", 350.0, 184.0);
+        root.addSubview(&slider_label);
+
+        root.addSubview(&label(mtm, "下载目录", 20.0, 224.0));
         let download_dir = NSTextField::new(mtm);
-        download_dir.setFrame(NSRect::new(NSPoint::new(220.0, 180.0), NSSize::new(200.0, 24.0)));
+        download_dir.setFrame(NSRect::new(NSPoint::new(230.0, 220.0), NSSize::new(200.0, 24.0)));
         root.addSubview(&download_dir);
 
-        root.addSubview(&label(mtm, "缓存模式修改后重启生效", 20.0, 224.0));
+        root.addSubview(&label(mtm, "缓存模式与容量重启后生效", 20.0, 264.0));
 
         let save = NSButton::buttonWithTitle_target_action(
             &NSString::from_str("保存"),
@@ -120,7 +167,7 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
             Some(sel!(liteSaveSettings:)),
             mtm,
         );
-        save.setFrame(NSRect::new(NSPoint::new(240.0, 270.0), NSSize::new(80.0, 30.0)));
+        save.setFrame(NSRect::new(NSPoint::new(250.0, 312.0), NSSize::new(80.0, 30.0)));
         save.setKeyEquivalent(&NSString::from_str("\r"));
         root.addSubview(&save);
 
@@ -130,10 +177,10 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
             Some(sel!(liteCancelSettings:)),
             mtm,
         );
-        cancel.setFrame(NSRect::new(NSPoint::new(330.0, 270.0), NSSize::new(80.0, 30.0)));
+        cancel.setFrame(NSRect::new(NSPoint::new(340.0, 312.0), NSSize::new(80.0, 30.0)));
         root.addSubview(&cancel);
 
-        SettingsWindow { window, auto_switch, engine, homepage, cache, download_dir }
+        SettingsWindow { window, auto_switch, engine, homepage, cache, slider, slider_label, download_dir }
     }
 }
 
@@ -148,6 +195,8 @@ pub fn save_and_close() {
             let homepage = sw.homepage.stringValue().to_string();
             let cache = if sw.cache.indexOfSelectedItem() == 1 { "disk" } else { "memory" };
             let dd = sw.download_dir.stringValue().to_string();
+            // 滑块百分比 → cache_quota_mb
+            let quota_mb = (sw.slider.doubleValue() / 100.0 * total_mb()).round().max(1.0) as u32;
             with_shell(|sh| {
                 let mut p = sh.prefs.borrow_mut();
                 p.auto_switch_new_tab = auto;
@@ -156,6 +205,7 @@ pub fn save_and_close() {
                     p.homepage = homepage.trim().to_string();
                 }
                 p.cache_backend = cache.to_string();
+                p.cache_quota_mb = quota_mb.max(64);
                 if !dd.trim().is_empty() && std::path::Path::new(dd.trim()).is_dir() {
                     p.download_dir = dd.trim().to_string();
                 }

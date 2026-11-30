@@ -48,6 +48,17 @@ fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("bundle 失败: {e}"))?;
         println!("已打包: {}", path.display());
 
+        // cef-rs bundle() 复制二进制后签名失配（code has no resources but
+        // signature indicates they must be present），Apple Silicon 强制签名，
+        // 对整个 .app 做 ad-hoc 重签（本地开发标准做法；分发时再正式签名）
+        let sign = std::process::Command::new("codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(&path)
+            .status()?;
+        if !sign.success() {
+            anyhow::bail!("codesign 重签失败");
+        }
+
         if no_run {
             return Ok(());
         }

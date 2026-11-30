@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lite-core", "crates/shell-linux"]
+members = ["crates/lite-core", "crates/shell-linux", "crates/shell-macos"]
 # vendor/cef-rs 是独立 workspace，排除以防其成员被自动并入本 workspace
 exclude = ["vendor"]
 

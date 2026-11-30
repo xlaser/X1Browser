@@ -120,6 +120,7 @@ define_class! {
     pub struct AddressField;
 
     impl AddressField {
+        /// 键盘聚焦（Cmd+L/Tab）：becomeFirstResponder 时全选
         #[unsafe(method(becomeFirstResponder))]
         unsafe fn become_first_responder(&self) -> Bool {
             let yes: Bool = msg_send![super(self), becomeFirstResponder];
@@ -127,6 +128,14 @@ define_class! {
                 self.selectText(None);
             }
             yes
+        }
+
+        /// 鼠标点击聚焦：super 先处理（becomeFirstResponder + 按点击位置
+        /// 定位光标，会覆盖 becomeFirstResponder 里的全选），返回后再全选覆盖
+        #[unsafe(method(mouseDown:))]
+        unsafe fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
+            let _: () = msg_send![super(self), mouseDown: event];
+            self.selectText(None);
         }
     }
 }

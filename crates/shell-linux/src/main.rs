@@ -7,7 +7,7 @@
 //! 跨平台重构后本 crate 仅在 Linux 编译实质代码；其他平台为空壳 stub。
 
 #[cfg(target_os = "linux")]
-mod bookmarks;
+mod bookmarks_bar;
 #[cfg(target_os = "linux")]
 mod bridge;
 #[cfg(target_os = "linux")]

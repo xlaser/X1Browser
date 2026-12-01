@@ -205,7 +205,16 @@ impl LiteAppDelegate {
 
 pub fn setup_application() {
     let mtm = MainThreadMarker::new().expect("Not running on the main thread");
-    NSApp(mtm).setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Regular);
+    let app = NSApp(mtm);
+    app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Regular);
+    // 强制浅色外观：不跟随系统深色模式，避免自绘浅色标签栏与系统深色工具栏黑白交错
+    unsafe {
+        if let Some(aqua) = objc2_app_kit::NSAppearance::appearanceNamed(
+            objc2_app_kit::NSAppearanceNameAqua,
+        ) {
+            app.setAppearance(Some(&aqua));
+        }
+    }
 }
 
 /// 创建 delegate、菜单、主窗口（窗口在 delegate 就绪后建，工具栏 target 才能接上）

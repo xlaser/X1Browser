@@ -27,6 +27,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSBezierPath", "NSStringDrawing", "NSAttributedString",
     "NSSavePanel", "NSAlert", "NSPopUpButton", "NSGraphics", "NSPanel",
     "NSCell", "objc2-core-foundation", "NSSlider", "NSImage",
+    "NSTrackingArea", "NSAppearance",
 ] }
 objc2-web-kit = { version = "0.3", features = [
     "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWebpagePreferences",

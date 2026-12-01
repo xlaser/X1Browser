@@ -3,6 +3,7 @@
 //! 数据存储：隐私模式 nonPersistentDataStore（纯内存零落盘）/ 磁盘模式 defaultDataStore。
 //! 布局用 flipped NSView（原点左上）：标签栏 36 → 工具栏 40 → 收藏栏 28 → 内容区。
 
+use crate::hover::HoverButton;
 use crate::tabbar::{TabBar, TABBAR_H};
 use lite_core::bookmarks::Bookmarks;
 use lite_core::prefs::Prefs;
@@ -97,6 +98,16 @@ pub fn sf_icon(name: &str) -> Retained<objc2_app_kit::NSImage> {
     }
 }
 
+/// 图标按钮（HoverButton：悬停变蓝，禁用灰），转回 NSButton 存入 Shell 字段
+fn icon_btn(icon: &str, action: objc2::runtime::Sel, mtm: MainThreadMarker) -> Retained<NSButton> {
+    let b = HoverButton::new(mtm);
+    unsafe {
+        b.setImage(Some(&sf_icon(icon)));
+        b.setAction(Some(action));
+    }
+    b.into_super()
+}
+
 /// 物理内存字节数（hw.memsize），缓存配额百分比换算用
 pub fn total_mem_bytes() -> u64 {
     let mut size: u64 = 0;
@@ -184,17 +195,11 @@ impl Shell {
             root.addSubview(&tabbar);
 
             let ty = TABBAR_H + 6.0;
-            let back = NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(""), None, Some(sel!(liteBack:)), mtm);
-            back.setImage(Some(&sf_icon("arrow.left")));
+            let back = icon_btn("arrow.left", sel!(liteBack:), mtm);
             back.setFrame(NSRect::new(NSPoint::new(8.0, ty), NSSize::new(32.0, 28.0)));
-            let fwd = NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(""), None, Some(sel!(liteForward:)), mtm);
-            fwd.setImage(Some(&sf_icon("arrow.right")));
+            let fwd = icon_btn("arrow.right", sel!(liteForward:), mtm);
             fwd.setFrame(NSRect::new(NSPoint::new(44.0, ty), NSSize::new(32.0, 28.0)));
-            let reload = NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(""), None, Some(sel!(liteReload:)), mtm);
-            reload.setImage(Some(&sf_icon("arrow.clockwise")));
+            let reload = icon_btn("arrow.clockwise", sel!(liteReload:), mtm);
             reload.setFrame(NSRect::new(NSPoint::new(80.0, ty), NSSize::new(32.0, 28.0)));
 
             let entry = AddressField::new(mtm).into_super();
@@ -205,15 +210,11 @@ impl Shell {
             entry.setAction(Some(sel!(liteNavigate:)));
             entry.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
 
-            let star = NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(""), None, Some(sel!(liteToggleBookmark:)), mtm);
-            star.setImage(Some(&sf_icon("star")));
+            let star = icon_btn("star", sel!(liteToggleBookmark:), mtm);
             star.setFrame(NSRect::new(NSPoint::new(w - 132.0, ty), NSSize::new(32.0, 28.0)));
             star.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
 
-            let gear = NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(""), None, Some(sel!(liteShowSettings:)), mtm);
-            gear.setImage(Some(&sf_icon("gear")));
+            let gear = icon_btn("gear", sel!(liteShowSettings:), mtm);
             gear.setFrame(NSRect::new(NSPoint::new(w - 96.0, ty), NSSize::new(32.0, 28.0)));
             gear.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
 
@@ -568,12 +569,13 @@ impl Shell {
             let mut x = 8.0;
             for (i, b) in items.iter().enumerate() {
                 let shown: String = b.title.chars().take(20).collect();
-                let btn = NSButton::buttonWithTitle_target_action(
-                    &NSString::from_str(&shown), None, Some(sel!(liteOpenBookmark:)), mtm);
+                let hb = HoverButton::new(mtm);
+                hb.setTitle(&NSString::from_str(&shown));
+                hb.setAction(Some(sel!(liteOpenBookmark:)));
+                let btn: Retained<NSButton> = hb.into_super();
                 let w = (shown.chars().count() as f64 * 13.0 + 16.0).min(220.0);
                 btn.setFrame(NSRect::new(NSPoint::new(x, 2.0), NSSize::new(w, BM_BAR_H - 4.0)));
                 btn.setTag(i as isize);
-                btn.setBordered(false);
                 btn.setTarget(target);
                 btn.setToolTip(Some(&NSString::from_str(&format!("{}\n{}", b.title, b.url))));
                 let menu = NSMenu::new(mtm);

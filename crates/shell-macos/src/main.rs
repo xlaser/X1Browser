@@ -5,6 +5,8 @@
 #[cfg(target_os = "macos")]
 mod delegates;
 #[cfg(target_os = "macos")]
+mod hover;
+#[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
 mod settings;

@@ -31,7 +31,7 @@ define_class! {
         unsafe fn draw_rect(&self, _rect: NSRect) {
             let bounds = self.bounds();
             // 背景
-            let bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.90, 0.91, 0.93, 1.0);
+            let bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.89, 0.90, 0.92, 1.0); // #E3E6EB 浅灰
             bg.setFill();
             NSBezierPath::fillRect(bounds);
 
@@ -50,9 +50,9 @@ define_class! {
                 let rect = NSRect::new(NSPoint::new(x + 1.0, 3.0), objc2_foundation::NSSize::new(w - 2.0, TABBAR_H - 3.0));
                 let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 6.0, 6.0);
                 let color = if active {
-                    NSColor::whiteColor()
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.97, 0.97, 0.98, 1.0) // #F7F8FA 近白
                 } else {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.82, 0.83, 0.86, 1.0)
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.84, 0.85, 0.88, 1.0) // #D6D9E0
                 };
                 color.setFill();
                 path.fill();
@@ -63,12 +63,12 @@ define_class! {
                 } else {
                     title.chars().take(max_chars).collect()
                 };
-                draw_text(&shown, x + 10.0, 10.0, 12.0, if active { 0.1 } else { 0.3 });
+                draw_text(&shown, x + 10.0, 10.0, 12.0, if active { 0.1 } else { 0.4 });
                 // 关闭 ×
-                draw_text("×", x + w - CLOSE_W + 5.0, 9.0, 13.0, 0.45);
+                draw_text("×", x + w - CLOSE_W + 5.0, 9.0, 13.0, 0.5);
             }
             // "+"
-            draw_text("+", n as f64 * w + 12.0, 8.0, 16.0, 0.35);
+            draw_text("+", n as f64 * w + 12.0, 8.0, 16.0, 0.4);
         }
 
         #[unsafe(method(mouseDown:))]

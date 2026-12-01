@@ -107,15 +107,15 @@ pub(crate) fn installed_browsers() -> lite_core::ua::Installed {
 /// 虚拟键码 kVK_ANSI_W
 const KEY_W: u16 = 0x0D;
 
-/// 是不是 Cmd+W（不带 Shift / Option / Ctrl）的按下事件。
-/// 键码和字符二选一匹配：中文输入法下字符可能取不到，非 US 键盘布局下键码又对不上
-fn is_cmd_w(kind: NSEventType, flags: NSEventModifierFlags, chars: Option<&str>, key_code: u16) -> bool {
+/// 是不是 Cmd+W（不带 Shift / Option / Ctrl）。
+/// 键码和字符二选一匹配：中文输入法下字符可能取不到，非 US 键盘布局下键码又对不上。
+///
+/// 只能在**键盘事件**上调用：`keyCode` / `charactersIgnoringModifiers` 对鼠标事件是非法的，
+/// 调用会抛 ObjC 异常，这个事件就没了
+fn is_cmd_w(flags: NSEventModifierFlags, chars: Option<&str>, key_code: u16) -> bool {
     let extra =
         NSEventModifierFlags::Shift | NSEventModifierFlags::Option | NSEventModifierFlags::Control;
-    if kind != NSEventType::KeyDown
-        || !flags.contains(NSEventModifierFlags::Command)
-        || flags.intersects(extra)
-    {
+    if !flags.contains(NSEventModifierFlags::Command) || flags.intersects(extra) {
         return false;
     }
     key_code == KEY_W || chars == Some("w")
@@ -132,10 +132,16 @@ define_class! {
     impl LiteWindow {
         #[unsafe(method(sendEvent:))]
         unsafe fn send_event(&self, event: &objc2_app_kit::NSEvent) {
-            let chars = event.charactersIgnoringModifiers().map(|s| s.to_string());
-            if is_cmd_w(event.r#type(), event.modifierFlags(), chars.as_deref(), event.keyCode()) {
-                with_shell(|sh| sh.close_current_tab());
-                return;
+            // 这里经过的是窗口收到的**每一个**事件（各种鼠标、键盘、滚轮…）。
+            // 只有 keyDown 才去读 keyCode / charactersIgnoringModifiers：它们对鼠标事件
+            // 是非法的，会抛 ObjC 异常，事件随之被吞——曾经因此整个窗口点不动、没有 hover。
+            // 这条路径由 examples/event_selftest.rs 守着
+            if event.r#type() == NSEventType::KeyDown {
+                let chars = event.charactersIgnoringModifiers().map(|s| s.to_string());
+                if is_cmd_w(event.modifierFlags(), chars.as_deref(), event.keyCode()) {
+                    with_shell(|sh| sh.close_current_tab());
+                    return;
+                }
             }
             let _: () = msg_send![super(self), sendEvent: event];
         }
@@ -781,18 +787,17 @@ impl Shell {
 mod tests {
     #[test]
     fn only_bare_cmd_w_matches() {
-        use objc2_app_kit::{NSEventModifierFlags as F, NSEventType as T};
+        use objc2_app_kit::{NSEventModifierFlags as F};
         const KEY_T: u16 = 0x11;
         let (cmd, none) = (F::Command, F::empty());
         // Cmd+W：按字符或按虚拟键码（中文输入法下字符可能取不到）都认
-        assert!(super::is_cmd_w(T::KeyDown, cmd, Some("w"), 0));
-        assert!(super::is_cmd_w(T::KeyDown, cmd, None, super::KEY_W));
-        // 不带 Cmd / 带 Shift / 不是按下事件 / 是别的键 / 多个字符：都不算
-        assert!(!super::is_cmd_w(T::KeyDown, none, Some("w"), super::KEY_W));
-        assert!(!super::is_cmd_w(T::KeyDown, cmd | F::Shift, Some("W"), super::KEY_W));
-        assert!(!super::is_cmd_w(T::KeyUp, cmd, Some("w"), super::KEY_W));
-        assert!(!super::is_cmd_w(T::KeyDown, cmd, Some("t"), KEY_T));
-        assert!(!super::is_cmd_w(T::KeyDown, cmd, Some("ww"), 0));
+        assert!(super::is_cmd_w(cmd, Some("w"), 0));
+        assert!(super::is_cmd_w(cmd, None, super::KEY_W));
+        // 不带 Cmd / 带 Shift / 是别的键 / 多个字符：都不算
+        assert!(!super::is_cmd_w(none, Some("w"), super::KEY_W));
+        assert!(!super::is_cmd_w(cmd | F::Shift, Some("W"), super::KEY_W));
+        assert!(!super::is_cmd_w(cmd, Some("t"), KEY_T));
+        assert!(!super::is_cmd_w(cmd, Some("ww"), 0));
     }
 
     /// 本机装了的浏览器应能从它们的 Info.plist 读到真实版本（只读元数据，不启动它们），

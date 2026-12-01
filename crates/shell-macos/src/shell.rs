@@ -12,10 +12,13 @@ use objc2::rc::Retained;
 use objc2::runtime::Bool;
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSColor, NSMenu, NSMenuItem, NSTextField, NSView, NSWindow,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSTitlebarSeparatorStyle,
+    NSBackingStoreType, NSButton, NSColor, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem,
+    NSTextField, NSView, NSWindow, NSWindowStyleMask, NSWindowWillCloseNotification,
+    NSWindowTitleVisibility, NSTitlebarSeparatorStyle,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
+use objc2_foundation::{
+    NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest,
+};
 use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -98,6 +101,44 @@ pub(crate) fn installed_browsers() -> lite_core::ua::Installed {
         chrome: major("Google Chrome"),
         edge: major("Microsoft Edge"),
         firefox: major("Firefox"),
+    }
+}
+
+/// 虚拟键码 kVK_ANSI_W
+const KEY_W: u16 = 0x0D;
+
+/// 是不是 Cmd+W（不带 Shift / Option / Ctrl）的按下事件。
+/// 键码和字符二选一匹配：中文输入法下字符可能取不到，非 US 键盘布局下键码又对不上
+fn is_cmd_w(kind: NSEventType, flags: NSEventModifierFlags, chars: Option<&str>, key_code: u16) -> bool {
+    let extra =
+        NSEventModifierFlags::Shift | NSEventModifierFlags::Option | NSEventModifierFlags::Control;
+    if kind != NSEventType::KeyDown
+        || !flags.contains(NSEventModifierFlags::Command)
+        || flags.intersects(extra)
+    {
+        return false;
+    }
+    key_code == KEY_W || chars == Some("w")
+}
+
+/// 主窗口：应用级快捷键在事件入口就处理。
+/// WKWebView 成为第一响应者时会在响应链里截走 Cmd 组合键，菜单上的快捷键收不到
+/// （Cmd+W 实测无效），所以这类按键不等菜单——窗口一收到就办。
+define_class! {
+    #[unsafe(super(NSWindow))]
+    #[thread_kind = MainThreadOnly]
+    pub struct LiteWindow;
+
+    impl LiteWindow {
+        #[unsafe(method(sendEvent:))]
+        unsafe fn send_event(&self, event: &objc2_app_kit::NSEvent) {
+            let chars = event.charactersIgnoringModifiers().map(|s| s.to_string());
+            if is_cmd_w(event.r#type(), event.modifierFlags(), chars.as_deref(), event.keyCode()) {
+                with_shell(|sh| sh.close_current_tab());
+                return;
+            }
+            let _: () = msg_send![super(self), sendEvent: event];
+        }
     }
 }
 
@@ -203,17 +244,22 @@ impl Shell {
         };
 
         let (window, tabbar, content, entry, back, fwd, reload, star, gear, bmbar, status) = unsafe {
-            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)),
-                NSWindowStyleMask::Titled
+            // 子类不自动继承父类的构造方法，按 Objective-C 的写法直接调同一个构造器
+            let window: Retained<LiteWindow> = msg_send![
+                super(LiteWindow::alloc(mtm).set_ivars(())),
+                initWithContentRect: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)),
+                styleMask: NSWindowStyleMask::Titled
                     | NSWindowStyleMask::Closable
                     | NSWindowStyleMask::Miniaturizable
                     | NSWindowStyleMask::Resizable
                     | NSWindowStyleMask::FullSizeContentView,
-                NSBackingStoreType::Buffered,
-                false,
-            );
+                backing: NSBackingStoreType::Buffered,
+                defer: false,
+            ];
+            let window: Retained<NSWindow> = window.into_super();
+            // 窗口对象由 Shell 持有到进程结束。AppKit 默认"关闭即 release"，那会让 Shell 里
+            // 留下一个悬垂引用（关窗口后点 dock 图标重开，就是在用已销毁的窗口）
+            window.setReleasedWhenClosed(false);
             window.setTitle(&NSString::from_str("X1 Browser"));
             // 工具栏 / 收藏栏露出的就是窗口背景：让它等于激活标签的颜色，页签才和工具栏连成一体
             let bg = crate::tabbar::CHROME_BG;
@@ -344,6 +390,15 @@ impl Shell {
             self.entry.setTarget(Some(target));
             self.star.setTarget(Some(target));
             self.gear.setTarget(Some(target));
+            // 关主窗口 = 退出应用（处理在 mac.rs 的 liteWindowWillClose:）
+            let window: &objc2::runtime::AnyObject =
+                &*(Retained::as_ptr(&self.window) as *const objc2::runtime::AnyObject);
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                target,
+                sel!(liteWindowWillClose:),
+                Some(NSWindowWillCloseNotification),
+                Some(window),
+            );
         }
     }
 
@@ -724,6 +779,22 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_bare_cmd_w_matches() {
+        use objc2_app_kit::{NSEventModifierFlags as F, NSEventType as T};
+        const KEY_T: u16 = 0x11;
+        let (cmd, none) = (F::Command, F::empty());
+        // Cmd+W：按字符或按虚拟键码（中文输入法下字符可能取不到）都认
+        assert!(super::is_cmd_w(T::KeyDown, cmd, Some("w"), 0));
+        assert!(super::is_cmd_w(T::KeyDown, cmd, None, super::KEY_W));
+        // 不带 Cmd / 带 Shift / 不是按下事件 / 是别的键 / 多个字符：都不算
+        assert!(!super::is_cmd_w(T::KeyDown, none, Some("w"), super::KEY_W));
+        assert!(!super::is_cmd_w(T::KeyDown, cmd | F::Shift, Some("W"), super::KEY_W));
+        assert!(!super::is_cmd_w(T::KeyUp, cmd, Some("w"), super::KEY_W));
+        assert!(!super::is_cmd_w(T::KeyDown, cmd, Some("t"), KEY_T));
+        assert!(!super::is_cmd_w(T::KeyDown, cmd, Some("ww"), 0));
+    }
+
     /// 本机装了的浏览器应能从它们的 Info.plist 读到真实版本（只读元数据，不启动它们），
     /// 且能解析出主版本；没装的为 None。无论装没装、装的哪款，各预设置出的标识都得可用。
     #[test]

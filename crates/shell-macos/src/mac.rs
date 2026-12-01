@@ -171,6 +171,13 @@ define_class! {
             crate::settings::update_ua_fields();
         }
 
+        /// 主窗口被关掉 = 退出应用。否则应用会留在 dock 里，成了一个点不开的图标
+        #[unsafe(method(liteWindowWillClose:))]
+        unsafe fn lite_window_will_close(&self, _notification: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::new().unwrap();
+            NSApp(mtm).terminate(None);
+        }
+
         /// 状态轮询（0.3s）：读 WKWebView 的 title/url/进度/前进后退同步 UI
         #[unsafe(method(litePoll:))]
         unsafe fn lite_poll(&self, _sender: Option<&AnyObject>) {
@@ -184,6 +191,16 @@ define_class! {
         #[unsafe(method(applicationShouldTerminate:))]
         unsafe fn application_should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
             NSApplicationTerminateReply::TerminateNow
+        }
+
+        /// 最后一个窗口关掉就退出，不在 dock 里留一个没有窗口的应用。
+        /// 主窗口自己关掉时另有 liteWindowWillClose: 直接触发退出（即使设置窗口还开着）
+        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+        unsafe fn application_should_terminate_after_last_window_closed(
+            &self,
+            _sender: &NSApplication,
+        ) -> Bool {
+            Bool::YES
         }
 
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]

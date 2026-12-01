@@ -34,6 +34,9 @@ const BAR_BG: (f64, f64, f64) = (0.89, 0.90, 0.92);
 /// 非激活标签 #D6D9E0；悬停提亮到 #E8EBF0
 const TAB_IDLE: (f64, f64, f64) = (0.84, 0.85, 0.88);
 const TAB_HOVER: (f64, f64, f64) = (0.91, 0.92, 0.94);
+/// 激活标签的标题：深蓝 #0B57D0
+const TITLE_ACTIVE: (f64, f64, f64) = (0.043, 0.341, 0.816);
+const TITLE_IDLE: (f64, f64, f64) = (0.4, 0.4, 0.4);
 /// 工具栏 / 收藏栏的背景，也是激活标签的颜色——两者必须同色，标签才和工具栏连成一体
 pub const CHROME_BG: (f64, f64, f64) = (1.0, 1.0, 1.0);
 
@@ -111,37 +114,18 @@ define_class! {
 
         #[unsafe(method(mouseDown:))]
         unsafe fn mouse_down(&self, event: &NSEvent) {
-            let p = self.convertPoint_fromView(event.locationInWindow(), None);
-            let middle = event.buttonNumber() == 2;
-            match self.target_at(p) {
-                Target::Plus => with_shell(|sh| {
-                    let home = sh.prefs.borrow().homepage.clone();
-                    sh.new_tab(&home);
-                }),
-                Target::Close(i) => with_shell(|sh| sh.close_tab(i as usize)),
-                // 中键点标签体也关闭
-                Target::Tab(i) => {
-                    if middle {
-                        with_shell(|sh| sh.close_tab(i as usize))
-                    } else {
-                        with_shell(|sh| sh.switch_tab(i as usize))
-                    }
-                }
-                Target::None => {
-                    // 空白处（含左侧按钮位）：拖动移动窗口，双击缩放——标签栏
-                    // 顶着透明标题栏，窗口得靠这里来拖
-                    if let Some(win) = self.window() {
-                        if event.clickCount() == 2 {
-                            win.zoom(None);
-                        } else {
-                            win.performWindowDragWithEvent(event);
-                        }
-                    }
-                    None
-                }
-            };
-            // 新建/关闭后布局已变：按鼠标实时位置刷新 hover
-            self.set_hover(self.current_target());
+            self.handle_click(event);
+        }
+
+        /// macOS 只把左键交给 mouseDown:（右键 → rightMouseDown:，中键 → otherMouseDown:），
+        /// 所以"中键关闭标签"必须在这里接——写在 mouseDown: 里永远执行不到
+        #[unsafe(method(otherMouseDown:))]
+        unsafe fn other_mouse_down(&self, event: &NSEvent) {
+            if event.buttonNumber() == 2 {
+                self.handle_click(event);
+            } else {
+                let _: () = msg_send![super(self), otherMouseDown: event];
+            }
         }
     }
 }
@@ -152,6 +136,42 @@ impl TabBar {
             target: Cell::new(Target::None),
         });
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// 左键：命中处动作（新建 / 关闭 / 切换），空白处拖动窗口、双击缩放；
+    /// 中键：点在标签上即关闭。mouseDown: 与 otherMouseDown: 都走这里
+    unsafe fn handle_click(&self, event: &NSEvent) {
+        let p = self.convertPoint_fromView(event.locationInWindow(), None);
+        let middle = event.buttonNumber() == 2;
+        match self.target_at(p) {
+            Target::Plus => with_shell(|sh| {
+                let home = sh.prefs.borrow().homepage.clone();
+                sh.new_tab(&home);
+            }),
+            Target::Close(i) => with_shell(|sh| sh.close_tab(i as usize)),
+            // 中键点标签体也关闭
+            Target::Tab(i) => {
+                if middle {
+                    with_shell(|sh| sh.close_tab(i as usize))
+                } else {
+                    with_shell(|sh| sh.switch_tab(i as usize))
+                }
+            }
+            Target::None => {
+                // 空白处（含左侧按钮位）：拖动移动窗口，双击缩放——标签栏
+                // 顶着透明标题栏，窗口得靠这里来拖
+                if let Some(win) = self.window() {
+                    if event.clickCount() == 2 {
+                        win.zoom(None);
+                    } else {
+                        win.performWindowDragWithEvent(event);
+                    }
+                }
+                None
+            }
+        };
+        // 新建/关闭后布局已变：按鼠标实时位置刷新 hover
+        self.set_hover(self.current_target());
     }
 
     /// 点 p（视图坐标）对应的点击目标
@@ -197,12 +217,13 @@ struct Shape {
     radius: f64,
 }
 
-/// 激活页签更高、向两侧微微展开（内缩更少），像从标签栏里凸出来的一个页签
+/// 激活页签更高、向两侧微微展开（内缩更少），像从标签栏里凸出来的一个页签。
+/// 非激活页签只内缩 1pt：用户嫌标签间距大、浪费空间
 fn shape(active: bool) -> Shape {
     if active {
         Shape { inset: 0.0, top: 3.0, radius: 8.0 }
     } else {
-        Shape { inset: 3.0, top: 7.0, radius: 6.0 }
+        Shape { inset: 1.0, top: 6.0, radius: 6.0 }
     }
 }
 
@@ -277,7 +298,7 @@ unsafe fn render(titles: &[String], current: usize, hover: Target, bounds: NSRec
             x + s.inset + 10.0,
             oy + s.top + (TABBAR_H - s.top - 15.0) / 2.0,
             12.0,
-            &gray(if active { 0.1 } else { 0.4 }),
+            &rgb(if active { TITLE_ACTIVE } else { TITLE_IDLE }),
         );
         // 关闭 ×：悬停变系统蓝
         let close = if hover == Target::Close(i as i32) {
@@ -355,10 +376,12 @@ mod tests {
         assert!(active.inset < idle.inset);
         // 两种页签都延伸到标签栏底边，底边与工具栏相接
         assert_eq!(TABBAR_H - active.top, 33.0);
-        assert_eq!(TABBAR_H - idle.top, 29.0);
+        assert_eq!(TABBAR_H - idle.top, 30.0);
         // 顶部圆角放得下；非激活页签内缩后仍远宽于最窄标签
         assert!(idle.radius * 2.0 <= TABBAR_H - idle.top);
         assert!(idle.inset * 2.0 < TAB_MIN);
+        // 相邻非激活页签之间只留一点缝：用户嫌间距大、浪费空间
+        assert_eq!(idle.inset * 2.0, 2.0);
     }
 
     #[test]

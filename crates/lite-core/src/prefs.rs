@@ -1,6 +1,6 @@
 //! 用户设置（settings.ini，内容整体加密存储——homepage 也是网址，
 //! 不落明文；加密为 XOR+base64 防扫描，非密码学强度）。
-//! 迁自原 shell.rs 的 Prefs，字段/默认值/格式不变。
+//! 迁自原 shell.rs 的 Prefs；之后新增的字段只追加键，旧版本读到会忽略。
 
 pub const SEARCH_BING: &str = "https://cn.bing.com/search?q=";
 pub const SEARCH_BAIDU: &str = "https://www.baidu.com/s?wd=";
@@ -25,6 +25,10 @@ pub struct Prefs {
     pub ask_download_path: bool,
     /// 默认下载目录（未开启询问时使用）
     pub download_dir: String,
+    /// 浏览器标识预设（见 ua::Preset）：chrome / edge / firefox / system / custom
+    pub ua_preset: String,
+    /// 自定义标识的 Chrome 主版本号（ua_preset == "custom" 时生效；0 = 未填，按最新稳定版）
+    pub ua_custom_major: u32,
 }
 
 impl Default for Prefs {
@@ -39,6 +43,8 @@ impl Default for Prefs {
             cache_quota_mb: 1024,
             ask_download_path: true,
             download_dir: crate::paths::downloads_dir().to_string_lossy().to_string(),
+            ua_preset: "chrome".into(),
+            ua_custom_major: 0,
         }
     }
 }
@@ -92,6 +98,21 @@ impl Prefs {
                             p.download_dir = d;
                         }
                     }
+                    "ua_preset" => {
+                        // 认不出的预设名忽略，保持默认
+                        let v = v.trim();
+                        if crate::ua::is_preset_key(v) {
+                            p.ua_preset = v.to_string();
+                        }
+                    }
+                    "ua_custom_major" => {
+                        if let Ok(n) = v.trim().parse::<u32>() {
+                            // 版本号至少为 1；上限只防手滑多敲几位
+                            if (1..=9999).contains(&n) {
+                                p.ua_custom_major = n;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -105,10 +126,10 @@ impl Prefs {
 
     pub fn save(&self) {
         let plain = format!(
-            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\n",
+            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\n",
             self.auto_switch_new_tab, self.search_engine, self.homepage,
             self.tab_min_width, self.tab_max_width, self.cache_backend, self.cache_quota_mb,
-            self.ask_download_path, self.download_dir
+            self.ask_download_path, self.download_dir, self.ua_preset, self.ua_custom_major
         );
         let enc = format!("LSET1:{}", crate::crypto::encrypt_ini(&plain));
         let _ = std::fs::write(Prefs::path(), enc);
@@ -129,9 +150,7 @@ mod tests {
 
     #[test]
     fn prefs_roundtrip() {
-        let tmp = std::env::temp_dir().join(format!("lite-core-prefs-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::env::set_var("HOME", &tmp);
+        let _home = crate::paths::test_support::TempHome::new("prefs");
         let mut p = Prefs::default();
         p.homepage = "https://example.org/".into();
         p.cache_backend = "disk".into();
@@ -139,6 +158,29 @@ mod tests {
         let q = Prefs::load();
         assert_eq!(q.homepage, "https://example.org/");
         assert_eq!(q.cache_backend, "disk");
-        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn ua_fields_roundtrip_and_old_files_default_to_chrome() {
+        let _home = crate::paths::test_support::TempHome::new("prefs-ua");
+        // 旧版 settings.ini 没有这两项 → 默认 Chrome、未填自定义版本
+        let mut p = Prefs::load();
+        assert_eq!(p.ua_preset, "chrome");
+        assert_eq!(p.ua_custom_major, 0);
+
+        p.ua_preset = "custom".into();
+        p.ua_custom_major = 120;
+        p.save();
+        let q = Prefs::load();
+        assert_eq!(q.ua_preset, "custom");
+        assert_eq!(q.ua_custom_major, 120);
+
+        // 认不出的预设名、离谱的版本号：忽略，保持默认
+        let plain = "ua_preset=netscape\nua_custom_major=99999\n";
+        let path = crate::paths::config_dir().join("settings.ini");
+        std::fs::write(path, format!("LSET1:{}", crate::crypto::encrypt_ini(plain))).unwrap();
+        let r = Prefs::load();
+        assert_eq!(r.ua_preset, "chrome");
+        assert_eq!(r.ua_custom_major, 0);
     }
 }

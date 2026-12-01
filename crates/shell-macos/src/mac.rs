@@ -166,6 +166,11 @@ define_class! {
             crate::settings::update_slider_label();
         }
 
+        #[unsafe(method(liteUaPreset:))]
+        unsafe fn lite_ua_preset(&self, _sender: Option<&AnyObject>) {
+            crate::settings::update_ua_fields();
+        }
+
         /// 状态轮询（0.3s）：读 WKWebView 的 title/url/进度/前进后退同步 UI
         #[unsafe(method(litePoll:))]
         unsafe fn lite_poll(&self, _sender: Option<&AnyObject>) {

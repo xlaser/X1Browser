@@ -112,9 +112,7 @@ mod tests {
     #[test]
     fn toggle_roundtrip_in_temp_dir() {
         // 用临时 HOME 隔离真实用户数据
-        let tmp = std::env::temp_dir().join(format!("lite-core-test-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::env::set_var("HOME", &tmp);
+        let _home = crate::paths::test_support::TempHome::new("bookmarks");
         let bs = Bookmarks::new();
         assert!(!bs.contains("https://a.example/"));
         assert!(bs.toggle("https://a.example/", "A"));
@@ -124,6 +122,5 @@ mod tests {
         assert!(bs2.contains("https://a.example/"));
         assert!(!bs2.toggle("https://a.example/", ""));
         assert!(bs2.all().is_empty());
-        std::fs::remove_dir_all(&tmp).ok();
     }
 }

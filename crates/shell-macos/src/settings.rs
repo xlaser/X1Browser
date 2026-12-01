@@ -1,8 +1,10 @@
 //! 设置对话框（独立 NSWindow 表单）。保存即写盘（lite-core Prefs），
-//! 主页/搜索引擎即时生效；缓存模式与容量重启生效。
+//! 主页/搜索引擎/浏览器标识即时生效；缓存模式与容量重启生效。
 //! 缓存容量用物理内存百分比滑块（1–80%）表达，默认纯内存缓存。
+//! 浏览器标识是一个下拉：Chrome / Edge / Firefox 稳定版、Safari（不伪装）、自定义版本。
 
-use crate::shell::{total_mem_bytes, with_shell};
+use crate::shell::{installed_browsers, total_mem_bytes, with_shell};
+use lite_core::ua::Preset;
 use objc2::rc::Retained;
 use objc2::{sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
@@ -21,10 +23,19 @@ struct SettingsWindow {
     slider: Retained<NSSlider>,
     slider_label: Retained<NSTextField>,
     download_dir: Retained<NSTextField>,
+    /// 浏览器标识下拉
+    ua: Retained<NSPopUpButton>,
+    /// 选"自定义版本…"时才显示：填 Chrome 主版本号
+    ua_custom: Retained<NSTextField>,
 }
 
 thread_local! {
     static SETTINGS: RefCell<Option<SettingsWindow>> = const { RefCell::new(None) };
+}
+
+/// 下拉里"自定义版本…"的序号
+fn custom_index() -> isize {
+    Preset::Custom(0).index() as isize
 }
 
 fn label(mtm: MainThreadMarker, text: &str, x: f64, y: f64) -> Retained<NSTextField> {
@@ -64,13 +75,29 @@ pub fn show() {
             let pct = (prefs.cache_quota_mb as f64 * 100.0 / total_mb()).clamp(1.0, 80.0);
             sw.slider.setDoubleValue(pct);
             sw.download_dir.setStringValue(&NSString::from_str(&prefs.download_dir));
+            // 浏览器标识：选中当前预设；下拉标题带当前能声明的版本号，每次打开时刷新
+            let preset = Preset::from_key(&prefs.ua_preset, prefs.ua_custom_major);
+            sw.ua.selectItemAtIndex(preset.index() as isize);
+            let titles = lite_core::ua::preset_titles_now(&installed_browsers());
+            for (i, title) in titles.iter().enumerate() {
+                if let Some(item) = sw.ua.itemAtIndex(i as isize) {
+                    item.setTitle(&NSString::from_str(title));
+                }
+            }
+            let custom = if prefs.ua_custom_major == 0 {
+                String::new()
+            } else {
+                prefs.ua_custom_major.to_string()
+            };
+            sw.ua_custom.setStringValue(&NSString::from_str(&custom));
+            sw.ua_custom.setHidden(sw.ua.indexOfSelectedItem() != custom_index());
             // 打开时居中于当前屏幕（而非默认左下角）
             sw.window.center();
             sw.window.makeKeyAndOrderFront(None);
         }
     });
     // 注意：update_slider_label 内部也 s.borrow()，必须在上面 borrow_mut
-    // 释放后调用，否则 RefCell 重入借用 panic（经 objc2 → ObjC 异常 → CEF abort）
+    // 释放后调用，否则 RefCell 重入借用 panic（经 objc2 → ObjC 异常 → abort）
     update_slider_label();
 }
 
@@ -92,11 +119,20 @@ pub fn update_slider_label() {
     });
 }
 
+/// 下拉切到"自定义版本…"时才显示版本号输入框
+pub fn update_ua_fields() {
+    SETTINGS.with(|s| {
+        if let Some(sw) = s.borrow().as_ref() {
+            sw.ua_custom.setHidden(sw.ua.indexOfSelectedItem() != custom_index());
+        }
+    });
+}
+
 fn build(mtm: MainThreadMarker) -> SettingsWindow {
     unsafe {
         let window = NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(460.0, 380.0)),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(460.0, 420.0)),
             NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
             NSBackingStoreType::Buffered,
             false,
@@ -104,7 +140,7 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         window.setTitle(&NSString::from_str("设置"));
 
         let root = crate::shell::FlippedView::new(mtm);
-        root.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(460.0, 380.0)));
+        root.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(460.0, 420.0)));
         window.setContentView(Some(&root));
 
         let app = objc2_app_kit::NSApp(mtm);
@@ -159,7 +195,23 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         download_dir.setFrame(NSRect::new(NSPoint::new(230.0, 220.0), NSSize::new(200.0, 24.0)));
         root.addSubview(&download_dir);
 
-        root.addSubview(&label(mtm, "缓存模式与容量重启后生效", 20.0, 264.0));
+        // 浏览器标识：报给网站看的名字（见 lite-core ua 模块）。标题带当前能声明的版本号
+        root.addSubview(&label(mtm, "浏览器标识", 20.0, 264.0));
+        let ua = NSPopUpButton::new(mtm);
+        ua.setFrame(NSRect::new(NSPoint::new(230.0, 260.0), NSSize::new(160.0, 26.0)));
+        for title in lite_core::ua::preset_titles_now(&installed_browsers()) {
+            ua.addItemWithTitle(&NSString::from_str(&title));
+        }
+        ua.setTarget(target);
+        ua.setAction(Some(sel!(liteUaPreset:)));
+        root.addSubview(&ua);
+        let ua_custom = NSTextField::new(mtm);
+        ua_custom.setFrame(NSRect::new(NSPoint::new(396.0, 262.0), NSSize::new(44.0, 22.0)));
+        ua_custom.setPlaceholderString(Some(&NSString::from_str("版本")));
+        ua_custom.setHidden(true);
+        root.addSubview(&ua_custom);
+
+        root.addSubview(&label(mtm, "浏览器标识对已打开的页面即时生效；缓存模式与容量重启后生效", 20.0, 304.0));
 
         let save = NSButton::buttonWithTitle_target_action(
             &NSString::from_str("保存"),
@@ -167,7 +219,7 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
             Some(sel!(liteSaveSettings:)),
             mtm,
         );
-        save.setFrame(NSRect::new(NSPoint::new(250.0, 312.0), NSSize::new(80.0, 30.0)));
+        save.setFrame(NSRect::new(NSPoint::new(250.0, 352.0), NSSize::new(80.0, 30.0)));
         save.setKeyEquivalent(&NSString::from_str("\r"));
         root.addSubview(&save);
 
@@ -177,10 +229,21 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
             Some(sel!(liteCancelSettings:)),
             mtm,
         );
-        cancel.setFrame(NSRect::new(NSPoint::new(340.0, 312.0), NSSize::new(80.0, 30.0)));
+        cancel.setFrame(NSRect::new(NSPoint::new(340.0, 352.0), NSSize::new(80.0, 30.0)));
         root.addSubview(&cancel);
 
-        SettingsWindow { window, auto_switch, engine, homepage, cache, slider, slider_label, download_dir }
+        SettingsWindow {
+            window,
+            auto_switch,
+            engine,
+            homepage,
+            cache,
+            slider,
+            slider_label,
+            download_dir,
+            ua,
+            ua_custom,
+        }
     }
 }
 
@@ -195,21 +258,40 @@ pub fn save_and_close() {
             let homepage = sw.homepage.stringValue().to_string();
             let cache = if sw.cache.indexOfSelectedItem() == 1 { "disk" } else { "memory" };
             let dd = sw.download_dir.stringValue().to_string();
+            let ua_index = sw.ua.indexOfSelectedItem();
+            let ua_custom = sw
+                .ua_custom
+                .stringValue()
+                .to_string()
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0);
             // 滑块百分比 → cache_quota_mb
             let quota_mb = (sw.slider.doubleValue() / 100.0 * total_mb()).round().max(1.0) as u32;
             with_shell(|sh| {
-                let mut p = sh.prefs.borrow_mut();
-                p.auto_switch_new_tab = auto;
-                p.search_engine = engine.to_string();
-                if !homepage.trim().is_empty() {
-                    p.homepage = homepage.trim().to_string();
+                {
+                    let mut p = sh.prefs.borrow_mut();
+                    p.auto_switch_new_tab = auto;
+                    p.search_engine = engine.to_string();
+                    if !homepage.trim().is_empty() {
+                        p.homepage = homepage.trim().to_string();
+                    }
+                    p.cache_backend = cache.to_string();
+                    p.cache_quota_mb = quota_mb.max(64);
+                    if !dd.trim().is_empty() && std::path::Path::new(dd.trim()).is_dir() {
+                        p.download_dir = dd.trim().to_string();
+                    }
+                    // 浏览器标识：下拉序号 → 预设；"自定义"时才采用输入框里的版本号
+                    let preset = Preset::from_index(ua_index.max(0) as usize, p.ua_custom_major);
+                    p.ua_preset = preset.key().to_string();
+                    if let (Preset::Custom(_), Some(n)) = (preset, ua_custom) {
+                        p.ua_custom_major = n;
+                    }
+                    p.save();
                 }
-                p.cache_backend = cache.to_string();
-                p.cache_quota_mb = quota_mb.max(64);
-                if !dd.trim().is_empty() && std::path::Path::new(dd.trim()).is_dir() {
-                    p.download_dir = dd.trim().to_string();
-                }
-                p.save();
+                // 浏览器标识对已开标签即时生效（后续请求用新标识，不重载页面）
+                sh.apply_user_agent_all();
             });
             sw.window.orderOut(None);
         }

@@ -1,7 +1,7 @@
 //! macOS 壳：NSWindow + 标签栏 + 工具栏 + 内容区，内容区放系统 WKWebView。
 //! 多标签：每标签一个 WKWebView，切换 = setHidden（不重载）。
 //! 数据存储：隐私模式 nonPersistentDataStore（纯内存零落盘）/ 磁盘模式 defaultDataStore。
-//! 布局用 flipped NSView（原点左上）：标签栏 36 → 工具栏 40 → 收藏栏 28 → 内容区。
+//! 布局用 flipped NSView（原点左上）：标签栏 36（兼作标题栏）→ 工具栏 40 → 收藏栏 28 → 内容区。
 
 use crate::hover::HoverButton;
 use crate::tabbar::{TabBar, TABBAR_H};
@@ -13,7 +13,7 @@ use objc2::runtime::Bool;
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSBackingStoreType, NSButton, NSMenu, NSMenuItem, NSTextField, NSView, NSWindow,
-    NSWindowStyleMask,
+    NSWindowStyleMask, NSWindowTitleVisibility, NSTitlebarSeparatorStyle,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
 use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
@@ -64,6 +64,41 @@ thread_local! {
 
 pub fn with_shell<R>(f: impl FnOnce(&Shell) -> R) -> Option<R> {
     SHELL.with(|s| s.borrow().as_deref().map(f))
+}
+
+/// 读某个已安装应用的真实版本（/Applications 或 ~/Applications 下的 `<app>.app`）；
+/// 没装返回 None。只读它的 Info.plist，不会加载或启动它。
+fn installed_version(app: &str) -> Option<String> {
+    use objc2_foundation::{NSBundle, NSString};
+    let home = std::env::var("HOME").ok()?;
+    let candidates = [
+        format!("/Applications/{app}.app"),
+        format!("{home}/Applications/{app}.app"),
+    ];
+    for path in candidates {
+        let Some(bundle) = NSBundle::bundleWithPath(&NSString::from_str(&path)) else {
+            continue;
+        };
+        let Some(version) = bundle.objectForInfoDictionaryKey(&NSString::from_str(
+            "CFBundleShortVersionString",
+        )) else {
+            continue;
+        };
+        if let Ok(s) = version.downcast::<NSString>() {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+/// 本机已安装的各浏览器主版本：设置里选"XX 稳定版"时优先用真实版本号
+pub(crate) fn installed_browsers() -> lite_core::ua::Installed {
+    let major = |app: &str| installed_version(app).and_then(|v| lite_core::ua::parse_major(&v));
+    lite_core::ua::Installed {
+        chrome: major("Google Chrome"),
+        edge: major("Microsoft Edge"),
+        firefox: major("Firefox"),
+    }
 }
 
 /// flipped 容器视图（原点左上，简化自上而下布局）
@@ -174,11 +209,18 @@ impl Shell {
                 NSWindowStyleMask::Titled
                     | NSWindowStyleMask::Closable
                     | NSWindowStyleMask::Miniaturizable
-                    | NSWindowStyleMask::Resizable,
+                    | NSWindowStyleMask::Resizable
+                    | NSWindowStyleMask::FullSizeContentView,
                 NSBackingStoreType::Buffered,
                 false,
             );
             window.setTitle(&NSString::from_str("X1 Browser"));
+            // 标题栏并入标签栏（Chrome / Safari 的做法）：标题栏透明、不显示标题，
+            // 内容顶到窗口上沿，红黄绿按钮浮在标签栏左侧（标签栏留了 LEFT_INSET）。
+            // 窗口本身由标签栏空白处拖动，见 TabBar::mouse_down。
+            window.setTitlebarAppearsTransparent(true);
+            window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+            window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
             window.center();
 
             let root = FlippedView::new(mtm);
@@ -344,12 +386,10 @@ impl Shell {
                 objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
                     | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
             );
-            // 现代浏览器 UA：WKWebView 默认 UA 是老 Safari 格式，bilibili 等
-            // 站点会判定"版本过低"拒绝服务。声明为 Chrome 130（macOS）兼容性最好。
-            webview.setCustomUserAgent(Some(&NSString::from_str(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
-                 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-            )));
+            // 浏览器标识按设置来（见 lite_core::ua）。默认声明成 Chrome：WKWebView 默认的
+            // Safari 形态 UA 会被 bilibili 等站点判为"版本过低"。
+            let ua = self.user_agent().map(|s| NSString::from_str(&s));
+            webview.setCustomUserAgent(ua.as_deref());
             let nav = crate::delegates::shared_navigation_delegate();
             webview.setNavigationDelegate(Some(&nav));
             // 弹窗接管：注入 window.open 覆写脚本 + "popup" message handler
@@ -364,6 +404,23 @@ impl Shell {
             );
             ucc.addUserScript(&script);
             webview
+        }
+    }
+
+    /// 当前设置对应的浏览器标识；None = 不伪装（用系统 WebView 默认的 UA）
+    fn user_agent(&self) -> Option<String> {
+        let preset = {
+            let p = self.prefs.borrow();
+            lite_core::ua::Preset::from_key(&p.ua_preset, p.ua_custom_major)
+        };
+        lite_core::ua::resolve_now(preset, &installed_browsers())
+    }
+
+    /// 给所有已开标签换上当前标识（设置保存后调用；对后续请求生效，不重载页面）
+    pub fn apply_user_agent_all(&self) {
+        let ua = self.user_agent().map(|s| NSString::from_str(&s));
+        for t in self.tabs.borrow().iter() {
+            unsafe { t.webview.setCustomUserAgent(ua.as_deref()) };
         }
     }
 
@@ -657,5 +714,28 @@ impl Shell {
                 None => self.status.setHidden(true),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// 本机装了的浏览器应能从它们的 Info.plist 读到真实版本（只读元数据，不启动它们），
+    /// 且能解析出主版本；没装的为 None。无论装没装、装的哪款，各预设置出的标识都得可用。
+    #[test]
+    fn reads_installed_browsers_and_resolves_presets() {
+        use lite_core::ua::Preset;
+        let installed = objc2::rc::autoreleasepool(|_| super::installed_browsers());
+        eprintln!("本机已装浏览器主版本: {installed:?}");
+        assert!([installed.chrome, installed.edge, installed.firefox]
+            .into_iter()
+            .flatten()
+            .all(|m| m >= 1));
+
+        for key in ["chrome", "edge", "firefox", "custom"] {
+            let ua = lite_core::ua::resolve_now(Preset::from_key(key, 0), &installed);
+            assert!(ua.is_some_and(|u| u.starts_with("Mozilla/5.0")), "{key}");
+        }
+        // "不伪装"预设不产生 UA
+        assert!(lite_core::ua::resolve_now(Preset::System, &installed).is_none());
     }
 }

@@ -12,7 +12,7 @@ use objc2::rc::Retained;
 use objc2::runtime::Bool;
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSMenu, NSMenuItem, NSTextField, NSView, NSWindow,
+    NSBackingStoreType, NSButton, NSColor, NSMenu, NSMenuItem, NSTextField, NSView, NSWindow,
     NSWindowStyleMask, NSWindowTitleVisibility, NSTitlebarSeparatorStyle,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
@@ -215,6 +215,11 @@ impl Shell {
                 false,
             );
             window.setTitle(&NSString::from_str("X1 Browser"));
+            // 工具栏 / 收藏栏露出的就是窗口背景：让它等于激活标签的颜色，页签才和工具栏连成一体
+            let bg = crate::tabbar::CHROME_BG;
+            window.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                bg.0, bg.1, bg.2, 1.0,
+            )));
             // 标题栏并入标签栏（Chrome / Safari 的做法）：标题栏透明、不显示标题，
             // 内容顶到窗口上沿，红黄绿按钮浮在标签栏左侧（标签栏留了 LEFT_INSET）。
             // 窗口本身由标签栏空白处拖动，见 TabBar::mouse_down。

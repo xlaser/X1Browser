@@ -5,6 +5,8 @@
 //! 弹性区间/拖拽重排为后续迭代。
 //! hover：× 与 "+" 悬停变系统蓝，非激活标签悬停底色提亮。hover 目标每次绘制
 //! 都按鼠标实时位置重算（不只信缓存），标签增减/窗口缩放后不会错位。
+//! 标签外形是"页签"：顶部两角圆、底部直角。激活标签更高、向两侧微微展开，颜色
+//! 与工具栏相同，和工具栏连成一体；非激活标签矮一截、左右内缩。
 
 use crate::shell::with_shell;
 use objc2::rc::Retained;
@@ -26,6 +28,14 @@ const PLUS_W: f64 = 36.0;
 const CLOSE_W: f64 = 22.0;
 const TAB_MAX: f64 = 200.0;
 const TAB_MIN: f64 = 80.0;
+
+/// 标签栏底色 #E3E6EB
+const BAR_BG: (f64, f64, f64) = (0.89, 0.90, 0.92);
+/// 非激活标签 #D6D9E0；悬停提亮到 #E8EBF0
+const TAB_IDLE: (f64, f64, f64) = (0.84, 0.85, 0.88);
+const TAB_HOVER: (f64, f64, f64) = (0.91, 0.92, 0.94);
+/// 工具栏 / 收藏栏的背景，也是激活标签的颜色——两者必须同色，标签才和工具栏连成一体
+pub const CHROME_BG: (f64, f64, f64) = (1.0, 1.0, 1.0);
 
 /// 鼠标所在的点击目标（同时也是绘制 hover 的依据）
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -90,59 +100,13 @@ define_class! {
 
         #[unsafe(method(drawRect:))]
         unsafe fn draw_rect(&self, _rect: NSRect) {
-            let bounds = self.bounds();
-            // 背景
-            rgb(0.89, 0.90, 0.92).setFill(); // #E3E6EB 浅灰
-            NSBezierPath::fillRect(bounds);
-
             let Some((titles, current)) = with_shell(|sh| {
                 let tabs = sh.tabs.borrow();
                 let titles: Vec<String> = tabs.iter().map(|t| t.title.borrow().clone()).collect();
                 (titles, sh.current.get())
             }) else { return };
-
-            let n = titles.len();
-            let w = tab_width(n, bounds.size.width);
             let hover = self.current_target();
-            for (i, title) in titles.iter().enumerate() {
-                let x = LEFT_INSET + i as f64 * w;
-                let active = i == current;
-                let on_tab = matches!(hover, Target::Tab(j) | Target::Close(j) if j == i as i32);
-                // 标签底：激活近白；非激活悬停提亮；其余浅灰
-                let rect = NSRect::new(NSPoint::new(x + 1.0, 3.0), NSSize::new(w - 2.0, TABBAR_H - 3.0));
-                let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 6.0, 6.0);
-                let color = if active {
-                    rgb(0.97, 0.97, 0.98) // #F7F8FA
-                } else if on_tab {
-                    rgb(0.91, 0.92, 0.94) // #E8EBF0
-                } else {
-                    rgb(0.84, 0.85, 0.88) // #D6D9E0
-                };
-                color.setFill();
-                path.fill();
-                // 标题（截断适配宽度）
-                let max_chars = ((w - CLOSE_W - 16.0) / 12.0).max(1.0) as usize;
-                let shown: String = if title.is_empty() {
-                    "新标签页".into()
-                } else {
-                    title.chars().take(max_chars).collect()
-                };
-                draw_text(&shown, x + 10.0, 10.0, 12.0, &gray(if active { 0.1 } else { 0.4 }));
-                // 关闭 ×：悬停变系统蓝
-                let close = if hover == Target::Close(i as i32) {
-                    NSColor::systemBlueColor()
-                } else {
-                    gray(0.5)
-                };
-                draw_text("×", x + w - CLOSE_W + 5.0, 9.0, 13.0, &close);
-            }
-            // "+"：悬停变系统蓝
-            let plus = if hover == Target::Plus {
-                NSColor::systemBlueColor()
-            } else {
-                gray(0.4)
-            };
-            draw_text("+", LEFT_INSET + n as f64 * w + 12.0, 8.0, 16.0, &plus);
+            render(&titles, current, hover, self.bounds());
         }
 
         #[unsafe(method(mouseDown:))]
@@ -223,6 +187,121 @@ impl TabBar {
     }
 }
 
+/// 页签的外形尺寸
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Shape {
+    /// 相对自己槽位的左右内缩
+    inset: f64,
+    /// 顶边距标签栏顶边
+    top: f64,
+    radius: f64,
+}
+
+/// 激活页签更高、向两侧微微展开（内缩更少），像从标签栏里凸出来的一个页签
+fn shape(active: bool) -> Shape {
+    if active {
+        Shape { inset: 0.0, top: 3.0, radius: 8.0 }
+    } else {
+        Shape { inset: 3.0, top: 7.0, radius: 6.0 }
+    }
+}
+
+/// 页签路径：顶部两角圆、底部直角（底边贴着工具栏；激活时两者同色，看不出分界）。
+/// 坐标是 flipped 的（y 向下），圆角用三次贝塞尔手画，不依赖角度方向约定
+unsafe fn tab_shape(rect: NSRect, radius: f64) -> Retained<NSBezierPath> {
+    let (x0, y0) = (rect.origin.x, rect.origin.y);
+    let (x1, y1) = (x0 + rect.size.width, y0 + rect.size.height);
+    let r = radius.min(rect.size.width / 2.0).min(rect.size.height);
+    // 三次贝塞尔近似 1/4 圆时，控制点到圆弧端点的距离
+    let k = 0.5522847498 * r;
+    let path = NSBezierPath::bezierPath();
+    path.moveToPoint(NSPoint::new(x0, y1));
+    path.lineToPoint(NSPoint::new(x0, y0 + r));
+    path.curveToPoint_controlPoint1_controlPoint2(
+        NSPoint::new(x0 + r, y0),
+        NSPoint::new(x0, y0 + r - k),
+        NSPoint::new(x0 + r - k, y0),
+    );
+    path.lineToPoint(NSPoint::new(x1 - r, y0));
+    path.curveToPoint_controlPoint1_controlPoint2(
+        NSPoint::new(x1, y0 + r),
+        NSPoint::new(x1 - r + k, y0),
+        NSPoint::new(x1, y0 + r - k),
+    );
+    path.lineToPoint(NSPoint::new(x1, y1));
+    path.closePath();
+    path
+}
+
+/// 标签栏的全部绘制（背景、各标签、"+"）。不依赖 Shell；bounds.origin 可以不为 0，
+/// 离屏预览时借此把几个场景排进同一张图
+unsafe fn render(titles: &[String], current: usize, hover: Target, bounds: NSRect) {
+    let (ox, oy) = (bounds.origin.x, bounds.origin.y);
+    rgb(BAR_BG).setFill();
+    NSBezierPath::fillRect(bounds);
+
+    let n = titles.len();
+    let w = tab_width(n, bounds.size.width);
+    for (i, title) in titles.iter().enumerate() {
+        let active = i == current;
+        let on_tab = matches!(hover, Target::Tab(j) | Target::Close(j) if j == i as i32);
+        let s = shape(active);
+        let x = ox + LEFT_INSET + i as f64 * w;
+        // 页签底色：激活 = 工具栏色；非激活悬停提亮；其余浅灰
+        let color = if active {
+            rgb(CHROME_BG)
+        } else if on_tab {
+            rgb(TAB_HOVER)
+        } else {
+            rgb(TAB_IDLE)
+        };
+        color.setFill();
+        tab_shape(
+            NSRect::new(
+                NSPoint::new(x + s.inset, oy + s.top),
+                NSSize::new(w - 2.0 * s.inset, TABBAR_H - s.top),
+            ),
+            s.radius,
+        )
+        .fill();
+
+        // 标题（截断适配宽度）与关闭 ×，各自在页签内垂直居中
+        let max_chars = ((w - 2.0 * s.inset - CLOSE_W - 16.0) / 12.0).max(1.0) as usize;
+        let shown: String = if title.is_empty() {
+            "新标签页".into()
+        } else {
+            title.chars().take(max_chars).collect()
+        };
+        draw_text(
+            &shown,
+            x + s.inset + 10.0,
+            oy + s.top + (TABBAR_H - s.top - 15.0) / 2.0,
+            12.0,
+            &gray(if active { 0.1 } else { 0.4 }),
+        );
+        // 关闭 ×：悬停变系统蓝
+        let close = if hover == Target::Close(i as i32) {
+            NSColor::systemBlueColor()
+        } else {
+            gray(0.5)
+        };
+        draw_text(
+            "×",
+            x + w - s.inset - CLOSE_W + 5.0,
+            oy + s.top + (TABBAR_H - s.top - 16.0) / 2.0,
+            13.0,
+            &close,
+        );
+    }
+    // "+"：悬停变系统蓝
+    let plus = if hover == Target::Plus {
+        NSColor::systemBlueColor()
+    } else {
+        gray(0.4)
+    };
+    draw_text("+", ox + LEFT_INSET + n as f64 * w + 12.0, oy + 8.0, 16.0, &plus);
+}
+
 /// 标签宽度：n×max ≤ 可用（扣除左侧按钮位和 +）→ 全用 max；否则均分 clamp[min,max]
 fn tab_width(n: usize, total: f64) -> f64 {
     if n == 0 {
@@ -266,6 +345,20 @@ mod tests {
 
     fn approx(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn active_tab_stands_out() {
+        let (active, idle) = (shape(true), shape(false));
+        // 激活页签更高、向两侧展开
+        assert!(active.top < idle.top);
+        assert!(active.inset < idle.inset);
+        // 两种页签都延伸到标签栏底边，底边与工具栏相接
+        assert_eq!(TABBAR_H - active.top, 33.0);
+        assert_eq!(TABBAR_H - idle.top, 29.0);
+        // 顶部圆角放得下；非激活页签内缩后仍远宽于最窄标签
+        assert!(idle.radius * 2.0 <= TABBAR_H - idle.top);
+        assert!(idle.inset * 2.0 < TAB_MIN);
     }
 
     #[test]
@@ -356,10 +449,75 @@ unsafe fn draw_text(s: &str, x: f64, y: f64, size: f64, color: &NSColor) {
     text.drawAtPoint_withAttributes(NSPoint::new(x, y), Some(&attrs));
 }
 
-unsafe fn rgb(r: f64, g: f64, b: f64) -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0)
+unsafe fn rgb(c: (f64, f64, f64)) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(c.0, c.1, c.2, 1.0)
 }
 
 unsafe fn gray(v: f64) -> Retained<NSColor> {
-    rgb(v, v, v)
+    rgb((v, v, v))
+}
+
+/// 离屏把标签栏画成 PNG——不创建窗口、不上屏，用来核对观感。
+///   cargo test -p shell-macos -- --ignored render_preview --nocapture
+/// 输出 /tmp/lite-tabbar-preview.png。
+#[cfg(test)]
+mod preview {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn render_preview_png() {
+        use objc2::AnyThread;
+        use objc2_app_kit::{NSBitmapImageRep, NSBitmapImageFileType, NSImage};
+        objc2::rc::autoreleasepool(|_| unsafe {
+            // 每个场景 84pt 高：标签栏 36 + 工具栏 40 + 收藏栏 8（与实际布局一致）
+            let (w, row) = (1143.0, 84.0);
+            let scenes: [(&[&str], usize, Target); 4] = [
+                (&["新标签页", "新标签页", "新标签页"], 1, Target::None),
+                (&["新标签页", "新标签页", "新标签页"], 1, Target::Tab(2)),
+                (&["新标签页"], 0, Target::None),
+                (
+                    &[
+                        "洛谷", "GitHub", "Example Domain — IANA", "百度一下，你就知道",
+                        "新标签页", "在线判题", "文档", "设置",
+                    ],
+                    4,
+                    Target::Close(6),
+                ),
+            ];
+            let height = row * scenes.len() as f64;
+            let whole = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, height));
+            #[allow(deprecated)]
+            let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(w, height));
+            #[allow(deprecated)]
+            image.lockFocusFlipped(true);
+            // 窗口背景 = 工具栏背景
+            rgb(CHROME_BG).setFill();
+            NSBezierPath::fillRect(whole);
+            for (i, (titles, current, hover)) in scenes.iter().enumerate() {
+                let y0 = i as f64 * row;
+                let titles: Vec<String> = titles.iter().map(|s| s.to_string()).collect();
+                let bar = NSRect::new(NSPoint::new(0.0, y0), NSSize::new(w, TABBAR_H));
+                render(&titles, *current, *hover, bar);
+                // 场景之间的分隔线
+                gray(0.85).setFill();
+                NSBezierPath::fillRect(NSRect::new(
+                    NSPoint::new(0.0, y0 + row - 1.0),
+                    NSSize::new(w, 1.0),
+                ));
+            }
+            #[allow(deprecated)]
+            image.unlockFocus();
+
+            let tiff = image.TIFFRepresentation().expect("TIFF");
+            let rep = NSBitmapImageRep::imageRepWithData(&tiff).expect("位图");
+            let props: Retained<NSDictionary<_, _>> = NSDictionary::new();
+            let png = rep
+                .representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
+                .expect("PNG");
+            let path = "/tmp/lite-tabbar-preview.png";
+            assert!(png.writeToFile_atomically(&NSString::from_str(path), true));
+            eprintln!("预览图: {path}  {}×{} px", rep.pixelsWide(), rep.pixelsHigh());
+        });
+    }
 }

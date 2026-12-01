@@ -78,8 +78,12 @@ LITE_HEARTBEAT=1 ./platform/linux/run.sh # 心跳与 browser 创建日志
 
 ## 已知限制
 
-- **H.264/AAC 不可用**：CEF 官方二进制因 MPEG-LA 专利许可一律不含专有编解码器（所有平台）。
-  WebM（VP8/VP9/AV1）+ MP3 正常。macOS 上自编译含专有编解码器的 CEF 可行（arm64 原生工具链），路径预留。
+- **H.264/AAC（macOS 已解决）**：CEF 官方二进制因 MPEG-LA 专利许可不含专有编解码器。macOS 版已通过
+  **自编译 CEF 158**（`proprietary_codecs=true ffmpeg_branding="Chrome"`）解决——bilibili 1080P 等
+  H.264 站点实测可播。完整可复现流程见 `platform/macos/build-cef.sh`（约 1–2 小时编译，需 ~40GB 磁盘）。
+  Linux 版仍用官方 CEF 二进制，H.264 不可用（WebM/MP3 正常）。
+- **自编译 CEF 分发包**：`/Volumes/Develop/cef-binary-distrib/cef_binary_158..._macosarm64_minimal`，
+  构建时设 `CEF_PATH` 指向它；`./platform/macos/build-cef.sh --from-step 6` 可单独重打 X1Browser。
 - **Linux CPU 占用偏高**：主进程约 1 核忙等（麒麟 XWayland 与 CEF X 交互的已知问题，详见 kylin-notes）。
 - **Linux GPU**：海思显卡无用户态驱动，走 SwiftShader 软渲染（`--disable-gpu`）；macOS 无此限制。
 - macOS 首版未含：弹性 tab 宽度区间、拖拽重排、配额 LRU 驱逐（后续迭代）。

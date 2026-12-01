@@ -47,6 +47,9 @@ EOF
 # ad-hoc 签名（Apple Silicon 要求）
 codesign --force --deep --sign - "$APP" 2>/dev/null
 
+# 记下这份产物是哪种构建，run-macos.sh 据此判断要不要重新打包
+echo "$PROFILE" > target/bundle/.profile
+
 echo "✅ 打包完成: $APP"
 du -sh "$APP" | awk '{print "   体积:", $1}'
 echo "   运行: open $APP"

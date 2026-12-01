@@ -18,20 +18,23 @@
 
 ## 构建与运行
 
-### macOS（Apple Silicon）
+### macOS（Apple Silicon，macOS 12+）
 
-依赖：Rust、Xcode（clang）、cmake + ninja（`pip3 install cmake ninja` 或 brew）。
-CEF 二进制由 cef-rs 构建脚本自动下载（macosarm64），或 `CEF_PATH` 指向预下载目录。
+依赖：Rust、Xcode 命令行工具（`xcode-select --install`）。不需要 CEF / Chromium / cmake：
+页面由系统自带的 WebKit 渲染，`.app` 只有约 700 KB。
 
 ```sh
-./platform/macos/run-macos.sh          # 构建 + 打包 .app + 启动
-./platform/macos/run-macos.sh https://www.baidu.com
+./platform/macos/run-macos.sh                        # 启动；源码有改动或还没打包时先自动打包
+./platform/macos/run-macos.sh https://www.baidu.com  # 启动并打开指定网址
+./platform/macos/run-macos.sh --help                 # --debug / --new / --console / --build-only …
 
-# 仅构建
-cargo build -p shell-macos
-# 打包产物
-target/bundle/X1Browser.app
+# 只打包不启动
+./platform/macos/make-app.sh                         # release（分发用）
+./platform/macos/make-app.sh debug                   # debug
 ```
+
+打包产物：`target/bundle/X1Browser.app`。
+设置与收藏：`~/Library/Application Support/X1Browser/`（`settings.ini`、`bookmarks.dat`）。
 
 ### Linux（银河麒麟 V10 SP1 aarch64）
 
@@ -59,7 +62,7 @@ LITE_HEARTBEAT=1 ./platform/linux/run.sh # 心跳与 browser 创建日志
 - 收藏夹：☆/★ 收藏当前页，收藏栏左键打开/中键新标签/右键重命名删除；加密存储（XOR+base64 防扫描，非密码学强度）
 - 设置：自动切换新标签、搜索引擎（必应/百度）、主页、缓存模式（隐私/disk）、下载目录
 - 地址栏智能判定：URL 直达 / 搜索词走搜索引擎；内置起始页（零网络请求）
-- 隐私模式（默认）：缓存重启即清（Linux: /dev/shm；macOS: 每次启动唯一临时目录，退出删除）
+- 隐私模式（默认）：缓存重启即清（Linux: /dev/shm；macOS: WKWebView 的 nonPersistentDataStore，纯内存零落盘）
 
 **macOS**：
 - 多标签：切换即时显示不重载、中键关闭、页面链接/弹窗自动开新标签

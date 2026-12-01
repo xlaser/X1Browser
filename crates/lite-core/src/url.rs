@@ -16,9 +16,10 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
-/// 内置起始页（零网络请求的本地提示页）。modifier = "Ctrl"/"Cmd"。
-pub fn start_page_uri(modifier: &str) -> String {
-    let html = format!(
+/// 内置起始页 HTML 原文（零网络请求的本地提示页）。modifier = "Ctrl"/"Cmd"。
+/// macOS 壳用 loadHTMLString 直接加载；Linux 壳用 start_page_uri 走 data: URL。
+pub fn start_page_html(modifier: &str) -> String {
+    format!(
         concat!(
             "<!doctype html><html><head><meta charset='utf-8'><title>新标签页</title><style>",
             "html,body{{height:100%;margin:0}}body{{display:flex;align-items:center;justify-content:center;",
@@ -36,8 +37,12 @@ pub fn start_page_uri(modifier: &str) -> String {
             "</div></body></html>"
         ),
         m = modifier
-    );
-    format!("data:text/html;charset=utf-8,{}", url_encode(&html))
+    )
+}
+
+/// 内置起始页的 data: URL（Linux 壳用）
+pub fn start_page_uri(modifier: &str) -> String {
+    format!("data:text/html;charset=utf-8,{}", url_encode(&start_page_html(modifier)))
 }
 
 pub fn looks_like_url(s: &str) -> bool {

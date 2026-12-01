@@ -1,0 +1,253 @@
+//! WKWebView 的 delegate：导航策略 / 弹窗接管 / 下载。
+//! 全局单例；回调按 webview 指针匹配标签（Shell::tab_for_webview）。
+//! 回调内只读参数、纯 AppKit 更新，不调 WebKit 的阻塞 API。
+
+use crate::shell::with_shell;
+use block2::DynBlock;
+use objc2::{
+    define_class, msg_send,
+    rc::Retained,
+    runtime::{NSObject, NSObjectProtocol, ProtocolObject},
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly,
+};
+use objc2_app_kit::NSSavePanel;
+use objc2_foundation::{NSError, NSString, NSURL, NSURLResponse};
+use objc2_web_kit::{
+    WKDownload, WKDownloadDelegate, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
+    WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKWebView,
+    WKScriptMessage, WKScriptMessageHandler, WKUserContentController,
+};
+use std::cell::RefCell;
+
+thread_local! {
+    static NAV: RefCell<Option<Retained<ProtocolObject<dyn WKNavigationDelegate>>>> = const { RefCell::new(None) };
+    static SCRIPT: RefCell<Option<Retained<ProtocolObject<dyn WKScriptMessageHandler>>>> = const { RefCell::new(None) };
+    static DL: RefCell<Option<Retained<ProtocolObject<dyn WKDownloadDelegate>>>> = const { RefCell::new(None) };
+}
+
+// ============ 导航 delegate ============
+
+define_class! {
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct LiteNavDelegate;
+
+    impl LiteNavDelegate {
+        #[unsafe(method(webView:didStartProvisionalNavigation:))]
+        unsafe fn did_start(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            with_shell(|sh| {
+                if let Some(t) = sh.tab_for_webview(web_view) {
+                    t.loading.set(true);
+                }
+            });
+        }
+
+        #[unsafe(method(webView:didFinishNavigation:))]
+        unsafe fn did_finish(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            with_shell(|sh| {
+                if let Some(t) = sh.tab_for_webview(web_view) {
+                    t.loading.set(false);
+                }
+            });
+        }
+
+        #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+        unsafe fn did_fail(
+            &self,
+            web_view: &WKWebView,
+            _navigation: Option<&WKNavigation>,
+            error: &NSError,
+        ) {
+            with_shell(|sh| {
+                if let Some(t) = sh.tab_for_webview(web_view) {
+                    t.loading.set(false);
+                }
+                // -999 = NSURLErrorCancelled（用户取消/被新导航打断），静默
+                if error.code() != -999 {
+                    sh.set_status(Some(&format!("⚠ 加载失败：{}", error.localizedDescription())));
+                }
+            });
+        }
+
+        /// 响应策略：WebKit 能显示的 MIME 放行；不能显示的（附件/未知类型）转下载
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        unsafe fn decide_response(
+            &self,
+            _web_view: &WKWebView,
+            response: &WKNavigationResponse,
+            decision_handler: &DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            let policy = if response.canShowMIMEType() {
+                WKNavigationResponsePolicy::Allow
+            } else {
+                WKNavigationResponsePolicy::Download
+            };
+            decision_handler.call((policy,));
+        }
+
+        /// 导航响应变成下载：挂上下载 delegate（保存面板 + 完成提示）
+        #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+        unsafe fn became_download(
+            &self,
+            _web_view: &WKWebView,
+            _response: &WKNavigationResponse,
+            download: &WKDownload,
+        ) {
+            download.setDelegate(Some(&shared_download_delegate()));
+        }
+
+        /// 导航动作一律放行（target=_blank 的新窗口由 UIDelegate 接管）
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        unsafe fn decide_action(
+            &self,
+            _web_view: &WKWebView,
+            _action: &WKNavigationAction,
+            decision_handler: &DynBlock<dyn Fn(WKNavigationActionPolicy)>,
+        ) {
+            decision_handler.call((WKNavigationActionPolicy::Allow,));
+        }
+    }
+
+    unsafe impl NSObjectProtocol for LiteNavDelegate {}
+    unsafe impl WKNavigationDelegate for LiteNavDelegate {}
+}
+
+// ============ 弹窗接管：JS 注入拦截 window.open → script message → 新标签 ============
+// objc2 0.6 的 define_class 不支持返回 Option<Retained<T>>（createWebViewWithConfiguration
+// 无法实现），改用 WebKit 标准做法：注入脚本覆写 window.open，经 messageHandler 发 URL。
+
+/// 注入脚本：覆写 window.open，把 URL 发给原生 "popup" handler
+pub const POPUP_JS: &str = r#"
+(function() {
+  window.open = function(url) {
+    try { window.webkit.messageHandlers.popup.postMessage(url ? String(url) : ''); } catch (e) {}
+    return null;
+  };
+})();
+"#;
+
+define_class! {
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct LiteScriptHandler;
+
+    impl LiteScriptHandler {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        unsafe fn did_receive(
+            &self,
+            _ucc: &WKUserContentController,
+            message: &WKScriptMessage,
+        ) {
+            if message.name().to_string() != "popup" {
+                return;
+            }
+            let url: Retained<NSString> = msg_send![&*message.body(), toString];
+            let url = url.to_string();
+            let home = with_shell(|sh| sh.prefs.borrow().homepage.clone()).unwrap_or_default();
+            let target = if url.is_empty() { home } else { url };
+            with_shell(|sh| sh.new_tab(&target));
+        }
+    }
+
+    unsafe impl NSObjectProtocol for LiteScriptHandler {}
+    unsafe impl WKScriptMessageHandler for LiteScriptHandler {}
+}
+
+// ============ 下载 delegate ============
+
+define_class! {
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct LiteDownloadDelegate;
+
+    impl LiteDownloadDelegate {
+        /// 保存面板选目标路径；取消则传 null（下载取消）
+        #[unsafe(method(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))]
+        unsafe fn decide_destination(
+            &self,
+            _download: &WKDownload,
+            _response: &NSURLResponse,
+            suggested_filename: &NSString,
+            completion_handler: &DynBlock<dyn Fn(*mut NSURL)>,
+        ) {
+            let mtm = MainThreadMarker::new().unwrap();
+            let panel = NSSavePanel::savePanel(mtm);
+            panel.setNameFieldStringValue(suggested_filename);
+            panel.setCanCreateDirectories(true);
+            if panel.runModal() == 1 {
+                // NSModalResponseOK
+                if let Some(url) = panel.URL() {
+                    // +1 交给 completionHandler（WebKit 侧 retain；微泄漏可忽略）
+                    completion_handler.call((Retained::into_raw(url),));
+                    with_shell(|sh| {
+                        sh.set_status(Some(&format!("↓ 下载中 {}", suggested_filename.to_string())))
+                    });
+                    return;
+                }
+            }
+            completion_handler.call((std::ptr::null_mut(),));
+        }
+
+        #[unsafe(method(downloadDidFinish:))]
+        unsafe fn did_finish(&self, _download: &WKDownload) {
+            with_shell(|sh| sh.set_status(Some("✓ 下载完成")));
+        }
+
+        #[unsafe(method(download:didFailWithError:resumeData:))]
+        unsafe fn did_fail(
+            &self,
+            _download: &WKDownload,
+            error: &NSError,
+            _resume_data: Option<&objc2_foundation::NSData>,
+        ) {
+            // -999 = 用户取消
+            if error.code() != -999 {
+                with_shell(|sh| sh.set_status(Some(&format!("⚠ 下载失败：{}", error.localizedDescription()))));
+            }
+        }
+    }
+
+    unsafe impl NSObjectProtocol for LiteDownloadDelegate {}
+    unsafe impl WKDownloadDelegate for LiteDownloadDelegate {}
+}
+
+// ============ 单例访问 ============
+
+pub fn shared_navigation_delegate() -> Retained<ProtocolObject<dyn WKNavigationDelegate>> {
+    NAV.with(|s| {
+        let mut slot = s.borrow_mut();
+        if slot.is_none() {
+            let mtm = MainThreadMarker::new().unwrap();
+            let obj = LiteNavDelegate::alloc(mtm).set_ivars(());
+            let obj: Retained<LiteNavDelegate> = unsafe { msg_send![super(obj), init] };
+            *slot = Some(ProtocolObject::from_retained(obj));
+        }
+        slot.as_ref().unwrap().clone()
+    })
+}
+
+pub fn shared_script_handler() -> Retained<ProtocolObject<dyn WKScriptMessageHandler>> {
+    SCRIPT.with(|s| {
+        let mut slot = s.borrow_mut();
+        if slot.is_none() {
+            let mtm = MainThreadMarker::new().unwrap();
+            let obj = LiteScriptHandler::alloc(mtm).set_ivars(());
+            let obj: Retained<LiteScriptHandler> = unsafe { msg_send![super(obj), init] };
+            *slot = Some(ProtocolObject::from_retained(obj));
+        }
+        slot.as_ref().unwrap().clone()
+    })
+}
+
+pub fn shared_download_delegate() -> Retained<ProtocolObject<dyn WKDownloadDelegate>> {
+    DL.with(|s| {
+        let mut slot = s.borrow_mut();
+        if slot.is_none() {
+            let mtm = MainThreadMarker::new().unwrap();
+            let obj = LiteDownloadDelegate::alloc(mtm).set_ivars(());
+            let obj: Retained<LiteDownloadDelegate> = unsafe { msg_send![super(obj), init] };
+            *slot = Some(ProtocolObject::from_retained(obj));
+        }
+        slot.as_ref().unwrap().clone()
+    })
+}

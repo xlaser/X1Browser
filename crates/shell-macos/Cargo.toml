@@ -1,41 +1,38 @@
 [package]
 name = "shell-macos"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "X1Browser macOS 壳（AppKit + CEF 原生窗口模式）"
+description = "X1Browser macOS 壳（AppKit + 系统 WebKit，零打包引擎）"
 
 [[bin]]
 name = "x1-browser-macos"
 path = "src/main.rs"
 
-[[bin]]
-name = "x1-browser-macos-helper"
-path = "src/bin/helper.rs"
-
-[[bin]]
-name = "bundle-macos"
-path = "src/bin/bundle.rs"
-
-[package.metadata.cef.bundle]
-helper_name = "x1-browser-macos-helper"
-resources_path = "../../platform/macos/resources"
-
 [dependencies]
 lite-core = { path = "../lite-core" }
-cef = { path = "../../vendor/cef-rs/cef", default-features = false, features = ["build-util", "resources"] }
-anyhow = "1"
-semver = "1"
-block2 = "0.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 libc = "0.2"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSBundle", "NSObject", "NSValue", "NSTimer", "NSNotification", "NSDictionary", "NSAttributedString"] }
+objc2-foundation = { version = "0.3", features = [
+    "NSString", "NSBundle", "NSObject", "NSValue", "NSTimer", "NSNotification",
+    "NSDictionary", "NSAttributedString", "NSURL", "NSError", "NSDate", "NSArray",
+    "NSURLRequest", "NSURLResponse", "NSData", "NSAutoreleasePool",
+] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSApplication", "NSEvent", "NSResponder", "NSView", "NSWindow",
     "NSButton", "NSTextField", "NSControl", "NSGraphicsContext", "NSColor",
     "NSFont", "NSCursor", "NSMenu", "NSMenuItem", "NSRunningApplication",
     "NSBezierPath", "NSStringDrawing", "NSAttributedString",
-    "NSSavePanel", "NSAlert", "block2", "NSPopUpButton", "NSGraphics", "NSPanel",
+    "NSSavePanel", "NSAlert", "NSPopUpButton", "NSGraphics", "NSPanel",
     "NSCell", "objc2-core-foundation", "NSSlider", "NSImage",
+] }
+objc2-web-kit = { version = "0.3", features = [
+    "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWebpagePreferences",
+    "WKNavigation", "WKNavigationAction", "WKNavigationResponse", "WKNavigationDelegate",
+    "WKUIDelegate", "WKDownload", "WKDownloadDelegate", "WKScriptMessageHandler",
+    "WKWindowFeatures", "WKFrameInfo", "WKSecurityOrigin", "WKBackForwardList",
+    "WKPreferences", "WKURLSchemeHandler", "WKURLSchemeTask", "block2",
+    "WKUserContentController", "WKUserScript", "WKScriptMessage",
 ] }

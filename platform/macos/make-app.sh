@@ -1,8 +1,52 @@
 #!/usr/bin/env bash
-# macOS release 打包：构建优化二进制并组装 .app（不启动）
-# 产物: target/bundle/x1-browser-macos.app
+# 打包 macOS .app（WKWebView 版：系统框架，零打包引擎）。
+# 产物 target/bundle/X1Browser.app，双击运行。
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$DIR"
-cargo run -p shell-macos --bin bundle-macos -- --release --no-run
-echo "产物: target/bundle/x1-browser-macos.app（双击运行）"
+PROFILE="${1:-release}"
+
+case "$PROFILE" in
+  release) cargo build --release -p shell-macos ;;
+  debug)   cargo build -p shell-macos ;;
+  *) echo "用法: $0 [release|debug]"; exit 1 ;;
+esac
+BIN="target/$PROFILE/x1-browser-macos"
+[ -x "$BIN" ] || { echo "二进制不存在: $BIN"; exit 1; }
+
+APP="target/bundle/X1Browser.app"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN" "$APP/Contents/MacOS/x1-browser-macos"
+[ -f platform/macos/resources/mac/x1-browser-macos.icns ] && \
+  cp platform/macos/resources/mac/x1-browser-macos.icns "$APP/Contents/Resources/"
+
+cat > "$APP/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>X1Browser</string>
+  <key>CFBundleDisplayName</key><string>X1Browser</string>
+  <key>CFBundleIdentifier</key><string>com.x1browser.app</string>
+  <key>CFBundleVersion</key><string>0.2.0</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleExecutable</key><string>x1-browser-macos</string>
+  <key>CFBundleIconFile</key><string>x1-browser-macos</string>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key><true/>
+  </dict>
+</dict>
+</plist>
+EOF
+
+# ad-hoc 签名（Apple Silicon 要求）
+codesign --force --deep --sign - "$APP" 2>/dev/null
+
+echo "✅ 打包完成: $APP"
+du -sh "$APP" | awk '{print "   体积:", $1}'
+echo "   运行: open $APP"

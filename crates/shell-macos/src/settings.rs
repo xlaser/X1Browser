@@ -137,6 +137,9 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
             NSBackingStoreType::Buffered,
             false,
         );
+        // 窗口对象由 SETTINGS 持有到进程结束。AppKit 默认"关闭即 release"，点红钮就会把窗口销毁，
+        // 留下一个悬垂引用：再点齿轮打开设置是在用它，退出时线程局部变量析构去释放它也会崩
+        window.setReleasedWhenClosed(false);
         window.setTitle(&NSString::from_str("设置"));
 
         let root = crate::shell::FlippedView::new(mtm);

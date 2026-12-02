@@ -7,7 +7,7 @@ use block2::DynBlock;
 use objc2::{
     define_class, msg_send,
     rc::Retained,
-    runtime::{NSObject, NSObjectProtocol, ProtocolObject},
+    runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject},
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::NSSavePanel;
@@ -126,6 +126,11 @@ pub const POPUP_JS: &str = r#"
 })();
 "#;
 
+/// WebKit 把 JS 字符串桥接为 NSString；非字符串消息直接忽略。
+fn popup_url_from_body(body: &AnyObject) -> Option<String> {
+    body.downcast_ref::<NSString>().map(ToString::to_string)
+}
+
 define_class! {
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -141,8 +146,9 @@ define_class! {
             if message.name().to_string() != "popup" {
                 return;
             }
-            let url: Retained<NSString> = msg_send![&*message.body(), toString];
-            let url = url.to_string();
+            let Some(url) = popup_url_from_body(&message.body()) else {
+                return;
+            };
             let home = with_shell(|sh| sh.prefs.borrow().homepage.clone()).unwrap_or_default();
             let target = if url.is_empty() { home } else { url };
             with_shell(|sh| sh.new_tab(&target));
@@ -250,4 +256,26 @@ pub fn shared_download_delegate() -> Retained<ProtocolObject<dyn WKDownloadDeleg
         }
         slot.as_ref().unwrap().clone()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_body_reads_nsstring_as_url() {
+        let body = NSString::from_str("https://example.com/");
+
+        assert_eq!(
+            popup_url_from_body(&body).as_deref(),
+            Some("https://example.com/")
+        );
+    }
+
+    #[test]
+    fn popup_body_rejects_non_string() {
+        let body = NSURL::URLWithString(&NSString::from_str("https://example.com/")).unwrap();
+
+        assert_eq!(popup_url_from_body(&body), None);
+    }
 }

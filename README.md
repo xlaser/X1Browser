@@ -23,6 +23,15 @@
 依赖：Rust、Xcode 命令行工具（`xcode-select --install`）。不需要 CEF / Chromium / cmake：
 页面由系统自带的 WebKit 渲染，`.app` 只有约 700 KB。
 
+最省事的方式是根目录的 `./start.sh`：一个菜单，运行 / 构建 / 测试 / 签名打包发布 / 清理都在里面，选数字即可。
+
+```sh
+./start.sh            # 进入菜单
+./start.sh build      # 不进菜单，直接执行一项后退出；-h 看全部动作
+```
+
+下面的脚本是菜单背后调用的，需要传网址、`--console` 这类选项时可以直接用：
+
 ```sh
 ./platform/macos/run-macos.sh                        # 启动；源码有改动或还没打包时先自动打包
 ./platform/macos/run-macos.sh https://www.baidu.com  # 启动并打开指定网址
@@ -35,6 +44,17 @@
 
 打包产物：`target/bundle/X1Browser.app`。
 设置与收藏：`~/Library/Application Support/X1Browser/`（`settings.ini`、`bookmarks.dat`）。
+
+### 发布（Developer ID 签名 + 公证）
+
+`./start.sh release`（即 `platform/macos/release.sh`）依次做：构建打包 → 用钥匙串里的 Developer ID Application 证书签名（开启 hardened runtime）→ 提交 Apple 公证 → 装订 → 本地校验 → 冒烟启动 → 打成 `target/release-macos/X1Browser-<版本>-macos-arm64.zip`。版本号取自 `crates/shell-macos/Cargo.toml`。日常运行的 `target/bundle/X1Browser.app` 不会被改动。
+
+首次使用要配一次公证凭据，脚本会引导并存进登录钥匙串（配置名 `x1browser-notary`），二选一：
+
+- Apple ID + 应用专用密码（在 Apple 账户页的“登录与安全”里创建）
+- App Store Connect API Key（`.p8` 文件、Key ID、Issuer ID）
+
+`--skip-build` 复用已有产物重试公证；`--no-notarize` 只签名不上传；`--dry-run` 只看将执行什么。
 
 ### Linux（银河麒麟 V10 SP1 aarch64）
 
@@ -112,6 +132,8 @@ docs/               设计文档 / 实施计划 / 麒麟踩坑记录 / 截图
 
 ```sh
 cargo test -p lite-core -- --test-threads=1   # 核心单元测试（加密往返/URL 判定/路径）
+./start.sh test                               # 同上，经由菜单入口
+bash tests/start-sh.test.sh                   # start.sh / release.sh 的 dry-run 测试（不联网、不编译）
 ```
 
 ## 资源占用（Linux release 版实测，麒麟 990）

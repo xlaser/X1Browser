@@ -38,6 +38,19 @@ pub struct Tab {
     pub can_go_forward: Cell<bool>,
 }
 
+impl Tab {
+    fn new(webview: Retained<WKWebView>, url: String) -> Self {
+        Tab {
+            webview,
+            title: RefCell::new(String::new()),
+            url: RefCell::new(url),
+            loading: Cell::new(false),
+            can_go_back: Cell::new(false),
+            can_go_forward: Cell::new(false),
+        }
+    }
+}
+
 pub struct Shell {
     pub window: Retained<NSWindow>,
     pub tabbar: Retained<TabBar>,
@@ -411,42 +424,84 @@ impl Shell {
     /// 新建标签并加载 URL（about:start → 内置起始页 HTML）
     pub fn new_tab(&self, url: &str) {
         let url = if url == START_URL { self.prefs.borrow().homepage.clone() } else { url.to_string() };
-        let webview = self.make_webview();
-        let tab = Rc::new(Tab {
-            webview: webview.clone(),
-            title: RefCell::new(String::new()),
-            url: RefCell::new(url.clone()),
-            loading: Cell::new(false),
-            can_go_back: Cell::new(false),
-            can_go_forward: Cell::new(false),
-        });
+        let mtm = MainThreadMarker::new().unwrap();
+        let config = unsafe { WKWebViewConfiguration::new(mtm) };
+        unsafe { config.setWebsiteDataStore(&self.data_store) };
+        let webview = self.make_webview(&config);
+        // 弹窗接管：注入 window.open 覆写脚本 + "popup" message handler
+        self.setup_popup_script(&config);
+        let tab = Rc::new(Tab::new(webview.clone(), url.clone()));
+        let idx = self.attach_tab(tab.clone());
+        self.load_in(&tab, &url);
+        self.settle_tab(idx, &tab);
+    }
+
+    /// 新窗口导航（target=_blank 等）：建一个新标签，把它的 web view 交给 WebKit 去加载。
+    /// 这里不能 loadRequest——WebKit 会在返回的 web view 里继续这次导航。
+    /// configuration 必须原样拿来建 web view（WebKit 的要求；它是源标签配置的副本，
+    /// data store 和弹窗脚本都已带着）
+    pub fn new_tab_for_navigation(
+        &self,
+        configuration: &WKWebViewConfiguration,
+        url: &str,
+    ) -> Retained<WKWebView> {
+        let webview = self.make_webview(configuration);
+        let tab = Rc::new(Tab::new(webview.clone(), url.to_string()));
+        // 交出去之后 WebKit 立刻开始导航，didStart 回调可能赶不在这里设之前
+        tab.loading.set(true);
+        let idx = self.attach_tab(tab.clone());
+        self.settle_tab(idx, &tab);
+        webview
+    }
+
+    /// 把建好的标签放进内容区，返回它的序号
+    fn attach_tab(&self, tab: Rc<Tab>) -> usize {
         let idx = self.tabs.borrow().len();
         self.tabs.borrow_mut().push(tab.clone());
-        unsafe { self.content.addSubview(&webview) };
+        unsafe { self.content.addSubview(&tab.webview) };
         self.layout_webviews();
-        self.load_in(&tab, &url);
+        idx
+    }
 
+    /// 新标签是否切到前台：第一个标签，或设置了自动切换；否则先隐藏
+    fn settle_tab(&self, idx: usize, tab: &Rc<Tab>) {
         let first = idx == 0;
         let switch = first || self.prefs.borrow().auto_switch_new_tab;
         if switch {
             self.switch_tab(idx);
         } else {
-            unsafe { webview.setHidden(true) };
+            unsafe { tab.webview.setHidden(true) };
         }
         self.tabbar.setNeedsDisplay(true);
     }
 
-    /// 创建配置好 data store 和 delegate 的 WKWebView
-    fn make_webview(&self) -> Retained<WKWebView> {
+    /// 弹窗接管：往配置里注入 window.open 覆写脚本和 "popup" message handler
+    fn setup_popup_script(&self, config: &WKWebViewConfiguration) {
         let mtm = MainThreadMarker::new().unwrap();
         unsafe {
-            let config = WKWebViewConfiguration::new(mtm);
-            config.setWebsiteDataStore(&self.data_store);
+            let ucc = config.userContentController();
+            let handler = crate::delegates::shared_script_handler();
+            ucc.addScriptMessageHandler_name(&handler, &NSString::from_str("popup"));
+            let script = objc2_web_kit::WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                objc2_web_kit::WKUserScript::alloc(mtm),
+                &NSString::from_str(crate::delegates::POPUP_JS),
+                objc2_web_kit::WKUserScriptInjectionTime::AtDocumentStart,
+                false,
+            );
+            ucc.addUserScript(&script);
+        }
+    }
+
+    /// 创建配置好 delegate 的 WKWebView。config 由调用方给：普通标签是自建的（带 data store），
+    /// 新窗口标签是 WebKit 传入的
+    fn make_webview(&self, config: &WKWebViewConfiguration) -> Retained<WKWebView> {
+        let mtm = MainThreadMarker::new().unwrap();
+        unsafe {
             let b = self.content.bounds();
             let webview = WKWebView::initWithFrame_configuration(
                 WKWebView::alloc(mtm),
                 NSRect::new(NSPoint::new(0.0, 0.0), b.size),
-                &config,
+                config,
             );
             webview.setAutoresizingMask(
                 objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
@@ -458,17 +513,9 @@ impl Shell {
             webview.setCustomUserAgent(ua.as_deref());
             let nav = crate::delegates::shared_navigation_delegate();
             webview.setNavigationDelegate(Some(&nav));
-            // 弹窗接管：注入 window.open 覆写脚本 + "popup" message handler
-            let ucc = config.userContentController();
-            let handler = crate::delegates::shared_script_handler();
-            ucc.addScriptMessageHandler_name(&handler, &NSString::from_str("popup"));
-            let script = objc2_web_kit::WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
-                objc2_web_kit::WKUserScript::alloc(mtm),
-                &NSString::from_str(crate::delegates::POPUP_JS),
-                objc2_web_kit::WKUserScriptInjectionTime::AtDocumentStart,
-                false,
-            );
-            ucc.addUserScript(&script);
+            // 新窗口导航（target=_blank 等）要由 UI delegate 提供新 web view，否则 WebKit 取消导航
+            let ui = crate::delegates::shared_ui_delegate();
+            webview.setUIDelegate(Some(&ui));
             webview
         }
     }

@@ -14,13 +14,15 @@ use objc2_app_kit::NSSavePanel;
 use objc2_foundation::{NSError, NSString, NSURL, NSURLResponse};
 use objc2_web_kit::{
     WKDownload, WKDownloadDelegate, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
-    WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKWebView,
-    WKScriptMessage, WKScriptMessageHandler, WKUserContentController,
+    WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKScriptMessage,
+    WKScriptMessageHandler, WKUIDelegate, WKUserContentController, WKWebView,
+    WKWebViewConfiguration, WKWindowFeatures,
 };
 use std::cell::RefCell;
 
 thread_local! {
     static NAV: RefCell<Option<Retained<ProtocolObject<dyn WKNavigationDelegate>>>> = const { RefCell::new(None) };
+    static UI: RefCell<Option<Retained<ProtocolObject<dyn WKUIDelegate>>>> = const { RefCell::new(None) };
     static SCRIPT: RefCell<Option<Retained<ProtocolObject<dyn WKScriptMessageHandler>>>> = const { RefCell::new(None) };
     static DL: RefCell<Option<Retained<ProtocolObject<dyn WKDownloadDelegate>>>> = const { RefCell::new(None) };
 }
@@ -96,7 +98,7 @@ define_class! {
             download.setDelegate(Some(&shared_download_delegate()));
         }
 
-        /// 导航动作一律放行（target=_blank 的新窗口由 UIDelegate 接管）
+        /// 导航动作一律放行（target=_blank 的新窗口由 UI delegate 接管）
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         unsafe fn decide_action(
             &self,
@@ -112,9 +114,49 @@ define_class! {
     unsafe impl WKNavigationDelegate for LiteNavDelegate {}
 }
 
+// ============ UI delegate：新窗口导航 → 新标签 ============
+
+define_class! {
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct LiteUIDelegate;
+
+    impl LiteUIDelegate {
+        /// 新窗口导航（<a target="_blank">、<form target> 等）：开一个新标签，把它的 web view
+        /// 交给 WebKit，由 WebKit 在里面继续这次导航。
+        /// 不实现这个方法的话，WebKit 会直接取消导航——表现为"点了没反应"。
+        /// 这条路径由 examples/popup_selftest.rs 守着。
+        ///
+        /// 返回类型是裸指针：define_class! 的方法实现不能返回 Option<Retained<T>>。
+        /// Retained::autorelease_ptr 交出 +0（自动释放）的指针，符合这个方法的 ObjC 惯例；
+        /// 标签自己也持有这个 web view，不存在被提前释放的问题
+        #[unsafe(method(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        unsafe fn create_web_view(
+            &self,
+            _web_view: &WKWebView,
+            configuration: &WKWebViewConfiguration,
+            navigation_action: &WKNavigationAction,
+            _window_features: &WKWindowFeatures,
+        ) -> *mut WKWebView {
+            let url = navigation_action
+                .request()
+                .URL()
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            with_shell(|sh| sh.new_tab_for_navigation(configuration, &url))
+                .map(Retained::autorelease_ptr)
+                .unwrap_or(std::ptr::null_mut())
+        }
+    }
+
+    unsafe impl NSObjectProtocol for LiteUIDelegate {}
+    unsafe impl WKUIDelegate for LiteUIDelegate {}
+}
+
 // ============ 弹窗接管：JS 注入拦截 window.open → script message → 新标签 ============
-// objc2 0.6 的 define_class 不支持返回 Option<Retained<T>>（createWebViewWithConfiguration
-// 无法实现），改用 WebKit 标准做法：注入脚本覆写 window.open，经 messageHandler 发 URL。
+// window.open 另走这条路：注入脚本覆写它，经 messageHandler 把 URL 发过来开新标签。
+// 其余新窗口导航（target=_blank 等）走上面的 UI delegate。
 
 /// 注入脚本：覆写 window.open，把 URL 发给原生 "popup" handler
 pub const POPUP_JS: &str = r#"
@@ -218,6 +260,19 @@ define_class! {
 }
 
 // ============ 单例访问 ============
+
+pub fn shared_ui_delegate() -> Retained<ProtocolObject<dyn WKUIDelegate>> {
+    UI.with(|s| {
+        let mut slot = s.borrow_mut();
+        if slot.is_none() {
+            let mtm = MainThreadMarker::new().unwrap();
+            let obj = LiteUIDelegate::alloc(mtm).set_ivars(());
+            let obj: Retained<LiteUIDelegate> = unsafe { msg_send![super(obj), init] };
+            *slot = Some(ProtocolObject::from_retained(obj));
+        }
+        slot.as_ref().unwrap().clone()
+    })
+}
 
 pub fn shared_navigation_delegate() -> Retained<ProtocolObject<dyn WKNavigationDelegate>> {
     NAV.with(|s| {

@@ -6,6 +6,10 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$DIR"
 PROFILE="${1:-release}"
 
+# 版本号只写在一处：crates/shell-macos/Cargo.toml（release.sh 打 zip 时也读它）
+VERSION="$(sed -nE 's/^version *= *"([^"]+)"/\1/p' crates/shell-macos/Cargo.toml | head -n 1)"
+[ -n "${VERSION}" ] || { echo "读不到版本号: crates/shell-macos/Cargo.toml"; exit 1; }
+
 case "$PROFILE" in
   release) cargo build --release -p shell-macos ;;
   debug)   cargo build -p shell-macos ;;
@@ -21,7 +25,7 @@ cp "$BIN" "$APP/Contents/MacOS/x1-browser-macos"
 [ -f platform/macos/resources/mac/x1-browser-macos.icns ] && \
   cp platform/macos/resources/mac/x1-browser-macos.icns "$APP/Contents/Resources/"
 
-cat > "$APP/Contents/Info.plist" <<'EOF'
+cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -29,8 +33,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleName</key><string>X1Browser</string>
   <key>CFBundleDisplayName</key><string>X1Browser</string>
   <key>CFBundleIdentifier</key><string>com.x1browser.app</string>
-  <key>CFBundleVersion</key><string>0.2.0</string>
-  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>x1-browser-macos</string>
   <key>CFBundleIconFile</key><string>x1-browser-macos</string>

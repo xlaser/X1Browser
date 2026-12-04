@@ -7,7 +7,7 @@ use objc2::{
     define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject},
-    sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly,
+    sel, MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::{
     NSApp, NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSMenu,

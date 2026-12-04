@@ -11,6 +11,9 @@
 //! 而这两个属性只对键盘事件合法，鼠标事件上调用会抛 ObjC 异常，事件被静默吞掉——
 //! 整个窗口点不动、也没有 hover。只读代码看不出来，所以有了这个自检。
 
+// 自检用 #[path] 把整个源码模块包进来，只调用其中一小部分：没被调用的函数在这里是正常的
+#![allow(dead_code)]
+
 #[path = "../src/delegates.rs"]
 mod delegates;
 #[path = "../src/hover.rs"]
@@ -39,7 +42,7 @@ struct Counters {
     key_down: Cell<u32>,
 }
 
-/// 内容视图：只负责数自己收到了哪些事件
+// 内容视图：只负责数自己收到了哪些事件
 define_class! {
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]

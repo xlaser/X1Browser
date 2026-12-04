@@ -8,7 +8,7 @@ use objc2::{
     define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject},
-    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly,
+    MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::NSSavePanel;
 use objc2_foundation::{NSError, NSString, NSURL, NSURLResponse};

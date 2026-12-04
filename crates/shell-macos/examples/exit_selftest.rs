@@ -18,6 +18,9 @@
 //! 不装真实的 AppDelegate：它会在 run loop 上 activate 应用、抢走焦点。退出路径只经过
 //! NSApp terminate，没有 delegate 时默认就是 TerminateNow。
 
+// 自检用 #[path] 把整个源码模块包进来，只调用其中一小部分：没被调用的函数在这里是正常的
+#![allow(dead_code)]
+
 #[path = "../src/delegates.rs"]
 mod delegates;
 #[path = "../src/hover.rs"]

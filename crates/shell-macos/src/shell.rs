@@ -23,8 +23,6 @@ use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-pub use lite_core::url::start_page_uri;
-
 const TOOLBAR_H: f64 = 40.0;
 const BM_BAR_H: f64 = 28.0;
 
@@ -134,9 +132,9 @@ fn is_cmd_w(flags: NSEventModifierFlags, chars: Option<&str>, key_code: u16) -> 
     key_code == KEY_W || chars == Some("w")
 }
 
-/// 主窗口：应用级快捷键在事件入口就处理。
-/// WKWebView 成为第一响应者时会在响应链里截走 Cmd 组合键，菜单上的快捷键收不到
-/// （Cmd+W 实测无效），所以这类按键不等菜单——窗口一收到就办。
+// 主窗口：应用级快捷键在事件入口就处理。
+// WKWebView 成为第一响应者时会在响应链里截走 Cmd 组合键，菜单上的快捷键收不到
+// （Cmd+W 实测无效），所以这类按键不等菜单——窗口一收到就办。
 define_class! {
     #[unsafe(super(NSWindow))]
     #[thread_kind = MainThreadOnly]
@@ -161,7 +159,7 @@ define_class! {
     }
 }
 
-/// flipped 容器视图（原点左上，简化自上而下布局）
+// flipped 容器视图（原点左上，简化自上而下布局）
 define_class! {
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
@@ -184,13 +182,11 @@ impl FlippedView {
 
 /// SF Symbols 矢量图标
 pub fn sf_icon(name: &str) -> Retained<objc2_app_kit::NSImage> {
-    unsafe {
-        objc2_app_kit::NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str(name),
-            None,
-        )
-        .expect("SF Symbol 不存在")
-    }
+    objc2_app_kit::NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(name),
+        None,
+    )
+    .expect("SF Symbol 不存在")
 }
 
 /// 图标按钮（HoverButton：悬停变蓝，禁用灰），转回 NSButton 存入 Shell 字段
@@ -219,7 +215,7 @@ pub fn total_mem_bytes() -> u64 {
     size
 }
 
-/// 地址栏：聚焦时自动全选
+// 地址栏：聚焦时自动全选
 define_class! {
     #[unsafe(super(NSTextField))]
     #[thread_kind = MainThreadOnly]
@@ -399,7 +395,7 @@ impl Shell {
     /// 工具栏/地址栏 target 指向 NSApp.delegate()
     fn wire_targets(&self) {
         let mtm = MainThreadMarker::new().unwrap();
-        let app = unsafe { objc2_app_kit::NSApp(mtm) };
+        let app = objc2_app_kit::NSApp(mtm);
         let Some(delegate) = app.delegate() else { return };
         unsafe {
             let target: &objc2::runtime::AnyObject = delegate.as_ref();
@@ -458,7 +454,7 @@ impl Shell {
     fn attach_tab(&self, tab: Rc<Tab>) -> usize {
         let idx = self.tabs.borrow().len();
         self.tabs.borrow_mut().push(tab.clone());
-        unsafe { self.content.addSubview(&tab.webview) };
+        self.content.addSubview(&tab.webview);
         self.layout_webviews();
         idx
     }
@@ -470,7 +466,7 @@ impl Shell {
         if switch {
             self.switch_tab(idx);
         } else {
-            unsafe { tab.webview.setHidden(true) };
+            tab.webview.setHidden(true);
         }
         self.tabbar.setNeedsDisplay(true);
     }
@@ -539,9 +535,9 @@ impl Shell {
 
     /// 内容区所有 webview 同步到 content bounds（含新建/切换）
     fn layout_webviews(&self) {
-        let b = unsafe { self.content.bounds() };
+        let b = self.content.bounds();
         for t in self.tabs.borrow().iter() {
-            unsafe { t.webview.setFrame(b) };
+            t.webview.setFrame(b);
         }
     }
 
@@ -564,21 +560,19 @@ impl Shell {
     pub fn switch_tab(&self, idx: usize) {
         let tabs = self.tabs.borrow();
         let Some(new) = tabs.get(idx).cloned() else { return };
-        unsafe {
-            if let Some(old) = tabs.get(self.current.get()) {
-                old.webview.setHidden(true);
-            }
-            new.webview.setHidden(false);
-            self.current.set(idx);
-            let url = new.url.borrow().clone();
-            let shown = if url == START_URL || url.starts_with("data:") { START_URL } else { &url };
-            self.entry.setStringValue(&NSString::from_str(shown));
-            let title = new.title.borrow().clone();
-            let shown = if title.is_empty() { "X1 Browser" } else { &title };
-            self.window.setTitle(&NSString::from_str(shown));
-            self.back.setEnabled(new.can_go_back.get());
-            self.fwd.setEnabled(new.can_go_forward.get());
+        if let Some(old) = tabs.get(self.current.get()) {
+            old.webview.setHidden(true);
         }
+        new.webview.setHidden(false);
+        self.current.set(idx);
+        let url = new.url.borrow().clone();
+        let shown = if url == START_URL || url.starts_with("data:") { START_URL } else { &url };
+        self.entry.setStringValue(&NSString::from_str(shown));
+        let title = new.title.borrow().clone();
+        let shown = if title.is_empty() { "X1 Browser" } else { &title };
+        self.window.setTitle(&NSString::from_str(shown));
+        self.back.setEnabled(new.can_go_back.get());
+        self.fwd.setEnabled(new.can_go_forward.get());
         drop(tabs);
         self.tabbar.setNeedsDisplay(true);
         self.update_star();
@@ -593,10 +587,8 @@ impl Shell {
         } else {
             self.load_in(&tab, &url);
         }
-        unsafe {
-            let shown = if url == START_URL || url.starts_with("data:") { START_URL } else { &url };
-            self.entry.setStringValue(&NSString::from_str(shown));
-        }
+        let shown = if url == START_URL || url.starts_with("data:") { START_URL } else { &url };
+        self.entry.setStringValue(&NSString::from_str(shown));
     }
 
     pub fn current_tab(&self) -> Option<Rc<Tab>> {
@@ -694,7 +686,7 @@ impl Shell {
 
     fn start_polling(&self) {
         let mtm = MainThreadMarker::new().unwrap();
-        let app = unsafe { objc2_app_kit::NSApp(mtm) };
+        let app = objc2_app_kit::NSApp(mtm);
         let Some(delegate) = app.delegate() else { return };
         let timer = unsafe {
             objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
@@ -721,14 +713,12 @@ impl Shell {
     pub fn update_star(&self) {
         let url = self.current_tab().map(|t| t.url.borrow().clone()).unwrap_or_default();
         let marked = self.bookmarks.contains(&url);
-        unsafe {
-            self.star.setImage(Some(&sf_icon(if marked { "star.fill" } else { "star" })));
-        }
+        self.star.setImage(Some(&sf_icon(if marked { "star.fill" } else { "star" })));
     }
 
     pub fn refresh_bookmark_bar(&self) {
         let mtm = MainThreadMarker::new().unwrap();
-        let app = unsafe { objc2_app_kit::NSApp(mtm) };
+        let app = objc2_app_kit::NSApp(mtm);
         let delegate = app.delegate();
         let target: Option<&objc2::runtime::AnyObject> = delegate.as_ref().map(|d| d.as_ref());
         unsafe {
@@ -781,21 +771,19 @@ impl Shell {
         let items = self.bookmarks.all();
         let Some(b) = items.get(idx) else { return };
         let mtm = MainThreadMarker::new().unwrap();
-        unsafe {
-            let alert = objc2_app_kit::NSAlert::new(mtm);
-            alert.setMessageText(&NSString::from_str("重命名收藏"));
-            let field = NSTextField::new(mtm);
-            field.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(240.0, 24.0)));
-            field.setStringValue(&NSString::from_str(&b.title));
-            alert.setAccessoryView(Some(&field));
-            alert.addButtonWithTitle(&NSString::from_str("确定"));
-            alert.addButtonWithTitle(&NSString::from_str("取消"));
-            if alert.runModal() == 1000 {
-                let t = field.stringValue().to_string();
-                if !t.trim().is_empty() {
-                    self.bookmarks.rename(&b.url, t.trim());
-                    self.refresh_bookmark_bar();
-                }
+        let alert = objc2_app_kit::NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str("重命名收藏"));
+        let field = NSTextField::new(mtm);
+        field.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(240.0, 24.0)));
+        field.setStringValue(&NSString::from_str(&b.title));
+        alert.setAccessoryView(Some(&field));
+        alert.addButtonWithTitle(&NSString::from_str("确定"));
+        alert.addButtonWithTitle(&NSString::from_str("取消"));
+        if alert.runModal() == 1000 {
+            let t = field.stringValue().to_string();
+            if !t.trim().is_empty() {
+                self.bookmarks.rename(&b.url, t.trim());
+                self.refresh_bookmark_bar();
             }
         }
     }

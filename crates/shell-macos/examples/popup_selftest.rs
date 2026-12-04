@@ -11,6 +11,9 @@
 //! 而且 WebKit 确实往它的 web view 里完成了导航。链接指向 about:blank，不产生任何网络请求。
 //! 通过标准：以下各项都成立。
 
+// 自检用 #[path] 把整个源码模块包进来，只调用其中一小部分：没被调用的函数在这里是正常的
+#![allow(dead_code)]
+
 #[path = "../src/delegates.rs"]
 mod delegates;
 #[path = "../src/hover.rs"]
@@ -123,7 +126,7 @@ fn main() {
                 failed.push("新标签的 web view 一直没完成导航：交给 WebKit 的可能不是它".into());
             }
             // WebKit 传入的配置是源标签配置的副本：弹窗接管脚本应当带着，而且只有一份
-            let scripts = unsafe { t1.webview.configuration().userContentController().userScripts().len() };
+            let scripts = t1.webview.configuration().userContentController().userScripts().len();
             if scripts == 1 {
                 println!("✓ 新标签带着弹窗接管脚本，且没有重复");
             } else {

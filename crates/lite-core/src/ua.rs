@@ -189,7 +189,6 @@ mod tests {
 
     /// 北京时间 2026-12-02 凌晨对应 UTC 2026-12-01，距 1970-01-01 第 20788 天
     const EPOCH_DAY_2026_12_02: u64 = 20788;
-    const NONE: [Option<u32>; 2] = [None, None];
 
     #[test]
     fn major_from_version_string() {

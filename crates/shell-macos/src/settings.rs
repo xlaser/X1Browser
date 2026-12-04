@@ -39,15 +39,13 @@ fn custom_index() -> isize {
 }
 
 fn label(mtm: MainThreadMarker, text: &str, x: f64, y: f64) -> Retained<NSTextField> {
-    unsafe {
-        let f = NSTextField::new(mtm);
-        f.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(160.0, 22.0)));
-        f.setStringValue(&NSString::from_str(text));
-        f.setEditable(false);
-        f.setBezeled(false);
-        f.setDrawsBackground(false);
-        f
-    }
+    let f = NSTextField::new(mtm);
+    f.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(160.0, 22.0)));
+    f.setStringValue(&NSString::from_str(text));
+    f.setEditable(false);
+    f.setBezeled(false);
+    f.setDrawsBackground(false);
+    f
 }
 
 /// 物理内存对应的 MB 数
@@ -66,35 +64,33 @@ pub fn show() {
             *slot = Some(build(mtm));
         }
         let sw = slot.as_ref().unwrap();
-        unsafe {
-            sw.auto_switch.setState(if prefs.auto_switch_new_tab { 1 } else { 0 });
-            sw.engine.selectItemAtIndex(if prefs.search_engine == "baidu" { 1 } else { 0 });
-            sw.homepage.setStringValue(&NSString::from_str(&prefs.homepage));
-            sw.cache.selectItemAtIndex(if prefs.cache_backend == "disk" { 1 } else { 0 });
-            // 滑块：由 quota_mb 反推物理内存百分比
-            let pct = (prefs.cache_quota_mb as f64 * 100.0 / total_mb()).clamp(1.0, 80.0);
-            sw.slider.setDoubleValue(pct);
-            sw.download_dir.setStringValue(&NSString::from_str(&prefs.download_dir));
-            // 浏览器标识：选中当前预设；下拉标题带当前能声明的版本号，每次打开时刷新
-            let preset = Preset::from_key(&prefs.ua_preset, prefs.ua_custom_major);
-            sw.ua.selectItemAtIndex(preset.index() as isize);
-            let titles = lite_core::ua::preset_titles_now(&installed_browsers());
-            for (i, title) in titles.iter().enumerate() {
-                if let Some(item) = sw.ua.itemAtIndex(i as isize) {
-                    item.setTitle(&NSString::from_str(title));
-                }
+        sw.auto_switch.setState(if prefs.auto_switch_new_tab { 1 } else { 0 });
+        sw.engine.selectItemAtIndex(if prefs.search_engine == "baidu" { 1 } else { 0 });
+        sw.homepage.setStringValue(&NSString::from_str(&prefs.homepage));
+        sw.cache.selectItemAtIndex(if prefs.cache_backend == "disk" { 1 } else { 0 });
+        // 滑块：由 quota_mb 反推物理内存百分比
+        let pct = (prefs.cache_quota_mb as f64 * 100.0 / total_mb()).clamp(1.0, 80.0);
+        sw.slider.setDoubleValue(pct);
+        sw.download_dir.setStringValue(&NSString::from_str(&prefs.download_dir));
+        // 浏览器标识：选中当前预设；下拉标题带当前能声明的版本号，每次打开时刷新
+        let preset = Preset::from_key(&prefs.ua_preset, prefs.ua_custom_major);
+        sw.ua.selectItemAtIndex(preset.index() as isize);
+        let titles = lite_core::ua::preset_titles_now(&installed_browsers());
+        for (i, title) in titles.iter().enumerate() {
+            if let Some(item) = sw.ua.itemAtIndex(i as isize) {
+                item.setTitle(&NSString::from_str(title));
             }
-            let custom = if prefs.ua_custom_major == 0 {
-                String::new()
-            } else {
-                prefs.ua_custom_major.to_string()
-            };
-            sw.ua_custom.setStringValue(&NSString::from_str(&custom));
-            sw.ua_custom.setHidden(sw.ua.indexOfSelectedItem() != custom_index());
-            // 打开时居中于当前屏幕（而非默认左下角）
-            sw.window.center();
-            sw.window.makeKeyAndOrderFront(None);
         }
+        let custom = if prefs.ua_custom_major == 0 {
+            String::new()
+        } else {
+            prefs.ua_custom_major.to_string()
+        };
+        sw.ua_custom.setStringValue(&NSString::from_str(&custom));
+        sw.ua_custom.setHidden(sw.ua.indexOfSelectedItem() != custom_index());
+        // 打开时居中于当前屏幕（而非默认左下角）
+        sw.window.center();
+        sw.window.makeKeyAndOrderFront(None);
     });
     // 注意：update_slider_label 内部也 s.borrow()，必须在上面 borrow_mut
     // 释放后调用，否则 RefCell 重入借用 panic（经 objc2 → ObjC 异常 → abort）
@@ -112,9 +108,7 @@ pub fn update_slider_label() {
             } else {
                 format!("{pct:.0}% · {mb:.0} MB")
             };
-            unsafe {
-                sw.slider_label.setStringValue(&NSString::from_str(&text));
-            }
+            sw.slider_label.setStringValue(&NSString::from_str(&text));
         }
     });
 }
@@ -255,56 +249,54 @@ pub fn save_and_close() {
     SETTINGS.with(|s| {
         let slot = s.borrow();
         let Some(sw) = slot.as_ref() else { return };
-        unsafe {
-            let auto = sw.auto_switch.state() == 1;
-            let engine = if sw.engine.indexOfSelectedItem() == 1 { "baidu" } else { "bing" };
-            let homepage = sw.homepage.stringValue().to_string();
-            let cache = if sw.cache.indexOfSelectedItem() == 1 { "disk" } else { "memory" };
-            let dd = sw.download_dir.stringValue().to_string();
-            let ua_index = sw.ua.indexOfSelectedItem();
-            let ua_custom = sw
-                .ua_custom
-                .stringValue()
-                .to_string()
-                .trim()
-                .parse::<u32>()
-                .ok()
-                .filter(|n| *n > 0);
-            // 滑块百分比 → cache_quota_mb
-            let quota_mb = (sw.slider.doubleValue() / 100.0 * total_mb()).round().max(1.0) as u32;
-            with_shell(|sh| {
-                {
-                    let mut p = sh.prefs.borrow_mut();
-                    p.auto_switch_new_tab = auto;
-                    p.search_engine = engine.to_string();
-                    if !homepage.trim().is_empty() {
-                        p.homepage = homepage.trim().to_string();
-                    }
-                    p.cache_backend = cache.to_string();
-                    p.cache_quota_mb = quota_mb.max(64);
-                    if !dd.trim().is_empty() && std::path::Path::new(dd.trim()).is_dir() {
-                        p.download_dir = dd.trim().to_string();
-                    }
-                    // 浏览器标识：下拉序号 → 预设；"自定义"时才采用输入框里的版本号
-                    let preset = Preset::from_index(ua_index.max(0) as usize, p.ua_custom_major);
-                    p.ua_preset = preset.key().to_string();
-                    if let (Preset::Custom(_), Some(n)) = (preset, ua_custom) {
-                        p.ua_custom_major = n;
-                    }
-                    p.save();
+        let auto = sw.auto_switch.state() == 1;
+        let engine = if sw.engine.indexOfSelectedItem() == 1 { "baidu" } else { "bing" };
+        let homepage = sw.homepage.stringValue().to_string();
+        let cache = if sw.cache.indexOfSelectedItem() == 1 { "disk" } else { "memory" };
+        let dd = sw.download_dir.stringValue().to_string();
+        let ua_index = sw.ua.indexOfSelectedItem();
+        let ua_custom = sw
+            .ua_custom
+            .stringValue()
+            .to_string()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0);
+        // 滑块百分比 → cache_quota_mb
+        let quota_mb = (sw.slider.doubleValue() / 100.0 * total_mb()).round().max(1.0) as u32;
+        with_shell(|sh| {
+            {
+                let mut p = sh.prefs.borrow_mut();
+                p.auto_switch_new_tab = auto;
+                p.search_engine = engine.to_string();
+                if !homepage.trim().is_empty() {
+                    p.homepage = homepage.trim().to_string();
                 }
-                // 浏览器标识对已开标签即时生效（后续请求用新标识，不重载页面）
-                sh.apply_user_agent_all();
-            });
-            sw.window.orderOut(None);
-        }
+                p.cache_backend = cache.to_string();
+                p.cache_quota_mb = quota_mb.max(64);
+                if !dd.trim().is_empty() && std::path::Path::new(dd.trim()).is_dir() {
+                    p.download_dir = dd.trim().to_string();
+                }
+                // 浏览器标识：下拉序号 → 预设；"自定义"时才采用输入框里的版本号
+                let preset = Preset::from_index(ua_index.max(0) as usize, p.ua_custom_major);
+                p.ua_preset = preset.key().to_string();
+                if let (Preset::Custom(_), Some(n)) = (preset, ua_custom) {
+                    p.ua_custom_major = n;
+                }
+                p.save();
+            }
+            // 浏览器标识对已开标签即时生效（后续请求用新标识，不重载页面）
+            sh.apply_user_agent_all();
+        });
+        sw.window.orderOut(None);
     });
 }
 
 pub fn close() {
     SETTINGS.with(|s| {
         if let Some(sw) = s.borrow().as_ref() {
-            unsafe { sw.window.orderOut(None) };
+            sw.window.orderOut(None);
         }
     });
 }

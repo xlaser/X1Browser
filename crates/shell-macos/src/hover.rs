@@ -6,7 +6,7 @@ use objc2::{
     define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, NSObjectProtocol},
-    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly,
+    MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::{NSButton, NSColor, NSEvent, NSTrackingArea, NSTrackingAreaOptions};
 
@@ -63,22 +63,18 @@ define_class! {
 impl HoverButton {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let btn: Retained<Self> = unsafe { msg_send![HoverButton::alloc(mtm), init] };
-        unsafe {
-            btn.setBordered(false);
-            btn.setWantsLayer(false);
-        }
+        btn.setBordered(false);
+        btn.setWantsLayer(false);
         btn
     }
 
     /// 非悬停态：启用 → label 色（黑/深灰），禁用 → 三级灰
     fn apply_rest_tint(&self) {
-        unsafe {
-            let color = if self.isEnabled() {
-                NSColor::labelColor()
-            } else {
-                NSColor::tertiaryLabelColor()
-            };
-            self.setContentTintColor(Some(&color));
-        }
+        let color = if self.isEnabled() {
+            NSColor::labelColor()
+        } else {
+            NSColor::tertiaryLabelColor()
+        };
+        self.setContentTintColor(Some(&color));
     }
 }

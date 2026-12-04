@@ -1,29 +1,33 @@
-//! WKWebView 的 delegate：导航策略 / 弹窗接管 / 下载。
+//! WKWebView 的 delegate：导航策略 / 新窗口（UI delegate）/ 下载。
 //! 全局单例；回调按 webview 指针匹配标签（Shell::tab_for_webview）。
 //! 回调内只读参数、纯 AppKit 更新，不调 WebKit 的阻塞 API。
+//!
+//! window.open 不做任何接管，由 WebKit 按浏览器语义处理：目标是 _self/_top/_parent 的在原标签里
+//! 跳转，真要开新窗口的才走 UI delegate（和 target=_blank 同一条路）。相对地址的解析、返回的
+//! 窗口句柄都是 WebKit 自己的事。曾经用注入脚本覆写 window.open，把第一个参数原样交给壳去开
+//! 新标签——洛谷首页的闸门页 window.open("/", "_self") 因此被当成了地址栏输入"/"，变成搜索
+//! （examples/window_open_selftest.rs 守着这条路）。
 
 use crate::shell::with_shell;
 use block2::DynBlock;
 use objc2::{
     define_class, msg_send,
     rc::Retained,
-    runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject},
+    runtime::{NSObject, NSObjectProtocol, ProtocolObject},
     MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::NSSavePanel;
 use objc2_foundation::{NSError, NSString, NSURL, NSURLResponse};
 use objc2_web_kit::{
     WKDownload, WKDownloadDelegate, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
-    WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKScriptMessage,
-    WKScriptMessageHandler, WKUIDelegate, WKUserContentController, WKWebView,
-    WKWebViewConfiguration, WKWindowFeatures,
+    WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKUIDelegate,
+    WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 use std::cell::RefCell;
 
 thread_local! {
     static NAV: RefCell<Option<Retained<ProtocolObject<dyn WKNavigationDelegate>>>> = const { RefCell::new(None) };
     static UI: RefCell<Option<Retained<ProtocolObject<dyn WKUIDelegate>>>> = const { RefCell::new(None) };
-    static SCRIPT: RefCell<Option<Retained<ProtocolObject<dyn WKScriptMessageHandler>>>> = const { RefCell::new(None) };
     static DL: RefCell<Option<Retained<ProtocolObject<dyn WKDownloadDelegate>>>> = const { RefCell::new(None) };
 }
 
@@ -122,10 +126,12 @@ define_class! {
     struct LiteUIDelegate;
 
     impl LiteUIDelegate {
-        /// 新窗口导航（<a target="_blank">、<form target> 等）：开一个新标签，把它的 web view
-        /// 交给 WebKit，由 WebKit 在里面继续这次导航。
+        /// 新窗口导航（<a target="_blank">、<form target>、window.open() 等）：开一个新标签，
+        /// 把它的 web view 交给 WebKit，由 WebKit 在里面继续这次导航。
         /// 不实现这个方法的话，WebKit 会直接取消导航——表现为"点了没反应"。
         /// 这条路径由 examples/popup_selftest.rs 守着。
+        /// window.open 的去向由 WebKit 判定，这里只会收到真正要开新窗口的那种
+        /// （examples/window_open_selftest.rs）。
         ///
         /// 返回类型是裸指针：define_class! 的方法实现不能返回 Option<Retained<T>>。
         /// Retained::autorelease_ptr 交出 +0（自动释放）的指针，符合这个方法的 ObjC 惯例；
@@ -152,53 +158,6 @@ define_class! {
 
     unsafe impl NSObjectProtocol for LiteUIDelegate {}
     unsafe impl WKUIDelegate for LiteUIDelegate {}
-}
-
-// ============ 弹窗接管：JS 注入拦截 window.open → script message → 新标签 ============
-// window.open 另走这条路：注入脚本覆写它，经 messageHandler 把 URL 发过来开新标签。
-// 其余新窗口导航（target=_blank 等）走上面的 UI delegate。
-
-/// 注入脚本：覆写 window.open，把 URL 发给原生 "popup" handler
-pub const POPUP_JS: &str = r#"
-(function() {
-  window.open = function(url) {
-    try { window.webkit.messageHandlers.popup.postMessage(url ? String(url) : ''); } catch (e) {}
-    return null;
-  };
-})();
-"#;
-
-/// WebKit 把 JS 字符串桥接为 NSString；非字符串消息直接忽略。
-fn popup_url_from_body(body: &AnyObject) -> Option<String> {
-    body.downcast_ref::<NSString>().map(ToString::to_string)
-}
-
-define_class! {
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    struct LiteScriptHandler;
-
-    impl LiteScriptHandler {
-        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
-        unsafe fn did_receive(
-            &self,
-            _ucc: &WKUserContentController,
-            message: &WKScriptMessage,
-        ) {
-            if message.name().to_string() != "popup" {
-                return;
-            }
-            let Some(url) = popup_url_from_body(&message.body()) else {
-                return;
-            };
-            let home = with_shell(|sh| sh.prefs.borrow().homepage.clone()).unwrap_or_default();
-            let target = if url.is_empty() { home } else { url };
-            with_shell(|sh| sh.new_tab(&target));
-        }
-    }
-
-    unsafe impl NSObjectProtocol for LiteScriptHandler {}
-    unsafe impl WKScriptMessageHandler for LiteScriptHandler {}
 }
 
 // ============ 下载 delegate ============
@@ -287,19 +246,6 @@ pub fn shared_navigation_delegate() -> Retained<ProtocolObject<dyn WKNavigationD
     })
 }
 
-pub fn shared_script_handler() -> Retained<ProtocolObject<dyn WKScriptMessageHandler>> {
-    SCRIPT.with(|s| {
-        let mut slot = s.borrow_mut();
-        if slot.is_none() {
-            let mtm = MainThreadMarker::new().unwrap();
-            let obj = LiteScriptHandler::alloc(mtm).set_ivars(());
-            let obj: Retained<LiteScriptHandler> = unsafe { msg_send![super(obj), init] };
-            *slot = Some(ProtocolObject::from_retained(obj));
-        }
-        slot.as_ref().unwrap().clone()
-    })
-}
-
 pub fn shared_download_delegate() -> Retained<ProtocolObject<dyn WKDownloadDelegate>> {
     DL.with(|s| {
         let mut slot = s.borrow_mut();
@@ -311,26 +257,4 @@ pub fn shared_download_delegate() -> Retained<ProtocolObject<dyn WKDownloadDeleg
         }
         slot.as_ref().unwrap().clone()
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn popup_body_reads_nsstring_as_url() {
-        let body = NSString::from_str("https://example.com/");
-
-        assert_eq!(
-            popup_url_from_body(&body).as_deref(),
-            Some("https://example.com/")
-        );
-    }
-
-    #[test]
-    fn popup_body_rejects_non_string() {
-        let body = NSURL::URLWithString(&NSString::from_str("https://example.com/")).unwrap();
-
-        assert_eq!(popup_url_from_body(&body), None);
-    }
 }

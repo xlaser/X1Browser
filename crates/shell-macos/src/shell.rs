@@ -424,18 +424,16 @@ impl Shell {
         let config = unsafe { WKWebViewConfiguration::new(mtm) };
         unsafe { config.setWebsiteDataStore(&self.data_store) };
         let webview = self.make_webview(&config);
-        // 弹窗接管：注入 window.open 覆写脚本 + "popup" message handler
-        self.setup_popup_script(&config);
         let tab = Rc::new(Tab::new(webview.clone(), url.clone()));
         let idx = self.attach_tab(tab.clone());
         self.load_in(&tab, &url);
         self.settle_tab(idx, &tab);
     }
 
-    /// 新窗口导航（target=_blank 等）：建一个新标签，把它的 web view 交给 WebKit 去加载。
+    /// 新窗口导航（target=_blank、window.open() 等）：建一个新标签，把它的 web view 交给 WebKit 去加载。
     /// 这里不能 loadRequest——WebKit 会在返回的 web view 里继续这次导航。
     /// configuration 必须原样拿来建 web view（WebKit 的要求；它是源标签配置的副本，
-    /// data store 和弹窗脚本都已带着）
+    /// data store 已带着）
     pub fn new_tab_for_navigation(
         &self,
         configuration: &WKWebViewConfiguration,
@@ -469,23 +467,6 @@ impl Shell {
             tab.webview.setHidden(true);
         }
         self.tabbar.setNeedsDisplay(true);
-    }
-
-    /// 弹窗接管：往配置里注入 window.open 覆写脚本和 "popup" message handler
-    fn setup_popup_script(&self, config: &WKWebViewConfiguration) {
-        let mtm = MainThreadMarker::new().unwrap();
-        unsafe {
-            let ucc = config.userContentController();
-            let handler = crate::delegates::shared_script_handler();
-            ucc.addScriptMessageHandler_name(&handler, &NSString::from_str("popup"));
-            let script = objc2_web_kit::WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
-                objc2_web_kit::WKUserScript::alloc(mtm),
-                &NSString::from_str(crate::delegates::POPUP_JS),
-                objc2_web_kit::WKUserScriptInjectionTime::AtDocumentStart,
-                false,
-            );
-            ucc.addUserScript(&script);
-        }
     }
 
     /// 创建配置好 delegate 的 WKWebView。config 由调用方给：普通标签是自建的（带 data store），

@@ -125,12 +125,13 @@ fn main() {
             } else {
                 failed.push("新标签的 web view 一直没完成导航：交给 WebKit 的可能不是它".into());
             }
-            // WebKit 传入的配置是源标签配置的副本：弹窗接管脚本应当带着，而且只有一份
+            // 壳不往页面里注入脚本：window.open 交给 WebKit 原生处理。
+            // 注入覆写曾把洛谷闸门页的 window.open("/", "_self") 变成搜索"/"（见 window_open_selftest）
             let scripts = t1.webview.configuration().userContentController().userScripts().len();
-            if scripts == 1 {
-                println!("✓ 新标签带着弹窗接管脚本，且没有重复");
+            if scripts == 0 {
+                println!("✓ 壳没有往页面注入脚本（window.open 由 WebKit 原生处理）");
             } else {
-                failed.push(format!("新标签配置里的用户脚本有 {scripts} 个（期望 1）"));
+                failed.push(format!("新标签配置里有 {scripts} 个注入脚本（期望 0）：window.open 不能被覆写"));
             }
             let auto = sh.prefs.borrow().auto_switch_new_tab;
             let ok = if auto { sh.current.get() == 1 } else { t1.webview.isHidden() };

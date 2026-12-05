@@ -7,7 +7,7 @@
 
 use crate::shell::with_shell;
 use objc2::rc::Retained;
-use objc2::runtime::{Bool, NSObjectProtocol};
+use objc2::runtime::{Bool, MessageReceiver, NSObjectProtocol};
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSBezierPath, NSBorderType, NSColor, NSFont, NSFontAttributeName,
@@ -16,11 +16,29 @@ use objc2_app_kit::{
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::ffi::CStr;
 use std::time::{Duration, Instant};
 
 // ============ 进程内存 ============
 
+/// 进程的实际内存（phys_footprint，与「活动监视器」的内存列一致）。
+/// RSS 会把共享的框架/字体等只读页也算进去，往往比实际占用大很多，面板不用它。
+fn footprint(pid: i32) -> Option<u64> {
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let r = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V4,
+            &mut info as *mut libc::rusage_info_v4 as *mut libc::rusage_info_t,
+        )
+    };
+    if r == 0 {
+        Some(info.ri_phys_footprint)
+    } else {
+        None
+    }
+}
+
+/// 老系统/权限不足时退回 RSS
 fn rss(pid: i32) -> Option<u64> {
     let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
@@ -40,55 +58,64 @@ fn rss(pid: i32) -> Option<u64> {
     }
 }
 
-fn pid_path(pid: i32) -> String {
-    let mut buf = [0u8; 4096];
-    let r = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr() as *mut _, buf.len() as u32) };
-    if r > 0 {
-        unsafe { CStr::from_ptr(buf.as_ptr() as *const std::os::raw::c_char) }
-            .to_string_lossy()
-            .to_string()
-    } else {
-        String::new()
-    }
-}
-
-/// 所有 WebKit 子进程（WebContent / Networking / GPU 等）
-fn webkit_procs() -> Vec<(String, i32, u64)> {
-    let mut pids = vec![0i32; 8192];
-    let bytes = unsafe {
-        libc::proc_listallpids(
-            pids.as_mut_ptr() as *mut _,
-            (pids.len() * std::mem::size_of::<i32>()) as i32,
-        )
-    };
-    let count = (bytes as usize / std::mem::size_of::<i32>()).min(pids.len());
-    let mut out = Vec::new();
-    for &pid in &pids[..count] {
-        if pid <= 0 {
-            continue;
-        }
-        let path = pid_path(pid);
-        if path.contains("com.apple.WebKit") {
-            let name = path.rsplit('/').next().unwrap_or("WebKit").to_string();
-            if let Some(mem) = rss(pid) {
-                out.push((name, pid, mem));
-            }
-        }
-    }
-    out.sort_by(|a, b| b.2.cmp(&a.2));
-    out
+fn mem(pid: i32) -> u64 {
+    footprint(pid).or_else(|| rss(pid)).unwrap_or(0)
 }
 
 /// 标签页的 WebContent 进程 pid（私有接口，用 respondsToSelector 防护）
 fn tab_pid(webview: &objc2_web_kit::WKWebView) -> Option<i32> {
+    proc_id(webview, sel!(_webProcessIdentifier))
+}
+
+/// 读取 WKWebView 的私有进程 pid（GPU / 网络 / 模型等）
+fn proc_id(webview: &objc2_web_kit::WKWebView, sel: objc2::runtime::Sel) -> Option<i32> {
     unsafe {
-        let responds: Bool = msg_send![webview, respondsToSelector: sel!(_webProcessIdentifier)];
+        let responds: Bool = msg_send![webview, respondsToSelector: sel];
         if !responds.as_bool() {
             return None;
         }
-        let pid: i32 = msg_send![webview, _webProcessIdentifier];
+        // 选择器是运行时变量，不能用 msg_send! 的固定选择器语法
+        let pid: i32 = MessageReceiver::send_message(webview, sel, ());
         (pid > 0).then_some(pid)
     }
+}
+
+/// 系统内存压力：1 正常、2 警告、4 严重（私有 sysctl；读不到按正常处理）
+pub fn memory_pressure_level() -> i32 {
+    let mut v: i32 = 1;
+    let mut len = std::mem::size_of::<i32>();
+    let r = unsafe {
+        libc::sysctlbyname(
+            b"kern.memorystatus_vm_pressure_level\0".as_ptr() as *const _,
+            &mut v as *mut _ as *mut _,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r == 0 {
+        v
+    } else {
+        1
+    }
+}
+
+/// 所有标签页 WebContent 进程的 footprint 合计（共享进程只算一次）
+pub fn page_memory_total() -> u64 {
+    let mut seen = HashSet::new();
+    let mut total = 0u64;
+    with_shell(|sh| {
+        for tab in sh.tabs.borrow().iter() {
+            if let Some(w) = tab.webview() {
+                if let Some(pid) = tab_pid(&w) {
+                    if seen.insert(pid) {
+                        total += mem(pid);
+                    }
+                }
+            }
+        }
+    });
+    total
 }
 
 fn fmt(bytes: u64) -> String {
@@ -139,7 +166,8 @@ impl StatsState {
 }
 
 fn build_reports() -> StatsState {
-    let mut tab_rows: Vec<(String, i32, u64)> = Vec::new();
+    let mut tab_rows: Vec<(String, Option<i32>, u64)> = Vec::new();
+    let (mut gpu_pid, mut net_pid, mut model_pid) = (None, None, None);
     with_shell(|sh| {
         for (i, tab) in sh.tabs.borrow().iter().enumerate() {
             let title = {
@@ -151,75 +179,86 @@ fn build_reports() -> StatsState {
                 }
             };
             let title = truncate(&title, 26);
-            match tab.webview().and_then(|w| tab_pid(&w)) {
-                Some(pid) => tab_rows.push((title, pid, rss(pid).unwrap_or(0))),
-                None => tab_rows.push((title, -1, 0)),
+            let webview = tab.webview();
+            let pid = webview.as_ref().and_then(|w| tab_pid(w));
+            if let Some(w) = webview.as_ref() {
+                // 这些进程属于本应用的 WebKit 进程池（不是全系统所有 WebKit 进程）
+                if gpu_pid.is_none() {
+                    gpu_pid = proc_id(w, sel!(_gpuProcessIdentifier));
+                }
+                if net_pid.is_none() {
+                    net_pid = proc_id(w, sel!(_networkProcessIdentifier));
+                }
+                if model_pid.is_none() {
+                    model_pid = proc_id(w, sel!(_modelProcessIdentifier));
+                }
             }
+            let m = pid.map(mem).unwrap_or(0);
+            tab_rows.push((title, pid, m));
         }
     });
-    let tab_pids: HashSet<i32> = tab_rows
-        .iter()
-        .filter(|(_, p, _)| *p > 0)
-        .map(|(_, p, _)| *p)
-        .collect();
 
     let self_pid = unsafe { libc::getpid() } as i32;
-    let self_mem = rss(self_pid).unwrap_or(0);
+    let self_mem = mem(self_pid);
     let mut kernel = vec![Row {
-        label: "X1Browser".to_string(),
+        label: "X1Browser（本体）".to_string(),
         value: fmt(self_mem),
     }];
     let mut kernel_total = self_mem;
     let mut counted: HashSet<i32> = HashSet::new();
     counted.insert(self_pid);
-
-    let mut unattributed_pages = Vec::new();
-    for (name, pid, mem) in webkit_procs() {
-        if counted.contains(&pid) {
-            continue;
-        }
-        let is_page = name.contains("WebContent")
-            && !name.contains("EnhancedSecurity")
-            && !tab_pids.contains(&pid);
-        if is_page {
-            unattributed_pages.push((name, pid, mem));
-        } else {
-            counted.insert(pid);
-            kernel_total += mem;
-            kernel.push(Row {
-                label: format!("{name}  (pid {pid})"),
-                value: fmt(mem),
-            });
+    for (label, pid) in [
+        ("GPU", gpu_pid),
+        ("Networking", net_pid),
+        ("Model", model_pid),
+    ] {
+        if let Some(pid) = pid {
+            if pid > 0 && counted.insert(pid) {
+                let m = mem(pid);
+                kernel_total += m;
+                kernel.push(Row {
+                    label: format!("com.apple.WebKit.{label}（共享）  (pid {pid})"),
+                    value: fmt(m),
+                });
+            }
         }
     }
 
+    // 同一 WebContent 进程可能被多个标签共享：内存只算一次，后续行标「共享」
+    let mut pid_count: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
+    for (_, pid, _) in &tab_rows {
+        if let Some(pid) = pid {
+            *pid_count.entry(*pid).or_insert(0) += 1;
+        }
+    }
     let mut pages = Vec::new();
     let mut pages_total = 0u64;
-    let mut page_seen = HashSet::new();
-    for (title, pid, mem) in &tab_rows {
-        if *pid > 0 {
-            if page_seen.insert(*pid) {
-                pages_total += mem;
+    let mut seen = HashSet::new();
+    for (title, pid, m) in &tab_rows {
+        match pid {
+            Some(pid) => {
+                let shared = pid_count.get(pid).copied().unwrap_or(0) > 1;
+                if seen.insert(*pid) {
+                    pages_total += m;
+                    pages.push(Row {
+                        label: format!(
+                            "{title}  (pid {pid}{})",
+                            if shared { "，共享" } else { "" }
+                        ),
+                        value: fmt(*m),
+                    });
+                } else {
+                    pages.push(Row {
+                        label: format!("{title}  (pid {pid}，共享)"),
+                        value: "—".to_string(),
+                    });
+                }
             }
-            pages.push(Row {
-                label: format!("{title}  (pid {pid})"),
-                value: fmt(*mem),
-            });
-        } else {
-            pages.push(Row {
+            None => pages.push(Row {
                 label: title.clone(),
                 value: "—".to_string(),
-            });
+            }),
         }
-    }
-    for (name, pid, mem) in unattributed_pages {
-        if page_seen.insert(pid) {
-            pages_total += mem;
-        }
-        pages.push(Row {
-            label: format!("{name}  (pid {pid})"),
-            value: fmt(mem),
-        });
     }
     if pages.is_empty() {
         pages.push(Row {
@@ -280,14 +319,14 @@ unsafe fn render_tabs(tab: usize, kernel_total: u64, pages_total: u64, bounds: N
         let x = bounds.origin.x + i as f64 * w;
         let selected = tab == i;
         let (title, total) = if i == 0 {
-            ("浏览器内核", kernel_total)
+            ("内核共享", kernel_total)
         } else {
-            ("网页", pages_total)
+            ("网页独占", pages_total)
         };
         let title_color = if selected { blue() } else { gray(0.35) };
         draw_text(title, x + 18.0, bounds.origin.y + 8.0, 13.0, selected, &title_color);
         draw_text(
-            &fmt(total),
+            &format!("{} · 实际内存", fmt(total)),
             x + 18.0,
             bounds.origin.y + 27.0,
             11.0,
@@ -527,6 +566,22 @@ pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
 /// 只刷新数据（不动抽屉显隐）
 pub fn refresh_data() {
     refresh();
+}
+
+/// 自检用：当前报告的文字形式（不上屏）
+#[allow(dead_code)]
+pub fn report_text() -> String {
+    let state = build_reports();
+    let mut out = String::new();
+    out.push_str(&format!("[内核共享] 合计 {}\n", fmt(state.kernel_total)));
+    for row in &state.kernel {
+        out.push_str(&format!("  {}  {}\n", row.label, row.value));
+    }
+    out.push_str(&format!("[网页独占] 合计 {}\n", fmt(state.pages_total)));
+    for row in &state.pages {
+        out.push_str(&format!("  {}  {}\n", row.label, row.value));
+    }
+    out
 }
 
 /// 刷新数据（窗口开着时；由 0.3 秒轮询调用，节流到 1 秒）

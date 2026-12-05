@@ -295,7 +295,7 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
 
         // 后台标签休眠：30 分钟没看的标签释放页面进程，切回时重载
         let tab_sleep = NSButton::checkboxWithTitle_target_action(
-            &NSString::from_str("后台标签休眠（30 分钟没看的标签释放内存，切回时重新加载）"),
+            &NSString::from_str("后台标签休眠（长时间没看或内存紧张时释放内存，切回时重新加载）"),
             None,
             None,
             mtm,

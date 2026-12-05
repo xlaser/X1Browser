@@ -930,12 +930,24 @@ impl Shell {
         }
         let current = self.current.get();
         let now = Instant::now();
-        let mut suspend_at = None;
+        // 系统内存压力（1 正常 / 2 警告 / 4 严重）与网页进程总占用：
+        // 压力大或总占用超过预算时，不等 30 分钟就休眠最久没看的后台标签
+        let pressure = crate::stats::memory_pressure_level();
+        let budget = (total_mem_bytes() / 4).clamp(
+            512 * 1024 * 1024,
+            8 * 1024 * 1024 * 1024,
+        );
+        let over_budget = crate::stats::page_memory_total() > budget;
+        let mut best: Option<(usize, Duration)> = None;
         for (i, tab) in self.tabs.borrow().iter().enumerate() {
-            if i == current || tab.suspended.get() {
+            if i == current || tab.suspended.get() || tab.loading.get() {
                 continue;
             }
-            if now.duration_since(tab.last_active.get()) < Duration::from_secs(30 * 60) {
+            let idle = now.saturating_duration_since(tab.last_active.get());
+            let due = idle >= Duration::from_secs(30 * 60)
+                || (over_budget && idle >= Duration::from_secs(60))
+                || (pressure >= 2 && idle >= Duration::from_secs(10));
+            if !due {
                 continue;
             }
             if let Some(w) = tab.webview() {
@@ -945,10 +957,12 @@ impl Shell {
                     continue;
                 }
             }
-            suspend_at = Some(i);
-            break;
+            // 循环里一次只休眠一个；优先最久没看的，下一轮轮询继续判断
+            if best.map_or(true, |(_, b)| idle > b) {
+                best = Some((i, idle));
+            }
         }
-        if let Some(i) = suspend_at {
+        if let Some((i, _)) = best {
             self.suspend_tab(i);
         }
     }

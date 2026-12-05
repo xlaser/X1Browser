@@ -1,7 +1,8 @@
-//! 下载按钮 + 右侧下载抽屉（照 Chrome 下载页的样式：日期分组、卡片行、图标按钮）。
+//! 下载按钮 + 右侧下载抽屉的内容区（照 Chrome 下载页的样式：日期分组、卡片行、图标按钮）。
 //!
-//! 抽屉覆盖在内容区右侧，全自绘（与标签栏同一套画法），没有系统气泡那些圆角。
-//! 点工具栏的下载按钮开/关；顶部有「全部清除」和关闭 ×；
+//! 抽屉本身是 `drawer::DrawerShell`，和收藏、历史、设置、状态共用同一个容器：
+//! 标题栏（标题 / 图钉 / 关闭 / 全部清除）的绘制与点击都在那边，这里只管标题栏下方的内容，
+//! 全自绘（与标签栏同一套画法）。
 //! 每行：文件类型图标 / 文件名（已完成时点名字打开）/ 状态或进度 / 右侧按钮——
 //! 已完成：复制链接、在 Finder 中显示、移除；下载中：取消；中断可续传：继续、移除。
 
@@ -17,12 +18,16 @@ use objc2_app_kit::{
     NSTrackingAreaOptions, NSView, NSStringDrawing,
 };
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
-pub const DRAWER_W: f64 = crate::drawer::DRAWER_W;
-const PAD: f64 = 20.0;
-const HEADER_H: f64 = 64.0;
+/// 日期分组标签的左右边距（与卡片左缘对齐）
+const PAD: f64 = 16.0;
+/// 内容区顶部留白
+const TOP_PAD: f64 = 8.0;
+/// 诊断行（LITE_DL_DEBUG）占的高度
+const DEBUG_LINE_H: f64 = 20.0;
 const GROUP_H: f64 = 44.0;
 const CARD_H: f64 = 76.0;
 const CARD_GAP: f64 = 8.0;
@@ -34,6 +39,8 @@ const BTN_GAP: f64 = 14.0;
 const TEXT_BTN_W: f64 = 64.0;
 const TEXT_BTN_H: f64 = 26.0;
 
+const DRAWER_W: f64 = crate::drawer::DRAWER_W;
+
 /// Chrome 风格的配色
 const CARD_BG: (f64, f64, f64) = (0.945, 0.953, 0.961); // #F1F3F4
 const CARD_HOVER: (f64, f64, f64) = (0.909, 0.941, 0.996); // #E8F0FE
@@ -43,7 +50,7 @@ const BLUE: (f64, f64, f64) = (0.102, 0.451, 0.910); // #1A73E8
 const BLUE_BG: (f64, f64, f64) = (0.909, 0.941, 0.996);
 const BLUE_BG_HOVER: (f64, f64, f64) = (0.824, 0.890, 0.988);
 
-/// 点击目标
+/// 内容区里的点击目标（标题栏的图钉 / 关闭 / 全部清除由 DrawerShell 处理，不在这里）
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit {
     Open(u64),
@@ -52,9 +59,6 @@ pub enum Hit {
     Remove(u64),
     Resume(u64),
     Cancel(u64),
-    ClearAll,
-    Close,
-    Pin,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -62,7 +66,6 @@ enum Glyph {
     Link,
     Folder,
     X,
-    Pin(bool),
     Text(&'static str),
 }
 
@@ -97,9 +100,24 @@ fn date_label(d: (i32, i32, i32)) -> String {
     format!("{}年{}月{}日", d.0, d.1, d.2)
 }
 
+/// 顶部是否带诊断行（设了 LITE_DL_DEBUG 才有）。进程内不会变，只查一次环境。
+fn debug_line_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LITE_DL_DEBUG").is_some())
+}
+
+/// 内容区顶部留白：有诊断行时它占掉最上面一行
+fn top_inset() -> f64 {
+    if debug_line_enabled() {
+        TOP_PAD + DEBUG_LINE_H
+    } else {
+        TOP_PAD
+    }
+}
+
 fn build_cells(rows: &[Row]) -> Vec<Entry> {
     let mut cells = Vec::new();
-    let mut y = HEADER_H + 8.0;
+    let mut y = top_inset();
     let mut last: Option<(i32, i32, i32)> = None;
     for row in rows {
         let d = local_date(row.started);
@@ -126,7 +144,7 @@ fn content_height(cells: &[Entry]) -> f64 {
     cells
         .last()
         .map(|c| c.y + c.h + PAD)
-        .unwrap_or(HEADER_H + 80.0)
+        .unwrap_or(top_inset() + 72.0)
 }
 
 fn card_rect(cell: &Entry, width: f64) -> NSRect {
@@ -215,35 +233,7 @@ fn name_rect(row: &Row, card: NSRect) -> NSRect {
     NSRect::new(NSPoint::new(x, card.origin.y + 18.0), NSSize::new(w, 22.0))
 }
 
-fn clear_rect(width: f64) -> NSRect {
-    NSRect::new(
-        NSPoint::new(width - PAD - BTN - 12.0 - 88.0, 18.0),
-        NSSize::new(88.0, 28.0),
-    )
-}
-
-fn close_rect(width: f64) -> NSRect {
-    NSRect::new(NSPoint::new(width - PAD - BTN, 20.0), NSSize::new(BTN, BTN))
-}
-
-fn pin_rect(width: f64) -> NSRect {
-    let clear = clear_rect(width);
-    NSRect::new(
-        NSPoint::new(clear.origin.x - BTN - 12.0, 20.0),
-        NSSize::new(BTN, BTN),
-    )
-}
-
 fn hit_at(p: NSPoint, cells: &[Entry], width: f64) -> Option<Hit> {
-    if inside(p, close_rect(width)) {
-        return Some(Hit::Close);
-    }
-    if inside(p, pin_rect(width)) {
-        return Some(Hit::Pin);
-    }
-    if inside(p, clear_rect(width)) {
-        return Some(Hit::ClearAll);
-    }
     for cell in cells {
         let EntryKind::Card(row) = &cell.kind else {
             continue;
@@ -281,22 +271,6 @@ fn card_id_at(p: NSPoint, cells: &[Entry], width: f64) -> Option<u64> {
 
 unsafe fn rgb(c: (f64, f64, f64)) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(c.0, c.1, c.2, 1.0)
-}
-
-/// 画一个系统符号，用层级着色配置直接染成指定颜色
-unsafe fn draw_symbol(name: &str, rect: NSRect, color: &NSColor) {
-    let config =
-        objc2_app_kit::NSImageSymbolConfiguration::configurationWithHierarchicalColor(color);
-    let Some(base) = objc2_app_kit::NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &NSString::from_str(name),
-        None,
-    ) else {
-        return;
-    };
-    let Some(icon) = base.imageWithSymbolConfiguration(&config) else {
-        return;
-    };
-    icon.drawInRect(rect);
 }
 
 unsafe fn draw_text(s: &str, x: f64, y: f64, size: f64, bold: bool, color: &NSColor) {
@@ -377,17 +351,6 @@ unsafe fn draw_glyph(glyph: Glyph, rect: NSRect, color: &NSColor) {
     path.setLineWidth(1.6);
     path.setLineCapStyle(NSLineCapStyle::Round);
     match glyph {
-        Glyph::Pin(filled) => {
-            // 用系统的图钉符号（pin / pin.fill），符合常见认知；
-            // 模板图需要 SourceIn 合成才能着色
-            let name = if filled { "pin.fill" } else { "pin" };
-            draw_symbol(
-                name,
-                NSRect::new(NSPoint::new(x + 4.0, y + 4.0), NSSize::new(16.0, 16.0)),
-                color,
-            );
-            return;
-        }
         Glyph::X => {
             path.moveToPoint(NSPoint::new(x + 6.0, y + 6.0));
             path.lineToPoint(NSPoint::new(x + 18.0, y + 18.0));
@@ -547,98 +510,24 @@ unsafe fn draw_card(row: &Row, card: NSRect, hover: bool, hit: Option<Hit>, widt
     let _ = width;
 }
 
-/// 抽屉的全部绘制（不用窗口，离屏预览也用它）
+/// 内容区的全部绘制（不用窗口，离屏预览也用它）。标题栏由 DrawerShell 画，不在里面。
 unsafe fn render(
     rows: &[Row],
     hover_card: Option<u64>,
     hit: Option<Hit>,
-    pinned: bool,
     bounds: NSRect,
 ) {
     let (ox, oy) = (bounds.origin.x, bounds.origin.y);
     let width = bounds.size.width;
-    // 略灰的底 + 左侧一条细线，避免整块纯白没有轮廓
-    rgb((0.973, 0.976, 0.980)).setFill();
+    // 与其它抽屉一致的白底；左侧边线由抽屉的拖拽条统一画
+    NSColor::whiteColor().setFill();
     NSBezierPath::fillRect(bounds);
-    rgb((0.855, 0.867, 0.886)).setFill();
-    NSBezierPath::fillRect(NSRect::new(
-        NSPoint::new(ox, oy),
-        NSSize::new(1.0, bounds.size.height),
-    ));
 
-    // 顶部：标题 / 全部清除 / 关闭
-    draw_text("下载记录", ox + PAD, oy + 20.0, 18.0, true, &rgb(TEXT_MAIN));
-    // 调试行（LITE_DL_DEBUG=1 时才显示最近一次下载回调是否匹配上记录）
+    // 诊断行（LITE_DL_DEBUG=1 时才显示最近一次下载回调是否匹配上记录）
     if let Some(line) = crate::downloads::debug_line() {
         let line = truncate(&line, width - PAD * 2.0, 10.0);
-        draw_text(&line, ox + PAD, oy + 44.0, 10.0, false, &rgb((0.6, 0.25, 0.25)));
+        draw_text(&line, ox + PAD, oy + 6.0, 10.0, false, &rgb((0.6, 0.25, 0.25)));
     }
-    let clear = clear_rect(width);
-    let clear = NSRect::new(
-        NSPoint::new(ox + clear.origin.x, oy + clear.origin.y),
-        clear.size,
-    );
-    rgb(if hit == Some(Hit::ClearAll) {
-        BLUE_BG
-    } else {
-        (1.0, 1.0, 1.0)
-    })
-    .setFill();
-    let border = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(clear, 14.0, 14.0);
-    border.setLineWidth(1.0);
-    border.fill();
-    rgb((0.851, 0.863, 0.878)).setStroke();
-    border.stroke();
-    let tw = text_width("全部清除", 12.0);
-    draw_text(
-        "全部清除",
-        clear.origin.x + (clear.size.width - tw) / 2.0,
-        clear.origin.y + 7.0,
-        12.0,
-        false,
-        &rgb(BLUE),
-    );
-    let pin = pin_rect(width);
-    let pin = NSRect::new(NSPoint::new(ox + pin.origin.x, oy + pin.origin.y), pin.size);
-    let pin_active = hit == Some(Hit::Pin);
-    if pin_active {
-        rgb(BLUE).setFill();
-        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-            NSRect::new(
-                NSPoint::new(pin.origin.x - 3.0, pin.origin.y - 3.0),
-                NSSize::new(BTN + 6.0, BTN + 6.0),
-            ),
-            4.0,
-            4.0,
-        )
-        .fill();
-    }
-    let pin_color = if pin_active {
-        rgb((1.0, 1.0, 1.0))
-    } else if pinned {
-        rgb(BLUE)
-    } else {
-        rgb(TEXT_SUB)
-    };
-    draw_glyph(Glyph::Pin(pinned), pin, &pin_color);
-
-    let close = close_rect(width);
-    let close = NSRect::new(
-        NSPoint::new(ox + close.origin.x, oy + close.origin.y),
-        close.size,
-    );
-    let close_color = if hit == Some(Hit::Close) {
-        rgb(BLUE)
-    } else {
-        rgb(TEXT_SUB)
-    };
-    draw_glyph(Glyph::X, close, &close_color);
-
-    rgb((0.898, 0.910, 0.922)).setFill();
-    NSBezierPath::fillRect(NSRect::new(
-        NSPoint::new(ox, oy + HEADER_H - 1.0),
-        NSSize::new(width, 1.0),
-    ));
 
     if rows.is_empty() {
         let text = "暂无下载记录";
@@ -646,7 +535,7 @@ unsafe fn render(
         draw_text(
             text,
             ox + (width - tw) / 2.0,
-            oy + HEADER_H + 40.0,
+            oy + top_inset() + 40.0,
             13.0,
             false,
             &rgb(TEXT_SUB),
@@ -673,9 +562,9 @@ unsafe fn render(
     }
 }
 
-// ============ 抽屉视图 ============
+// ============ 内容视图（卡片列表） ============
 
-pub struct DrawerIvars {
+pub struct ListIvars {
     hover_card: Cell<Option<u64>>,
     hover_hit: Cell<Option<Hit>>,
 }
@@ -683,10 +572,10 @@ pub struct DrawerIvars {
 define_class! {
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = DrawerIvars]
-    pub struct Drawer;
+    #[ivars = ListIvars]
+    pub struct DownloadList;
 
-    impl Drawer {
+    impl DownloadList {
         #[unsafe(method(isFlipped))]
         unsafe fn is_flipped(&self) -> Bool {
             Bool::YES
@@ -716,12 +605,10 @@ define_class! {
         #[unsafe(method(drawRect:))]
         unsafe fn draw_rect(&self, _dirty: NSRect) {
             let rows = crate::downloads::snapshot();
-            let pinned = with_shell(|sh| sh.drawer_pinned.get()).unwrap_or(false);
             render(
                 &rows,
                 self.ivars().hover_card.get(),
                 self.ivars().hover_hit.get(),
-                pinned,
                 self.bounds(),
             );
         }
@@ -793,11 +680,6 @@ define_class! {
                 }
                 Hit::Resume(id) => crate::downloads::resume_item(id),
                 Hit::Cancel(id) => crate::downloads::cancel_item(id),
-                Hit::ClearAll => crate::downloads::clear_finished(),
-                Hit::Close => {
-                    let _ = with_shell(|sh| sh.hide_drawer(crate::drawer::Drawer::Downloads));
-                }
-                Hit::Pin => toggle_pinned(),
             }
             self.ivars().hover_card.set(None);
             self.ivars().hover_hit.set(None);
@@ -811,12 +693,12 @@ define_class! {
         }
     }
 
-    unsafe impl NSObjectProtocol for Drawer {}
+    unsafe impl NSObjectProtocol for DownloadList {}
 }
 
-impl Drawer {
+impl DownloadList {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Drawer::alloc(mtm).set_ivars(DrawerIvars {
+        let this = DownloadList::alloc(mtm).set_ivars(ListIvars {
             hover_card: Cell::new(None),
             hover_hit: Cell::new(None),
         });
@@ -832,16 +714,31 @@ fn copy_text(text: &str) {
     }
 }
 
-// ============ 抽屉的创建 / 开关 / 刷新 ============
+// ============ 内容视图的创建 / 刷新 ============
 
-/// 由 Shell 调用：创建抽屉（放在滚动视图里），返回滚动视图容器
-pub fn build(mtm: MainThreadMarker) -> Retained<NSScrollView> {
-    let drawer = Drawer::new(mtm);
-    drawer.setFrame(NSRect::new(
+thread_local! {
+    static SCROLL: RefCell<Option<Retained<NSScrollView>>> = const { RefCell::new(None) };
+}
+
+/// 当前可见的滚动视图（抽屉收起时为 None）
+fn visible_scroll() -> Option<Retained<NSScrollView>> {
+    let scroll = SCROLL.with(|s| s.borrow().clone())?;
+    // 抽屉本身由 Shell 隐藏：滚动视图自己不隐藏，但祖先隐藏了
+    if scroll.isHiddenOrHasHiddenAncestor() {
+        return None;
+    }
+    Some(scroll)
+}
+
+/// 由 Shell 创建一次：返回下载抽屉的内容视图（标题栏下方的卡片列表）。
+/// 标题、图钉、关闭、全部清除在 DrawerShell 的标题栏里，这里不画。
+pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
+    let list = DownloadList::new(mtm);
+    list.setFrame(NSRect::new(
         NSPoint::new(0.0, 0.0),
         NSSize::new(DRAWER_W, 600.0),
     ));
-    drawer.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
+    list.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
 
     let scroll = NSScrollView::initWithFrame(
         NSScrollView::alloc(mtm),
@@ -852,44 +749,65 @@ pub fn build(mtm: MainThreadMarker) -> Retained<NSScrollView> {
     scroll.setAutomaticallyAdjustsContentInsets(false);
     scroll.setBorderType(NSBorderType::NoBorder);
     scroll.setDrawsBackground(true);
-    scroll.setBackgroundColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.973, 0.976, 0.980, 1.0,
-    ));
-    scroll.setDocumentView(Some(&drawer));
+    scroll.setBackgroundColor(&NSColor::whiteColor());
+    scroll.setDocumentView(Some(&list));
     scroll.setAutoresizingMask(
         objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
             | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
     );
-    scroll
+    SCROLL.with(|s| *s.borrow_mut() = Some(scroll.clone()));
+    scroll.into_super()
 }
 
-/// 固定/取消固定：固定时页面让出右侧空间并重新排版
-pub fn toggle_pinned() {
-    with_shell(|sh| {
-        sh.drawer_pinned.set(!sh.drawer_pinned.get());
-        sh.apply_layout();
-    });
-    refresh();
-}
-
-/// 记录变化后调用：重绘按钮；抽屉可见时更新文档高度与内容
+/// 记录变化后调用：重绘工具栏按钮；抽屉可见时更新文档高度与内容
 pub fn refresh() {
     with_shell(|sh| sh.download.setNeedsDisplay(true));
-    let Some(scroll) = with_shell(|sh| sh.download_drawer.clone()) else {
+    let Some(scroll) = visible_scroll() else {
         return;
     };
-    if scroll.isHidden() {
-        return;
-    }
     let rows = crate::downloads::snapshot();
     let cells = build_cells(&rows);
-    let height = content_height(&cells).max(scroll.bounds().size.height);
+    // 按可视区排版：常驻滚动条占掉的那一条不算在列表宽度里
+    let visible = crate::drawer::visible_size(&scroll);
+    let height = content_height(&cells).max(visible.height);
     if let Some(doc) = scroll.documentView() {
         doc.setFrame(NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(scroll.bounds().size.width, height),
+            NSSize::new(visible.width, height),
         ));
         doc.setNeedsDisplay(true);
+    }
+}
+
+/// 只按当前可视区尺寸重排文档视图（不重建行；窗口/抽屉尺寸变化时用）
+pub fn relayout() {
+    let Some(scroll) = visible_scroll() else {
+        return;
+    };
+    let visible = crate::drawer::visible_size(&scroll);
+    if let Some(doc) = scroll.documentView() {
+        let f = doc.frame();
+        let h = f.size.height.max(visible.height);
+        let w = visible.width;
+        if (f.size.width - w).abs() > 0.5 || (f.size.height - h).abs() > 0.5 {
+            doc.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)));
+            doc.setNeedsDisplay(true);
+        }
+    }
+}
+
+/// 只同步文档宽度（拖拽调宽时用）
+pub fn relayout_width() {
+    let Some(scroll) = visible_scroll() else {
+        return;
+    };
+    let w = crate::drawer::visible_size(&scroll).width;
+    if let Some(doc) = scroll.documentView() {
+        let f = doc.frame();
+        if (f.size.width - w).abs() > 0.5 {
+            doc.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, f.size.height)));
+            doc.setNeedsDisplay(true);
+        }
     }
 }
 
@@ -1038,29 +956,27 @@ mod tests {
     }
 
     #[test]
-    fn header_and_card_buttons_hit() {
+    fn content_leaves_the_header_to_the_shared_drawer() {
+        // 标题、图钉、关闭、全部清除都归 drawer::DrawerShell 的标题栏管；
+        // 内容区从自己的顶部开始排，不再有第二套头部（更高的头部、更大的标题、另一套按钮位置）
+        assert_eq!(PAD, 16.0);
+        let cells = build_cells(&[row(1, State::Done)]);
+        assert_eq!(cells[0].y, 8.0, "首个分组标签紧贴内容区顶部");
+        assert_eq!(cells[0].h, GROUP_H);
+        // 日期分组标签与卡片左缘对齐
+        assert_eq!(PAD, CARD_INSET);
+        // 原来头部控件的位置，现在落在内容区里：不是任何按钮
+        let w = DRAWER_W;
+        assert_eq!(hit_at(NSPoint::new(w - 34.0 + 12.0, 22.0), &cells, w), None);
+        assert_eq!(hit_at(NSPoint::new(w - 66.0 + 12.0, 22.0), &cells, w), None);
+        assert_eq!(hit_at(NSPoint::new(w - 162.0 + 44.0, 22.0), &cells, w), None);
+    }
+
+    #[test]
+    fn card_buttons_hit() {
         let rows = vec![row(1, State::Done), row(2, State::Active)];
         let cells = build_cells(&rows);
         let w = DRAWER_W;
-
-        let clear = clear_rect(w);
-        assert_eq!(
-            hit_at(
-                NSPoint::new(clear.origin.x + 2.0, clear.origin.y + 2.0),
-                &cells,
-                w
-            ),
-            Some(Hit::ClearAll)
-        );
-        let close = close_rect(w);
-        assert_eq!(
-            hit_at(
-                NSPoint::new(close.origin.x + 2.0, close.origin.y + 2.0),
-                &cells,
-                w
-            ),
-            Some(Hit::Close)
-        );
 
         let card_cells: Vec<&Entry> = cells
             .iter()
@@ -1117,7 +1033,8 @@ mod tests {
     }
 }
 
-/// 离屏把抽屉画成 PNG——不创建窗口、不上屏，用来核对观感。
+/// 离屏把下载抽屉画成 PNG——不创建窗口、不上屏，用来核对观感。
+/// 标题栏用公共的 `drawer::render_header`，和运行时一模一样。
 ///   cargo test -p shell-macos -- --ignored render_preview_png --nocapture
 #[cfg(test)]
 mod preview {
@@ -1190,26 +1107,39 @@ mod preview {
             ];
             let w = DRAWER_W;
             let cells = build_cells(&rows);
-            let h = content_height(&cells);
+            let header_h = crate::drawer::HEADER_H;
+            let h = header_h + content_height(&cells);
             let total_h = h * 2.0;
             #[allow(deprecated)]
             let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(w, total_h));
             #[allow(deprecated)]
             image.lockFocusFlipped(true);
-            render(
-                &rows,
-                None,
-                None,
-                false,
-                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)),
-            );
-            render(
-                &rows,
-                Some(2),
-                Some(Hit::Folder(2)),
-                true,
-                NSRect::new(NSPoint::new(0.0, h), NSSize::new(w, h)),
-            );
+            for (i, (hover_card, hit, pinned)) in [
+                (None, None, false),
+                (Some(2), Some(Hit::Folder(2)), true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let top = h * i as f64;
+                crate::drawer::render_header(
+                    "下载记录",
+                    w,
+                    pinned,
+                    None,
+                    true,
+                    NSRect::new(NSPoint::new(0.0, top), NSSize::new(w, header_h)),
+                );
+                render(
+                    &rows,
+                    hover_card,
+                    hit,
+                    NSRect::new(
+                        NSPoint::new(0.0, top + header_h),
+                        NSSize::new(w, h - header_h),
+                    ),
+                );
+            }
             #[allow(deprecated)]
             image.unlockFocus();
 

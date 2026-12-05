@@ -1,13 +1,15 @@
 //! 收藏抽屉：两行一项（标题 / 网址）。
 //! 默认是浏览模式——没有复选框和行内操作按钮，点击整行打开网页（hover 高亮）；
 //! 点右上「编辑」进入编辑模式，才出现勾选、重命名、上移/下移、删除与批量删除。
-//! 「收藏栏」开关控制横向书签栏的显示（隐藏不删数据）。
+//! 工具条只保留「添加当前页 / 编辑」；「新标签打开」「悬停展开收藏栏」是全局偏好，
+//! 放在设置页，避免窄宽度下工具条文字重叠。
 
 use crate::shell::with_shell;
 use lite_core::bookmarks::Bookmark;
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, NSObjectProtocol};
-use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use block2::RcBlock;
 use objc2_app_kit::{
     NSBezierPath, NSBorderType, NSColor, NSCursor, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSScrollView, NSTrackingArea, NSTrackingAreaOptions, NSView,
@@ -19,6 +21,8 @@ use std::collections::HashSet;
 
 pub const ROW_H: f64 = 56.0;
 const BAR_H: f64 = 44.0;
+/// 编辑模式下列表顶部的「全选」行
+const HEADER_H: f64 = 34.0;
 const PAD: f64 = 16.0;
 const CHECK: f64 = 16.0;
 const ACTION: f64 = 22.0;
@@ -29,8 +33,10 @@ const BTN_GAP: f64 = 6.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum RowAction {
-    /// 浏览模式：点击整行打开
+    /// 浏览模式：点击整行打开（当前标签）
     Open,
+    /// 浏览模式：行尾按钮 / 右键菜单 —— 在新标签页打开
+    OpenNewTab,
     Check,
     Edit,
     Up,
@@ -44,8 +50,6 @@ enum BarAction {
     DeleteSelected,
     /// 「编辑」/「完成」
     ToggleEdit,
-    /// 显示/隐藏横向收藏栏
-    ToggleBar,
 }
 
 thread_local! {
@@ -56,6 +60,65 @@ thread_local! {
     static HOVER_BAR: Cell<Option<BarAction>> = const { Cell::new(None) };
     /// 编辑模式（默认关闭：单纯浏览/点击打开）
     static EDITING: Cell<bool> = const { Cell::new(false) };
+    /// 右键菜单当前作用的收藏 URL
+    static CONTEXT_URL: RefCell<String> = RefCell::new(String::new());
+    /// 列表内光标锁（10ms 一次，压住下面网页的光标）
+    static CURSOR_HAND: Cell<bool> = const { Cell::new(false) };
+    static CURSOR_TIMER: RefCell<Option<Retained<objc2_foundation::NSTimer>>> = const { RefCell::new(None) };
+}
+
+fn set_list_cursor(hand: bool) {
+    CURSOR_HAND.with(|h| h.set(hand));
+    ensure_cursor_timer();
+}
+
+fn ensure_cursor_timer() {
+    CURSOR_TIMER.with(|t| {
+        if t.borrow().is_some() {
+            return;
+        }
+        let block = RcBlock::new(|_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+            let list = LIST.with(|l| l.borrow().clone());
+            let Some(list) = list else {
+                stop_cursor_timer();
+                return;
+            };
+            if list.isHiddenOrHasHiddenAncestor() {
+                stop_cursor_timer();
+                return;
+            }
+            if crate::shell::with_shell(|sh| sh.pointer_over_resize_strip()).unwrap_or(false) {
+                crate::drawer::set_resize_cursor();
+                return;
+            }
+            let want = if CURSOR_HAND.with(|h| h.get()) {
+                NSCursor::pointingHandCursor()
+            } else {
+                NSCursor::arrowCursor()
+            };
+            // 目标光标已生效就跳过：系统光标是单例，指针比较即可；避免 100Hz 重复 set
+            if std::ptr::eq(Retained::as_ptr(&NSCursor::currentCursor()), Retained::as_ptr(&want)) {
+                return;
+            }
+            want.set();
+        });
+        let timer = unsafe {
+            objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(
+                0.01,
+                true,
+                &block,
+            )
+        };
+        *t.borrow_mut() = Some(timer);
+    });
+}
+
+fn stop_cursor_timer() {
+    CURSOR_TIMER.with(|t| {
+        if let Some(timer) = t.borrow_mut().take() {
+            timer.invalidate();
+        }
+    });
 }
 
 fn editing() -> bool {
@@ -79,12 +142,15 @@ fn action_area_w() -> f64 {
 }
 
 fn text_max_width(width: f64, editing: bool) -> f64 {
-    let right = if editing {
-        action_area_w()
-    } else {
-        0.0
-    };
+    let right = if editing { action_area_w() } else { 0.0 };
     (width - text_x(editing) - right - PAD).max(40.0)
+}
+
+fn header_check_rect() -> NSRect {
+    NSRect::new(
+        NSPoint::new(PAD, (HEADER_H - CHECK) / 2.0),
+        NSSize::new(CHECK, CHECK),
+    )
 }
 
 fn check_rect(row: usize) -> NSRect {
@@ -125,14 +191,6 @@ fn bulk_rect(width: f64) -> NSRect {
     )
 }
 
-/// 浏览模式：「收藏栏」显示开关
-fn bar_toggle_rect(width: f64) -> NSRect {
-    NSRect::new(
-        NSPoint::new(width - PAD - BTN_W - BTN_GAP - 88.0, 8.0),
-        NSSize::new(88.0, BTN_H),
-    )
-}
-
 fn offset_y(r: NSRect, dy: f64) -> NSRect {
     NSRect::new(NSPoint::new(r.origin.x, r.origin.y + dy), r.size)
 }
@@ -145,18 +203,22 @@ fn inside(p: NSPoint, r: NSRect) -> bool {
 }
 
 fn row_hit(p: NSPoint, rows: &[Bookmark], width: f64, editing: bool) -> Option<(usize, RowAction)> {
-    if p.y < 0.0 {
+    let offset = if editing { HEADER_H } else { 0.0 };
+    let y = p.y - offset;
+    if y < 0.0 {
         return None;
     }
-    let row = (p.y / ROW_H).floor() as usize;
+    let row = (y / ROW_H).floor() as usize;
     if row >= rows.len() {
         return None;
     }
     if !editing {
-        // 浏览模式：整行都是「打开」
+        // 浏览模式：整行都是「打开」（是否新标签由顶部开关决定）
         return Some((row, RowAction::Open));
     }
-    if inside(p, check_rect(row)) {
+    // 编辑模式：行内容整体下移了 HEADER_H，命中测试也要用局部坐标
+    let local = NSPoint::new(p.x, y);
+    if inside(local, check_rect(row)) {
         return Some((row, RowAction::Check));
     }
     for (i, action) in [
@@ -168,7 +230,7 @@ fn row_hit(p: NSPoint, rows: &[Bookmark], width: f64, editing: bool) -> Option<(
     .iter()
     .enumerate()
     {
-        if inside(p, action_rect(row, i, width)) {
+        if inside(local, action_rect(row, i, width)) {
             return Some((row, *action));
         }
     }
@@ -180,9 +242,6 @@ fn bar_hit(p: NSPoint, width: f64, editing: bool) -> Option<BarAction> {
     if p.y >= BAR_H {
         return None;
     }
-    if inside(p, add_rect()) {
-        return Some(BarAction::AddCurrent);
-    }
     if inside(p, edit_rect(width)) {
         return Some(BarAction::ToggleEdit);
     }
@@ -190,8 +249,8 @@ fn bar_hit(p: NSPoint, width: f64, editing: bool) -> Option<BarAction> {
         if inside(p, bulk_rect(width)) {
             return Some(BarAction::DeleteSelected);
         }
-    } else if inside(p, bar_toggle_rect(width)) {
-        return Some(BarAction::ToggleBar);
+    } else if inside(p, add_rect()) {
+        return Some(BarAction::AddCurrent);
     }
     None
 }
@@ -303,7 +362,6 @@ unsafe fn render_bar(
     width: f64,
     selected_count: usize,
     editing: bool,
-    bar_visible: bool,
     hover: Option<BarAction>,
     bounds: NSRect,
 ) {
@@ -311,22 +369,24 @@ unsafe fn render_bar(
     NSColor::whiteColor().setFill();
     NSBezierPath::fillRect(bounds);
 
-    // 「+ 添加当前页」
-    let add = offset_y(add_rect(), oy);
-    let add_active = hover == Some(BarAction::AddCurrent);
-    rgb(if add_active { 0.824 } else { 0.909 }, if add_active { 0.886 } else { 0.941 }, 0.992).setFill();
-    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(add, 6.0, 6.0);
-    path.fill();
-    let add_label = "+ 添加当前页";
-    let tw = text_width(add_label, 12.0);
-    draw_text(
-        add_label,
-        add.origin.x + (add.size.width - tw) / 2.0,
-        add.origin.y + 5.0,
-        12.0,
-        false,
-        &rgb(0.102, 0.451, 0.910),
-    );
+    // 「+ 添加当前页」只在浏览模式显示（编辑模式下让位给「删除所选」，窄宽度也不重叠）
+    if !editing {
+        let add = offset_y(add_rect(), oy);
+        let add_active = hover == Some(BarAction::AddCurrent);
+        rgb(if add_active { 0.824 } else { 0.909 }, if add_active { 0.886 } else { 0.941 }, 0.992).setFill();
+        let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(add, 6.0, 6.0);
+        path.fill();
+        let add_label = "+ 添加当前页";
+        let tw = text_width(add_label, 12.0);
+        draw_text(
+            add_label,
+            add.origin.x + (add.size.width - tw) / 2.0,
+            add.origin.y + 5.0,
+            12.0,
+            false,
+            &rgb(0.102, 0.451, 0.910),
+        );
+    }
 
     if editing {
         // 编辑模式：删除所选 + 完成
@@ -366,25 +426,7 @@ unsafe fn render_bar(
             &rgb(0.102, 0.451, 0.910),
         );
     } else {
-        // 浏览模式：收藏栏开关 + 编辑
-        let toggle = offset_y(bar_toggle_rect(width), oy);
-        if hover == Some(BarAction::ToggleBar) {
-            rgb(0.909, 0.941, 0.996).setFill();
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(toggle, 6.0, 6.0).fill();
-        }
-        let cb = NSRect::new(
-            NSPoint::new(toggle.origin.x + 9.0, toggle.origin.y + (BTN_H - 14.0) / 2.0),
-            NSSize::new(14.0, 14.0),
-        );
-        draw_checkbox(cb, bar_visible);
-        draw_text(
-            "收藏栏",
-            cb.origin.x + 14.0 + 6.0,
-            toggle.origin.y + 7.0,
-            12.0,
-            false,
-            &gray(0.30),
-        );
+        // 浏览模式：只有「编辑」（偏好开关在设置页）
         draw_pill_button(
             offset_y(edit_rect(width), oy),
             "编辑",
@@ -422,8 +464,39 @@ unsafe fn render_list(
         );
         return;
     }
+    let offset = if editing { HEADER_H } else { 0.0 };
+    if editing {
+        let hc = offset_y(header_check_rect(), bounds.origin.y);
+        let all = rows.iter().all(|b| selected.contains(&b.url));
+        draw_checkbox(hc, all);
+        draw_text(
+            "全选",
+            hc.origin.x + CHECK + 10.0,
+            hc.origin.y - 1.0,
+            12.0,
+            false,
+            &gray(0.30),
+        );
+        if !selected.is_empty() {
+            let label = format!("已选 {} / {}", selected.len(), rows.len());
+            let tw = text_width(&label, 11.0);
+            draw_text(
+                &label,
+                bounds.origin.x + width - PAD - tw,
+                hc.origin.y + 1.0,
+                11.0,
+                false,
+                &gray(0.5),
+            );
+        }
+        gray(0.92).setFill();
+        NSBezierPath::fillRect(NSRect::new(
+            NSPoint::new(bounds.origin.x + PAD, bounds.origin.y + HEADER_H - 1.0),
+            NSSize::new(width - PAD * 2.0, 1.0),
+        ));
+    }
     for (i, b) in rows.iter().enumerate() {
-        let y = bounds.origin.y + i as f64 * ROW_H;
+        let y = bounds.origin.y + offset + i as f64 * ROW_H;
         if hover_row == Some(i) {
             if editing {
                 rgb(0.953, 0.957, 0.965).setFill();
@@ -437,7 +510,7 @@ unsafe fn render_list(
             ));
         }
         if editing {
-            draw_checkbox(offset_y(check_rect(i), bounds.origin.y), selected.contains(&b.url));
+            draw_checkbox(offset_y(check_rect(i), bounds.origin.y + offset), selected.contains(&b.url));
         }
         let tx = text_x(editing);
         let tw = text_max_width(width, editing);
@@ -455,18 +528,18 @@ unsafe fn render_list(
             .iter()
             .enumerate()
             {
-                let r = offset_y(action_rect(i, j, width), bounds.origin.y);
+                let r = offset_y(action_rect(i, j, width), bounds.origin.y + offset);
                 let active = hover_row == Some(i) && hover_action == Some(*action);
                 if active {
                     rgb(0.909, 0.941, 0.996).setFill();
                     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 4.0, 4.0).fill();
                 }
                 let (name, color) = match action {
-                    RowAction::Edit => ("pencil", rgb(0.28, 0.28, 0.32)),
+                    RowAction::Edit => ("square.and.pencil", rgb(0.28, 0.28, 0.32)),
                     RowAction::Up => ("arrow.up", rgb(0.28, 0.28, 0.32)),
                     RowAction::Down => ("arrow.down", rgb(0.28, 0.28, 0.32)),
                     RowAction::Delete => ("trash", rgb(0.75, 0.20, 0.20)),
-                    RowAction::Open | RowAction::Check => continue,
+                    RowAction::Open | RowAction::OpenNewTab | RowAction::Check => continue,
                 };
                 let icon_color = if active {
                     rgb(0.102, 0.451, 0.910)
@@ -505,12 +578,10 @@ define_class! {
             let width = self.bounds().size.width;
             let selected_count = SELECTED.with(|s| s.borrow().len());
             let hover = HOVER_BAR.with(|h| h.get());
-            let bar_visible = with_shell(|sh| sh.prefs.borrow().bookmark_bar_visible).unwrap_or(true);
             render_bar(
                 width,
                 selected_count,
                 editing(),
-                bar_visible,
                 hover,
                 NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, BAR_H)),
             );
@@ -545,6 +616,7 @@ define_class! {
                 HOVER_BAR.with(|h| h.set(hit));
                 self.setNeedsDisplay(true);
             }
+            crate::shell::set_cursor_after_event(hit.is_some());
         }
 
         #[unsafe(method(mouseExited:))]
@@ -562,7 +634,6 @@ define_class! {
                 Some(BarAction::AddCurrent) => crate::bookmarks_panel::add_current(),
                 Some(BarAction::DeleteSelected) => crate::bookmarks_panel::delete_selected(),
                 Some(BarAction::ToggleEdit) => crate::bookmarks_panel::toggle_edit(),
-                Some(BarAction::ToggleBar) => crate::bookmarks_panel::toggle_bar(),
                 None => {}
             }
         }
@@ -647,17 +718,13 @@ define_class! {
                 self.ivars().hover_action.set(action);
                 self.setNeedsDisplay(true);
             }
-            // 浏览模式下整行可点：手型光标提示
-            if !edit && row.is_some() {
-                NSCursor::pointingHandCursor().set();
-            } else {
-                NSCursor::arrowCursor().set();
-            }
+            // 行/按钮上用手型；每 10ms 锁一次，压住下面网页的光标
+            set_list_cursor(row.is_some());
         }
 
         #[unsafe(method(mouseExited:))]
         unsafe fn mouse_exited(&self, _event: &objc2_app_kit::NSEvent) {
-            NSCursor::arrowCursor().set();
+            stop_cursor_timer();
             if self.ivars().hover_row.get().is_some() {
                 self.ivars().hover_row.set(None);
                 self.ivars().hover_action.set(None);
@@ -669,11 +736,90 @@ define_class! {
         unsafe fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
             let p = self.convertPoint_fromView(event.locationInWindow(), None);
             let rows = rows();
-            let Some((row, action)) = row_hit(p, &rows, self.bounds().size.width, editing()) else {
+            let edit = editing();
+            if edit && p.y >= 0.0 && p.y < HEADER_H && !rows.is_empty() {
+                crate::bookmarks_panel::toggle_all();
+                return;
+            }
+            let Some((row, action)) = row_hit(p, &rows, self.bounds().size.width, edit) else {
                 return;
             };
             let url = rows[row].url.clone();
             crate::bookmarks_panel::row_action(&url, action);
+        }
+
+        /// 右键：在当前标签页/新标签页打开
+        #[unsafe(method(rightMouseDown:))]
+        unsafe fn right_mouse_down(&self, event: &objc2_app_kit::NSEvent) {
+            let p = self.convertPoint_fromView(event.locationInWindow(), None);
+            let rows = rows();
+            let offset = if editing() { HEADER_H } else { 0.0 };
+            let y = p.y - offset;
+            if y < 0.0 {
+                return;
+            }
+            let row = (y / ROW_H).floor() as usize;
+            let Some(b) = rows.get(row) else { return };
+            CONTEXT_URL.with(|u| *u.borrow_mut() = b.url.clone());
+
+            let mtm = MainThreadMarker::new().unwrap();
+            let menu = objc2_app_kit::NSMenu::new(mtm);
+            let target: &objc2::runtime::AnyObject =
+                &*(self as *const Self as *const objc2::runtime::AnyObject);
+            let item = objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
+                objc2_app_kit::NSMenuItem::alloc(mtm),
+                &NSString::from_str("在新标签页打开"),
+                Some(sel!(openContextNewTab:)),
+                &NSString::from_str(""),
+            );
+            item.setTarget(Some(target));
+            menu.addItem(&item);
+            let item = objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
+                objc2_app_kit::NSMenuItem::alloc(mtm),
+                &NSString::from_str("在当前标签页打开"),
+                Some(sel!(openContextHere:)),
+                &NSString::from_str(""),
+            );
+            item.setTarget(Some(target));
+            menu.addItem(&item);
+            // 编辑该条收藏（标题 + 网址），与编辑模式的行内编辑按钮同一个对话框
+            let item = objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
+                objc2_app_kit::NSMenuItem::alloc(mtm),
+                &NSString::from_str("编辑收藏…"),
+                Some(sel!(editContextBookmark:)),
+                &NSString::from_str(""),
+            );
+            item.setTarget(Some(target));
+            menu.addItem(&item);
+            objc2_app_kit::NSMenu::popUpContextMenu_withEvent_forView(&menu, event, self);
+        }
+
+        #[unsafe(method(editContextBookmark:))]
+        unsafe fn edit_context_bookmark(&self, _sender: Option<&objc2::runtime::AnyObject>) {
+            let url = CONTEXT_URL.with(|u| u.borrow().clone());
+            let _ = with_shell(|sh| {
+                let items = sh.bookmarks.all();
+                if let Some(idx) = items.iter().position(|b| b.url == url) {
+                    sh.rename_bookmark_dialog(idx);
+                }
+            });
+        }
+
+        #[unsafe(method(openContextNewTab:))]
+        unsafe fn open_context_new_tab(&self, _sender: Option<&objc2::runtime::AnyObject>) {
+            let url = CONTEXT_URL.with(|u| u.borrow().clone());
+            crate::bookmarks_panel::row_action(&url, RowAction::OpenNewTab);
+        }
+
+        #[unsafe(method(openContextHere:))]
+        unsafe fn open_context_here(&self, _sender: Option<&objc2::runtime::AnyObject>) {
+            let url = CONTEXT_URL.with(|u| u.borrow().clone());
+            let _ = with_shell(|sh| {
+                sh.open_url(&url, false);
+                if !sh.drawer_pinned.get() {
+                    sh.hide_drawer(crate::drawer::Drawer::Bookmarks);
+                }
+            });
         }
     }
 
@@ -698,11 +844,20 @@ fn row_action(url: &str, action: RowAction) {
             let _ = with_shell(|sh| {
                 let items = sh.bookmarks.all();
                 if let Some(idx) = items.iter().position(|b| b.url == url) {
-                    sh.open_bookmark(idx, false);
+                    sh.open_bookmark_by_pref(idx);
                     // 浮动抽屉挡住页面：打开后收起；固定时保持展开
                     if !sh.drawer_pinned.get() {
                         sh.hide_drawer(crate::drawer::Drawer::Bookmarks);
                     }
+                }
+            });
+            return;
+        }
+        RowAction::OpenNewTab => {
+            let _ = with_shell(|sh| {
+                sh.open_url(url, true);
+                if !sh.drawer_pinned.get() {
+                    sh.hide_drawer(crate::drawer::Drawer::Bookmarks);
                 }
             });
             return;
@@ -766,19 +921,32 @@ fn delete_selected() {
     refresh();
 }
 
+fn toggle_all() {
+    let rows = rows();
+    if rows.is_empty() {
+        return;
+    }
+    let all = rows
+        .iter()
+        .all(|b| SELECTED.with(|s| s.borrow().contains(&b.url)));
+    SELECTED.with(|s| {
+        let mut s = s.borrow_mut();
+        if all {
+            s.clear();
+        } else {
+            for b in &rows {
+                s.insert(b.url.clone());
+            }
+        }
+    });
+    refresh();
+}
+
 fn toggle_edit() {
     EDITING.with(|e| e.set(!e.get()));
     if !editing() {
         SELECTED.with(|s| s.borrow_mut().clear());
     }
-    refresh();
-}
-
-fn toggle_bar() {
-    let _ = with_shell(|sh| {
-        let visible = sh.prefs.borrow().bookmark_bar_visible;
-        sh.set_bookmark_bar_visible(!visible);
-    });
     refresh();
 }
 
@@ -793,13 +961,18 @@ pub fn refresh() {
     let n = rows().len();
     LIST.with(|l| {
         if let Some(list) = l.borrow().as_ref() {
+            // 按可视区排版：常驻滚动条占掉的那一条不算在列表宽度里
             let (w, h) = SCROLL.with(|s| {
                 s.borrow()
                     .as_ref()
-                    .map(|sc| (sc.bounds().size.width, sc.bounds().size.height))
+                    .map(|sc| {
+                        let visible = crate::drawer::visible_size(sc);
+                        (visible.width, visible.height)
+                    })
                     .unwrap_or((440.0, 600.0))
             });
-            let height = (n as f64 * ROW_H + 10.0).max(h);
+            let header = if editing() { HEADER_H } else { 0.0 };
+            let height = (n as f64 * ROW_H + header + 10.0).max(h);
             list.setFrame(NSRect::new(
                 NSPoint::new(0.0, 0.0),
                 NSSize::new(w, height),
@@ -810,6 +983,25 @@ pub fn refresh() {
     ROOT.with(|r| {
         if let Some(root) = r.borrow().as_ref() {
             root.setNeedsDisplay(true);
+        }
+    });
+}
+
+/// 只同步列表宽度（拖拽调宽时用，避免重复构造行数据）
+pub fn relayout_width() {
+    let w = SCROLL.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map(|sc| crate::drawer::visible_size(sc).width)
+            .unwrap_or(440.0)
+    });
+    LIST.with(|l| {
+        if let Some(list) = l.borrow().as_ref() {
+            let f = list.frame();
+            if (f.size.width - w).abs() > 0.5 {
+                list.setFrame(NSRect::new(f.origin, NSSize::new(w, f.size.height)));
+                list.setNeedsDisplay(true);
+            }
         }
     });
 }
@@ -884,9 +1076,7 @@ mod preview {
                 Bookmark { title: "GitHub · Where software is built".into(), url: "https://github.com/".into() },
                 Bookmark { title: "一个标题特别特别特别长以至于必须截断的网页".into(), url: "https://example.com/a/very/long/path/that/should/be/truncated/with/ellipsis".into() },
             ];
-            let w = 440.0;
-            let h = BAR_H + rows.len() as f64 * ROW_H;
-
+            let w = 320.0; // 用最小宽度渲染，专门核查工具条是否重叠
             let panel_h = BAR_H + rows.len() as f64 * ROW_H;
             let h = panel_h * 2.0 + 10.0;
             #[allow(deprecated)]
@@ -895,7 +1085,7 @@ mod preview {
             image.lockFocusFlipped(true);
 
             // 上：浏览模式（不带复选框/操作按钮，hover 第二行）
-            render_bar(w, 0, false, true, Some(BarAction::ToggleBar), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, BAR_H)));
+            render_bar(w, 0, false, Some(BarAction::AddCurrent), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, BAR_H)));
             render_list(
                 &rows,
                 &HashSet::new(),
@@ -911,7 +1101,7 @@ mod preview {
             let mut selected = HashSet::new();
             selected.insert(rows[0].url.clone());
             selected.insert(rows[2].url.clone());
-            render_bar(w, 2, true, true, Some(BarAction::DeleteSelected), NSRect::new(NSPoint::new(0.0, y0), NSSize::new(w, BAR_H)));
+            render_bar(w, 2, true, Some(BarAction::DeleteSelected), NSRect::new(NSPoint::new(0.0, y0), NSSize::new(w, BAR_H)));
             render_list(
                 &rows,
                 &selected,
@@ -924,5 +1114,86 @@ mod preview {
 
             write_png(&image, "/tmp/lite-bookmarks-preview.png");
         });
+    }
+}
+
+#[cfg(test)]
+mod hit_tests {
+    use super::*;
+
+    fn sample() -> Vec<Bookmark> {
+        vec![Bookmark {
+            title: "t".into(),
+            url: "https://example.com/".into(),
+        }]
+    }
+
+    #[test]
+    fn browse_row_hits_open() {
+        let rows = sample();
+        let width = 440.0;
+        let mid = NSPoint::new(200.0, ROW_H / 2.0);
+        assert_eq!(row_hit(mid, &rows, width, false), Some((0, RowAction::Open)));
+    }
+
+    fn overlaps(a: NSRect, b: NSRect) -> bool {
+        a.origin.x < b.origin.x + b.size.width
+            && b.origin.x < a.origin.x + a.size.width
+            && a.origin.y < b.origin.y + b.size.height
+            && b.origin.y < a.origin.y + a.size.height
+    }
+
+    #[test]
+    fn toolbar_never_overlaps_at_min_width() {
+        // 浏览模式：添加 + 编辑
+        for w in [320.0, 360.0, 440.0, 900.0] {
+            assert!(!overlaps(add_rect(), edit_rect(w)), "浏览模式 {w} 添加/编辑重叠");
+        }
+        // 编辑模式：删除所选 + 完成（添加按钮已隐藏）
+        for w in [320.0, 360.0, 440.0, 900.0] {
+            assert!(!overlaps(bulk_rect(w), edit_rect(w)), "编辑模式 {w} 删除/完成重叠");
+        }
+        // 浏览模式点「添加」位置不会落到别的按钮上
+        let p = NSPoint::new(add_rect().origin.x + 10.0, add_rect().origin.y + 10.0);
+        assert_eq!(bar_hit(p, 320.0, false), Some(BarAction::AddCurrent));
+        // 编辑模式同一位置不再响应「添加」
+        assert_eq!(bar_hit(p, 320.0, true), None);
+    }
+
+    #[test]
+    fn edit_mode_action_buttons_hit_their_actions() {
+        let rows = sample();
+        let width = 440.0;
+        // 第一行的删除按钮（第 4 个操作），点击位置要加上全选行的偏移
+        let r = action_rect(0, 3, width);
+        let p = NSPoint::new(
+            r.origin.x + r.size.width / 2.0,
+            HEADER_H + r.origin.y + r.size.height / 2.0,
+        );
+        assert_eq!(row_hit(p, &rows, width, true), Some((0, RowAction::Delete)));
+        // 第一个操作是重命名
+        let r = action_rect(0, 0, width);
+        let p = NSPoint::new(
+            r.origin.x + r.size.width / 2.0,
+            HEADER_H + r.origin.y + r.size.height / 2.0,
+        );
+        assert_eq!(row_hit(p, &rows, width, true), Some((0, RowAction::Edit)));
+        // 复选框
+        let r = check_rect(0);
+        let p = NSPoint::new(
+            r.origin.x + r.size.width / 2.0,
+            HEADER_H + r.origin.y + r.size.height / 2.0,
+        );
+        assert_eq!(row_hit(p, &rows, width, true), Some((0, RowAction::Check)));
+    }
+
+    #[test]
+    fn edit_mode_top_row_is_header_not_bookmark() {
+        let rows = sample();
+        let p = NSPoint::new(20.0, 8.0);
+        assert_eq!(row_hit(p, &rows, 440.0, true), None);
+        // 编辑模式下第一行从全选行下方开始
+        let p = NSPoint::new(20.0, HEADER_H + ROW_H / 2.0);
+        assert!(row_hit(p, &rows, 440.0, true).is_some());
     }
 }

@@ -90,6 +90,26 @@ impl Bookmarks {
         self.save();
     }
 
+    /// 同时修改网址和标题；返回 Err 说明失败原因（网址与其它收藏重复等）
+    pub fn update(&self, old_url: &str, new_url: &str, new_title: &str) -> Result<(), &'static str> {
+        let mut l = self.list.borrow_mut();
+        let Some(pos) = l.iter().position(|b| b.url == old_url) else {
+            return Err("找不到这条收藏");
+        };
+        let new_url = if new_url.trim().is_empty() { old_url } else { new_url.trim() };
+        if new_url != old_url && l.iter().enumerate().any(|(i, b)| i != pos && b.url == new_url) {
+            return Err("这个网址已经在收藏里了");
+        }
+        let title = if new_title.trim().is_empty() { new_url } else { new_title.trim() };
+        l[pos] = Bookmark {
+            title: title.to_string(),
+            url: new_url.to_string(),
+        };
+        drop(l);
+        self.save();
+        Ok(())
+    }
+
     pub fn remove(&self, url: &str) {
         self.toggle(url, ""); // toggle 对已存在项即删除
     }
@@ -205,5 +225,31 @@ mod tests {
         let bs2 = Bookmarks::new();
         assert_eq!(bs2.all().len(), 1);
         assert_eq!(bs2.all()[0].title, "B");
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    fn tmp() -> crate::paths::test_support::TempHome {
+        crate::paths::test_support::TempHome::new("bookmarks-update")
+    }
+
+    #[test]
+    fn update_url_and_title() {
+        let _h = tmp();
+        let b = Bookmarks::new();
+        assert!(b.add("https://a.example/", "A"));
+        assert!(b.add("https://b.example/", "B"));
+        assert!(b.update("https://a.example/", "https://c.example/", "C").is_ok());
+        let all = b.all();
+        assert_eq!(all[0].url, "https://c.example/");
+        assert_eq!(all[0].title, "C");
+        // 改成已存在的网址会被拒绝
+        assert!(b.update("https://c.example/", "https://b.example/", "X").is_err());
+        // 空标题回退为网址
+        assert!(b.update("https://c.example/", "https://c.example/", "").is_ok());
+        assert_eq!(b.all()[0].title, "https://c.example/");
     }
 }

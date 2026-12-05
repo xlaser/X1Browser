@@ -22,6 +22,36 @@ const DAYS_PER_MAJOR: u64 = 28;
 /// Chrome / Edge 在 macOS 上的平台段（Apple Silicon 上 Chrome 也报 Intel）
 pub const MAC_PLATFORM: &str = "Macintosh; Intel Mac OS X 10_15_7";
 
+/// 默认使用系统 WebView 标识的站点（UA 伪装成 Chrome 会让 Cloudflare Turnstile 判失败）
+pub const DEFAULT_SYSTEM_UA_SITES: &str = "atcoder.jp";
+
+fn host_of(url: &str) -> Option<String> {
+    let rest = url.trim().split("://").nth(1).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+fn normalize_site(site: &str) -> Option<String> {
+    let rest = site.trim().split("://").nth(1).unwrap_or(site);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host);
+    let host = host.trim_start_matches("*.").trim_start_matches('.').trim_end_matches('.');
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// 当前 URL 是否命中「兼容站点」列表（每行/空格/逗号分隔；支持子域名）
+pub fn url_needs_system_ua(url: &str, sites: &str) -> bool {
+    let Some(host) = host_of(url) else { return false };
+    sites
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .filter_map(normalize_site)
+        .any(|site| host == site || host.ends_with(&format!(".{site}")))
+}
+
 /// 设置文件里各预设的名字，顺序即设置窗口下拉的顺序
 const PRESET_KEYS: [&str; 5] = ["chrome", "edge", "firefox", "system", "custom"];
 
@@ -299,5 +329,24 @@ mod tests {
         // 用真实时钟核对"天数换算"没写错：写错的话这里会退回到 130 一带。
         // 版本号随时间单调不减，所以这个下界以后一直成立。
         assert!(latest_chromium_major(&Installed::default(), today_epoch_day()) >= 157);
+    }
+}
+
+#[cfg(test)]
+mod site_tests {
+    use super::*;
+
+    #[test]
+    fn system_ua_sites_match_hosts() {
+        let sites = "atcoder.jp, example.com;foo.test";
+        assert!(url_needs_system_ua("https://atcoder.jp/login", sites));
+        assert!(url_needs_system_ua("https://abc.atcoder.jp/x", sites));
+        assert!(url_needs_system_ua("http://example.com:8080/a", sites));
+        assert!(url_needs_system_ua("https://foo.test/", sites));
+        assert!(!url_needs_system_ua("https://notatcoder.jp/", sites));
+        assert!(!url_needs_system_ua("https://example.com.evil.test/", sites));
+        assert!(!url_needs_system_ua("about:blank", sites));
+        // 支持 *.example.org 写法
+        assert!(url_needs_system_ua("https://a.example.org/", "*.example.org"));
     }
 }

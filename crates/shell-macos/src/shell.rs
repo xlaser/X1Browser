@@ -10,51 +10,86 @@ use lite_core::bookmarks::Bookmarks;
 use lite_core::prefs::Prefs;
 pub use lite_core::url::{normalize_input, start_page_html, START_URL};
 use objc2::rc::Retained;
-use objc2::runtime::Bool;
+use objc2::runtime::{Bool, NSObjectProtocol};
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSColor, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem,
-    NSScrollView, NSTextField, NSView, NSWindow, NSWindowDidResizeNotification,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWindowWillCloseNotification,
-    NSTitlebarSeparatorStyle,
+    NSBackingStoreType, NSButton, NSBezierPath, NSColor, NSEventMask, NSEventModifierFlags,
+    NSEventType, NSFont, NSFontAttributeName, NSMenu, NSMenuItem, NSText, NSTextField, NSTextFieldCell,
+    NSImage, NSView, NSWindow,
+    NSWindowDidResizeNotification, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSWindowWillCloseNotification, NSTitlebarSeparatorStyle, NSStringDrawing,
 };
 use objc2_foundation::{
-    NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest,
+    NSDictionary, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest,
 };
 use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
 use std::cell::{Cell, RefCell};
+use std::ptr::NonNull;
+use std::cell::Cell as StdCell;
 use std::time::{Duration, Instant};
 use std::rc::Rc;
 
 const TOOLBAR_H: f64 = 40.0;
 const BM_BAR_H: f64 = 28.0;
+/// 鼠标离开地址栏/收藏栏后多久收起（0.5 秒）
+const BM_HIDE_DELAY: Duration = Duration::from_millis(500);
+/// 滑入/滑出时长
+const BM_ANIM_SECS: f64 = 0.18;
+
+thread_local! {
+    static NEXT_TAB_ID: Cell<u64> = const { Cell::new(1) };
+}
 
 /// 标签页：一个 WKWebView + 显示状态。
 /// 后台标签休眠时会释放 web view（页面进程退出），切回时重建并重载。
 pub struct Tab {
+    /// 稳定 ID：拖拽重排、关闭后晚到的异步结果都不能按数组下标认领标签
+    pub id: u64,
     pub webview: RefCell<Option<Retained<WKWebView>>>,
     pub title: RefCell<String>,
     pub url: RefCell<String>,
     pub loading: Cell<bool>,
     pub can_go_back: Cell<bool>,
     pub can_go_forward: Cell<bool>,
+    /// 当前网站图标；None 时标签栏画系统默认符号
+    pub favicon: RefCell<Option<Retained<NSImage>>>,
+    /// 实际显示图标的来源（声明地址或 /favicon.ico），也是异步结果的核对依据
+    pub favicon_url: RefCell<String>,
+    pub favicon_generation: Cell<u64>,
+    pub favicon_loading: Cell<bool>,
     /// 已休眠（webview 为 None）
     pub suspended: Cell<bool>,
     /// 最后一次成为当前标签的时间（决定何时休眠）
     pub last_active: Cell<Instant>,
+    /// 正在加载的目标 URL：加载完成/提交前，地址栏先显示它，避免被旧 URL 覆盖
+    pub pending_url: RefCell<Option<String>>,
+    /// 启动或首次启用规则时暂缓的导航/刷新；规则就绪/失败后释放
+    pub deferred_url: RefCell<Option<String>>,
 }
 
 impl Tab {
     fn new(webview: Retained<WKWebView>, url: String) -> Self {
+        let id = NEXT_TAB_ID.with(|next| {
+            let id = next.get();
+            next.set(id.wrapping_add(1));
+            id
+        });
         Tab {
+            id,
             webview: RefCell::new(Some(webview)),
             title: RefCell::new(String::new()),
             url: RefCell::new(url),
             loading: Cell::new(false),
             can_go_back: Cell::new(false),
             can_go_forward: Cell::new(false),
+            favicon: RefCell::new(None),
+            favicon_url: RefCell::new(String::new()),
+            favicon_generation: Cell::new(0),
+            favicon_loading: Cell::new(false),
             suspended: Cell::new(false),
             last_active: Cell::new(Instant::now()),
+            pending_url: RefCell::new(None),
+            deferred_url: RefCell::new(None),
         }
     }
 
@@ -78,7 +113,7 @@ pub struct Shell {
     /// 下载按钮（自绘：向下箭头 + 进行中时的进度环）
     pub download: Retained<DownloadButton>,
     /// 右侧下载抽屉（里面是自绘的记录列表；默认隐藏）
-    pub download_drawer: Retained<NSScrollView>,
+    pub download_drawer: Retained<crate::drawer::DrawerShell>,
     /// 抽屉是否固定（固定时内容区让出右侧空间，不固定时浮在页面上）
     pub drawer_pinned: Cell<bool>,
     /// 设置抽屉
@@ -87,11 +122,32 @@ pub struct Shell {
     pub stats_drawer: Retained<crate::drawer::DrawerShell>,
     /// 收藏抽屉
     pub bookmarks_drawer: Retained<crate::drawer::DrawerShell>,
+    /// 历史抽屉
+    pub history_drawer: Retained<crate::drawer::DrawerShell>,
+    /// 历史按钮（工具栏）
+    pub history_btn: Retained<NSButton>,
+    /// 抽屉左边缘的宽度拖拽手柄/边线
+    pub drawer_resize: Retained<crate::drawer::DrawerResizeHandle>,
     /// 状态按钮（内存占用面板）
     pub stats_btn: Retained<NSButton>,
+    /// 收藏栏的滑动容器（高度 0..BM_BAR_H，clipsToBounds）
+    pub bm_container: Retained<NSView>,
     pub bmbar: Retained<NSView>,
+    /// 收藏栏是否已经完全展开
+    pub bm_shown: Cell<bool>,
+    /// 鼠标离开后计划收起的时刻
+    pub bm_hide_at: Cell<Option<Instant>>,
+    /// 动画状态：(开始时间, 起始高度, 目标高度)
+    pub bm_anim: Cell<Option<(Instant, f64, f64)>>,
+    pub bm_timer: RefCell<Option<Retained<objc2_foundation::NSTimer>>>,
+    /// 本地鼠标移动监听（用于判断是否在地址栏/收藏栏上）
+    pub bm_monitor: RefCell<Option<Retained<objc2::runtime::AnyObject>>>,
     pub status: Retained<NSTextField>,
     pub bookmarks: Rc<Bookmarks>,
+    /// 加密历史库；未开启历史记录时为 None（连 history.db 都不创建）
+    pub history: RefCell<Option<lite_core::history::History>>,
+    /// 最近一次写进历史的 (url, title)：标题稍后才解析出来时补写
+    pub last_recorded: RefCell<(String, String)>,
     pub tabs: RefCell<Vec<Rc<Tab>>>,
     pub current: Cell<usize>,
     pub prefs: RefCell<Prefs>,
@@ -183,6 +239,23 @@ define_class! {
                     return;
                 }
             }
+            // 兜底：点击落在抽屉/收藏栏范围内、命中测试却落到网页上时，直接吞掉，
+            // 避免事件透传到下面页面（日志写到 click-debug.log，便于定位）
+            if matches!(
+                event.r#type(),
+                NSEventType::LeftMouseDown
+                    | NSEventType::LeftMouseUp
+                    | NSEventType::RightMouseDown
+                    | NSEventType::RightMouseUp
+                    | NSEventType::OtherMouseDown
+                    | NSEventType::OtherMouseUp
+                    | NSEventType::ScrollWheel
+            ) {
+                let p = event.locationInWindow();
+                if with_shell(|sh| sh.click_guard(p)).unwrap_or(false) {
+                    return;
+                }
+            }
             // 任一抽屉显示且没固定时，点页面其它区域就收起（三个工具按钮交给它们自己切换）
             if event.r#type() == NSEventType::LeftMouseDown {
                 let p = event.locationInWindow();
@@ -190,10 +263,18 @@ define_class! {
                     if sh.drawer_pinned.get() || !sh.any_drawer_visible() {
                         return false;
                     }
+                    if !sh.drawer_resize.isHidden() {
+                        let rp = sh.drawer_resize.convertPoint_fromView(p, None);
+                        let rb = sh.drawer_resize.bounds();
+                        if rp.x >= 0.0 && rp.x < rb.size.width && rp.y >= 0.0 && rp.y < rb.size.height {
+                            return false;
+                        }
+                    }
                     for btn in [
                         &sh.star as &NSView,
                         &sh.download as &NSView,
                         &sh.stats_btn as &NSView,
+                        &sh.history_btn as &NSView,
                         &sh.gear as &NSView,
                     ] {
                         let bp = btn.convertPoint_fromView(p, None);
@@ -205,6 +286,7 @@ define_class! {
                     for d in [
                         &sh.download_drawer as &NSView,
                         &sh.bookmarks_drawer as &NSView,
+                        &sh.history_drawer as &NSView,
                         &sh.settings_drawer as &NSView,
                         &sh.stats_drawer as &NSView,
                     ] {
@@ -224,6 +306,7 @@ define_class! {
                     with_shell(|sh| {
                         sh.download_drawer.setHidden(true);
                         sh.bookmarks_drawer.setHidden(true);
+                        sh.history_drawer.setHidden(true);
                         sh.settings_drawer.setHidden(true);
                         sh.stats_drawer.setHidden(true);
                         sh.apply_layout();
@@ -233,6 +316,90 @@ define_class! {
             let _: () = msg_send![super(self), sendEvent: event];
         }
     }
+}
+
+thread_local! {
+    /// 光标设置序号：只有最后一次请求生效
+    static CURSOR_SEQ: StdCell<u64> = const { StdCell::new(0) };
+    /// 收藏栏内光标锁
+    static BAR_CURSOR_TIMER: RefCell<Option<Retained<objc2_foundation::NSTimer>>> = const { RefCell::new(None) };
+    /// 指针在抽屉/收藏栏上时，临时摘掉网页的 tracking area（否则网页会继续设光标）
+    static WEB_TRACKING_SUSPENDED: StdCell<bool> = const { StdCell::new(false) };
+    static WEB_AREAS: RefCell<Vec<(Retained<WKWebView>, Vec<Retained<objc2_app_kit::NSTrackingArea>>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// 在本次事件派发结束后设置光标（15ms 后），避免被下面 WKWebView 的
+/// 页面光标覆盖，导致手型/箭头/文本光标来回闪。
+pub fn set_cursor_after_event(hand: bool) {
+    let seq = CURSOR_SEQ.with(|s| {
+        let n = s.get().wrapping_add(1);
+        s.set(n);
+        n
+    });
+    let block = block2::RcBlock::new(move |_t: NonNull<objc2_foundation::NSTimer>| {
+        if CURSOR_SEQ.with(|s| s.get()) != seq {
+            return;
+        }
+        if with_shell(|sh| sh.pointer_over_resize_strip()).unwrap_or(false) {
+            crate::drawer::set_resize_cursor();
+            return;
+        }
+        if hand {
+            objc2_app_kit::NSCursor::pointingHandCursor().set();
+        } else {
+            objc2_app_kit::NSCursor::arrowCursor().set();
+        }
+    });
+    unsafe {
+        objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(
+            0.015,
+            false,
+            &block,
+        );
+    }
+}
+
+fn ensure_bar_cursor_timer() {
+    BAR_CURSOR_TIMER.with(|t| {
+        if t.borrow().is_some() {
+            return;
+        }
+        let block = block2::RcBlock::new(|_t: NonNull<objc2_foundation::NSTimer>| {
+            let hidden = with_shell(|sh| sh.bm_container.isHidden()).unwrap_or(true);
+            if hidden {
+                stop_bar_cursor_timer();
+                return;
+            }
+            if with_shell(|sh| sh.pointer_over_resize_strip()).unwrap_or(false) {
+                crate::drawer::set_resize_cursor();
+                return;
+            }
+            // 当前已是箭头就不再 set（NSCursor.set 有窗口服务器开销，100Hz 空转很浪费）
+            let arrow = objc2_app_kit::NSCursor::arrowCursor();
+            let cur = objc2_app_kit::NSCursor::currentCursor();
+            if std::ptr::eq(Retained::as_ptr(&cur), Retained::as_ptr(&arrow)) {
+                return;
+            }
+            arrow.set();
+        });
+        let timer = unsafe {
+            objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(
+                0.01,
+                true,
+                &block,
+            )
+        };
+        *t.borrow_mut() = Some(timer);
+    });
+}
+
+fn stop_bar_cursor_timer() {
+    BAR_CURSOR_TIMER.with(|t| {
+        if let Some(timer) = t.borrow_mut().take() {
+            timer.invalidate();
+        }
+    });
 }
 
 // flipped 容器视图（原点左上，简化自上而下布局）
@@ -246,6 +413,101 @@ define_class! {
         unsafe fn is_flipped(&self) -> Bool {
             Bool::YES
         }
+    }
+}
+
+/// 收藏栏滑动容器：白底 + 底边分隔线，并裁剪溢出的子视图
+pub struct BookmarkBarWrapIvars;
+
+define_class! {
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = BookmarkBarWrapIvars]
+    pub struct BookmarkBarWrap;
+
+    impl BookmarkBarWrap {
+        #[unsafe(method(isFlipped))]
+        unsafe fn is_flipped(&self) -> Bool {
+            Bool::YES
+        }
+
+        #[unsafe(method(updateTrackingAreas))]
+        unsafe fn update_tracking_areas(&self) {
+            let _: () = msg_send![super(self), updateTrackingAreas];
+            for ta in self.trackingAreas().iter() {
+                self.removeTrackingArea(&ta);
+            }
+            let mtm = MainThreadMarker::new().unwrap();
+            let owner: &objc2::runtime::AnyObject =
+                &*(self as *const Self as *const objc2::runtime::AnyObject);
+            let ta = objc2_app_kit::NSTrackingArea::initWithRect_options_owner_userInfo(
+                mtm.alloc(),
+                self.bounds(),
+                objc2_app_kit::NSTrackingAreaOptions::MouseEnteredAndExited
+                    | objc2_app_kit::NSTrackingAreaOptions::MouseMoved
+                    | objc2_app_kit::NSTrackingAreaOptions::ActiveAlways
+                    | objc2_app_kit::NSTrackingAreaOptions::InVisibleRect,
+                Some(owner),
+                None,
+            );
+            self.addTrackingArea(&ta);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        unsafe fn mouse_moved(&self, event: &objc2_app_kit::NSEvent) {
+            // 收藏栏下面可能还有抽屉（抽屉盖在收藏栏上方）：只有真正命中收藏栏时才锁光标
+            let p = event.locationInWindow();
+            let mine = self
+                .window()
+                .and_then(|w| w.contentView())
+                .and_then(|root| root.hitTest(p))
+                .map(|hit| {
+                    let mut cur = Some(hit);
+                    while let Some(v) = cur {
+                        if std::ptr::eq(
+                            Retained::as_ptr(&v) as *const NSView,
+                            self as *const Self as *const NSView,
+                        ) {
+                            return true;
+                        }
+                        cur = unsafe { v.superview() };
+                    }
+                    false
+                })
+                .unwrap_or(false);
+            if mine {
+                ensure_bar_cursor_timer();
+            } else {
+                stop_bar_cursor_timer();
+            }
+        }
+
+        #[unsafe(method(mouseExited:))]
+        unsafe fn mouse_exited(&self, _event: &objc2_app_kit::NSEvent) {
+            stop_bar_cursor_timer();
+        }
+
+        #[unsafe(method(drawRect:))]
+        unsafe fn draw_rect(&self, _dirty: NSRect) {
+            NSColor::whiteColor().setFill();
+            NSBezierPath::fillRect(self.bounds());
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.90, 0.91, 0.92, 1.0).setFill();
+            NSBezierPath::fillRect(NSRect::new(
+                NSPoint::new(0.0, self.bounds().size.height - 1.0),
+                NSSize::new(self.bounds().size.width, 1.0),
+            ));
+        }
+    }
+
+    unsafe impl NSObjectProtocol for BookmarkBarWrap {}
+}
+
+impl BookmarkBarWrap {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = BookmarkBarWrap::alloc(mtm).set_ivars(BookmarkBarWrapIvars);
+        let v: Retained<Self> = unsafe { msg_send![super(this), init] };
+        v.setClipsToBounds(true);
+        v
     }
 }
 
@@ -291,6 +553,98 @@ pub fn total_mem_bytes() -> u64 {
     size
 }
 
+/// 地址栏 cell：把文字行盒在 28pt 高的输入框里严格垂直居中。
+/// NSTextFieldCell 默认把行画在内容区顶部，下方会留下明显空白。
+pub struct AddressFieldCellIvars;
+
+define_class! {
+    #[unsafe(super(NSTextFieldCell))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = AddressFieldCellIvars]
+    struct AddressFieldCell;
+
+    impl AddressFieldCell {
+        #[unsafe(method(drawingRectForBounds:))]
+        unsafe fn drawing_rect(&self, rect: NSRect) -> NSRect {
+            let mut r: NSRect = msg_send![super(self), drawingRectForBounds: rect];
+            if let Some(font) = self.font() {
+                let line_h = font.ascender() - font.descender() + font.leading();
+                if line_h > 0.0 {
+                    r.origin.y = rect.origin.y + (rect.size.height - line_h) / 2.0;
+                    r.size.height = line_h;
+                }
+            }
+            r
+        }
+
+        #[unsafe(method(titleRectForBounds:))]
+        unsafe fn title_rect(&self, rect: NSRect) -> NSRect {
+            let mut r: NSRect = msg_send![super(self), titleRectForBounds: rect];
+            if let Some(font) = self.font() {
+                let line_h = font.ascender() - font.descender() + font.leading();
+                if line_h > 0.0 {
+                    r.origin.y = rect.origin.y + (rect.size.height - line_h) / 2.0;
+                    r.size.height = line_h;
+                }
+            }
+            r
+        }
+
+        /// 编辑/全选时字段编辑器（NSTextView）的框也要垂直居中
+        #[unsafe(method(selectWithFrame:inView:editor:delegate:start:length:))]
+        unsafe fn select_frame(
+            &self,
+            frame: NSRect,
+            view: &NSView,
+            editor: &NSText,
+            delegate: Option<&objc2::runtime::AnyObject>,
+            start: isize,
+            length: isize,
+        ) {
+            let f = self.centered_frame(frame);
+            let _: () = msg_send![super(self), selectWithFrame: f,
+                inView: view,
+                editor: editor,
+                delegate: delegate,
+                start: start,
+                length: length];
+        }
+
+        #[unsafe(method(editWithFrame:inView:editor:delegate:event:))]
+        unsafe fn edit_frame(
+            &self,
+            frame: NSRect,
+            view: &NSView,
+            editor: &NSText,
+            delegate: Option<&objc2::runtime::AnyObject>,
+            event: &objc2_app_kit::NSEvent,
+        ) {
+            let f = self.centered_frame(frame);
+            let _: () = msg_send![super(self), editWithFrame: f,
+                inView: view,
+                editor: editor,
+                delegate: delegate,
+                event: event];
+        }
+    }
+
+    unsafe impl NSObjectProtocol for AddressFieldCell {}
+}
+
+impl AddressFieldCell {
+    fn centered_frame(&self, frame: NSRect) -> NSRect {
+        let mut r = frame;
+        if let Some(font) = self.font() {
+            let line_h = font.ascender() - font.descender() + font.leading();
+            if line_h > 0.0 {
+                r.origin.y = frame.origin.y + (frame.size.height - line_h) / 2.0;
+                r.size.height = line_h;
+            }
+        }
+        r
+    }
+}
+
 // 地址栏：聚焦时自动全选
 define_class! {
     #[unsafe(super(NSTextField))]
@@ -317,7 +671,30 @@ define_class! {
 
 impl AddressField {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        unsafe { msg_send![AddressField::alloc(mtm), init] }
+        unsafe {
+            let field: Retained<AddressField> = msg_send![AddressField::alloc(mtm), init];
+            // 用自定义 cell 替换默认 cell，并复制默认外观属性（字体/边框/颜色等）
+            let cell_obj = AddressFieldCell::alloc(mtm).set_ivars(AddressFieldCellIvars);
+            let cell: Retained<AddressFieldCell> = msg_send![super(cell_obj), init];
+            if let Some(default_cell) = field.cell() {
+                let d: &NSTextFieldCell =
+                    &*(Retained::as_ptr(&default_cell) as *const NSTextFieldCell);
+                cell.setFont(d.font().as_deref());
+                cell.setBezeled(d.isBezeled());
+                cell.setBezelStyle(d.bezelStyle());
+                cell.setDrawsBackground(d.drawsBackground());
+                cell.setBackgroundColor(d.backgroundColor().as_deref());
+                cell.setTextColor(d.textColor().as_deref());
+                cell.setEditable(d.isEditable());
+                cell.setSelectable(d.isSelectable());
+                cell.setWraps(d.wraps());
+                cell.setUsesSingleLineMode(d.usesSingleLineMode());
+                cell.setLineBreakMode(d.lineBreakMode());
+                cell.setPlaceholderString(d.placeholderString().as_deref());
+            }
+            field.setCell(Some(&cell));
+            field
+        }
     }
 }
 
@@ -342,7 +719,7 @@ impl Shell {
             unsafe { WKWebsiteDataStore::defaultDataStore(mtm) }
         };
 
-        let (window, tabbar, content, entry, back, fwd, reload, star, gear, download, stats_btn, drawer, settings_drawer, stats_drawer, bookmarks_drawer, bmbar, status) = unsafe {
+        let (window, tabbar, content, entry, back, fwd, reload, star, gear, download, stats_btn, drawer, settings_drawer, stats_drawer, bookmarks_drawer, history_drawer, history_btn, drawer_resize, bm_container, bmbar, status) = unsafe {
             // 子类不自动继承父类的构造方法，按 Objective-C 的写法直接调同一个构造器
             let window: Retained<LiteWindow> = msg_send![
                 super(LiteWindow::alloc(mtm).set_ivars(())),
@@ -371,6 +748,9 @@ impl Shell {
             window.setTitlebarAppearsTransparent(true);
             window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
             window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
+            // 禁止 AppKit 在透明标题栏区域自动拖动窗口：标签拖拽排序必须由 TabBar
+            // 自己处理；窗口拖动由 TabBar 的空白/手柄区域用鼠标位移手动实现。
+            window.setMovable(false);
             window.center();
 
             let root = FlippedView::new(mtm);
@@ -395,7 +775,7 @@ impl Shell {
             reload.setFrame(NSRect::new(NSPoint::new(80.0, ty), NSSize::new(32.0, 28.0)));
 
             let entry = AddressField::new(mtm).into_super();
-            entry.setFrame(NSRect::new(NSPoint::new(120.0, ty), NSSize::new(w - 296.0, 28.0)));
+            entry.setFrame(NSRect::new(NSPoint::new(120.0, ty), NSSize::new(w - 316.0, 28.0)));
             entry.setEditable(true);
             entry.setSelectable(true);
             entry.setPlaceholderString(Some(&NSString::from_str("输入网址或搜索词，回车打开")));
@@ -403,21 +783,25 @@ impl Shell {
             entry.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
 
             let star = icon_btn("star", sel!(liteShowBookmarks:), mtm);
-            star.setFrame(NSRect::new(NSPoint::new(w - 168.0, ty), NSSize::new(32.0, 28.0)));
+            star.setFrame(NSRect::new(NSPoint::new(w - 152.0, ty), NSSize::new(32.0, 28.0)));
             star.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
 
             let gear = icon_btn("gear", sel!(liteShowSettings:), mtm);
-            gear.setFrame(NSRect::new(NSPoint::new(w - 60.0, ty), NSSize::new(32.0, 28.0)));
+            gear.setFrame(NSRect::new(NSPoint::new(w - 44.0, ty), NSSize::new(32.0, 28.0)));
             gear.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
 
             // 下载按钮：设置齿轮左边，常驻（没有下载记录也可以点开看列表）
             let download = DownloadButton::new(mtm);
-            download.setFrame(NSRect::new(NSPoint::new(w - 132.0, ty), NSSize::new(32.0, 28.0)));
+            download.setFrame(NSRect::new(NSPoint::new(w - 116.0, ty), NSSize::new(32.0, 28.0)));
             download.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
             // 状态按钮（内存占用面板）：下载与设置之间
             let stats_btn = icon_btn("gauge", sel!(liteShowStats:), mtm);
-            stats_btn.setFrame(NSRect::new(NSPoint::new(w - 96.0, ty), NSSize::new(32.0, 28.0)));
+            stats_btn.setFrame(NSRect::new(NSPoint::new(w - 80.0, ty), NSSize::new(32.0, 28.0)));
             stats_btn.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
+
+            let history_btn = icon_btn("clock.arrow.circlepath", sel!(liteShowHistory:), mtm);
+            history_btn.setFrame(NSRect::new(NSPoint::new(w - 188.0, ty), NSSize::new(32.0, 28.0)));
+            history_btn.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
 
             root.addSubview(&back);
             root.addSubview(&fwd);
@@ -426,27 +810,38 @@ impl Shell {
             root.addSubview(&star);
             root.addSubview(&download);
             root.addSubview(&stats_btn);
+            root.addSubview(&history_btn);
             root.addSubview(&gear);
 
             let bmbar = FlippedView::new(mtm);
             let by = TABBAR_H + TOOLBAR_H;
-            bmbar.setFrame(NSRect::new(NSPoint::new(0.0, by), NSSize::new(w, BM_BAR_H)));
+            bmbar.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, BM_BAR_H)));
             bmbar.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
-            root.addSubview(&bmbar);
 
             let content = FlippedView::new(mtm);
-            let cy = TABBAR_H + TOOLBAR_H + BM_BAR_H;
+            let cy = TABBAR_H + TOOLBAR_H;
             content.setFrame(NSRect::new(NSPoint::new(0.0, cy), NSSize::new(w, h - cy)));
             root.addSubview(&content);
 
-            // 右侧下载抽屉：盖在内容区上，默认隐藏，点下载按钮开/关
-            let drawer = crate::download_panel::build(mtm);
-            let drawer_w = crate::download_panel::DRAWER_W;
+            // 收藏栏浮在页面顶部（滑出时覆盖内容，不挤压页面）
+            let bm_container = BookmarkBarWrap::new(mtm);
+            bm_container.setFrame(NSRect::new(NSPoint::new(0.0, by), NSSize::new(w, 0.0)));
+            bm_container.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
+            bm_container.addSubview(&bmbar);
+            bm_container.setHidden(true);
+            root.addSubview(&bm_container);
+
+            // 右侧下载抽屉：和下面的抽屉同一个容器（标题栏固定在顶部），内容是卡片列表；
+            // 默认隐藏，点下载按钮开/关
+            let drawer = crate::drawer::DrawerShell::new(mtm, "下载记录");
+            drawer.set_show_clear(true);
+            let drawer_w = crate::drawer::DRAWER_W;
             drawer.setFrame(NSRect::new(
                 NSPoint::new(w - drawer_w, cy),
                 NSSize::new(drawer_w, h - cy),
             ));
             drawer.setHidden(true);
+            drawer.set_content(&crate::download_panel::build_content(mtm));
             root.addSubview(&drawer);
 
             // 设置 / 状态：同样的右侧抽屉，内容分别是设置表单与内存面板
@@ -480,6 +875,19 @@ impl Shell {
             bookmarks_drawer.set_content(&bookmarks_content);
             root.addSubview(&bookmarks_drawer);
 
+            let history_drawer = crate::drawer::DrawerShell::new(mtm, "历史");
+            history_drawer.setFrame(NSRect::new(
+                NSPoint::new(w - crate::drawer::DRAWER_W, cy),
+                NSSize::new(crate::drawer::DRAWER_W, h - cy),
+            ));
+            history_drawer.setHidden(true);
+            let history_content = crate::history_panel::build_content(mtm);
+            history_drawer.set_content(&history_content);
+            root.addSubview(&history_drawer);
+
+            let drawer_resize = crate::drawer::DrawerResizeHandle::new(mtm);
+            root.addSubview(&drawer_resize);
+
             let status = NSTextField::new(mtm);
             status.setFrame(NSRect::new(NSPoint::new(w - 280.0, h - 30.0), NSSize::new(270.0, 22.0)));
             status.setEditable(false);
@@ -492,9 +900,14 @@ impl Shell {
             );
             root.addSubview(&status);
 
-            (window, tabbar, content, entry, back, fwd, reload, star, gear, download, stats_btn, drawer, settings_drawer, stats_drawer, bookmarks_drawer, bmbar, status)
+            (window, tabbar, content, entry, back, fwd, reload, star, gear, download, stats_btn, drawer, settings_drawer, stats_drawer, bookmarks_drawer, history_drawer, history_btn, drawer_resize, bm_container, bmbar, status)
         };
 
+        let history = if prefs.history_enabled {
+            lite_core::history::History::open().ok()
+        } else {
+            None
+        };
         let sh = Rc::new(Shell {
             window,
             tabbar,
@@ -512,9 +925,20 @@ impl Shell {
             settings_drawer,
             stats_drawer,
             bookmarks_drawer,
+            history_drawer,
+            history_btn,
+            drawer_resize,
+            bm_container: bm_container.into_super(),
             bmbar,
+            bm_shown: Cell::new(false),
+            bm_hide_at: Cell::new(None),
+            bm_anim: Cell::new(None),
+            bm_timer: RefCell::new(None),
+            bm_monitor: RefCell::new(None),
             status,
             bookmarks: Bookmarks::new(),
+            history: RefCell::new(history),
+            last_recorded: RefCell::new((String::new(), String::new())),
             tabs: RefCell::new(Vec::new()),
             current: Cell::new(0),
             prefs: RefCell::new(prefs),
@@ -522,6 +946,11 @@ impl Shell {
             poll_timer: RefCell::new(None),
         });
         SHELL.with(|s| *s.borrow_mut() = Some(sh.clone()));
+
+        // 内存缓存模式下把上次加密保存的 Cookie 灌回去，再开始加载页面
+        crate::cookies::import_blocking(&sh.data_store);
+        crate::cookies::start(&sh.data_store);
+        sh.install_bm_monitor();
 
         sh.wire_targets();
         sh.apply_layout();
@@ -546,6 +975,7 @@ impl Shell {
             self.star.setTarget(Some(target));
             self.gear.setTarget(Some(target));
             self.stats_btn.setTarget(Some(target));
+            self.history_btn.setTarget(Some(target));
             // 关主窗口 = 退出应用（处理在 mac.rs 的 liteWindowWillClose:）
             let window: &objc2::runtime::AnyObject =
                 &*(Retained::as_ptr(&self.window) as *const objc2::runtime::AnyObject);
@@ -567,6 +997,8 @@ impl Shell {
     /// 新建标签并加载 URL（about:start → 内置起始页 HTML）
     pub fn new_tab(&self, url: &str) {
         let url = if url == START_URL { self.prefs.borrow().homepage.clone() } else { url.to_string() };
+        // 例如启动时过滤关闭、之后在设置里开启：新建页面也要触发读取已有缓存
+        crate::adblock::init();
         let mtm = MainThreadMarker::new().unwrap();
         let config = unsafe { WKWebViewConfiguration::new(mtm) };
         unsafe { config.setWebsiteDataStore(&self.data_store) };
@@ -579,6 +1011,22 @@ impl Shell {
         self.settle_tab(idx, &tab);
     }
 
+    /// 规则就绪（或失败）后释放暂缓的导航/刷新。先给既有 WebView 同步规则，再发请求。
+    pub fn load_deferred_tabs(&self) {
+        let tabs: Vec<Rc<Tab>> = self.tabs.borrow().iter().cloned().collect();
+        for tab in tabs {
+            let Some(url) = tab.deferred_url.borrow_mut().take() else {
+                continue;
+            };
+            let Some(webview) = tab.webview() else {
+                *tab.deferred_url.borrow_mut() = Some(url);
+                continue;
+            };
+            crate::adblock::apply_to_webview(&webview);
+            self.load_in(&tab, &url);
+        }
+    }
+
     /// 新窗口导航（target=_blank、window.open() 等）：建一个新标签，把它的 web view 交给 WebKit 去加载。
     /// 这里不能 loadRequest——WebKit 会在返回的 web view 里继续这次导航。
     /// configuration 必须原样拿来建 web view（WebKit 的要求；它是源标签配置的副本，
@@ -589,6 +1037,7 @@ impl Shell {
         url: &str,
     ) -> Retained<WKWebView> {
         let webview = self.make_webview(configuration);
+        self.apply_ua_for_navigation(&webview, url);
         let tab = Rc::new(Tab::new(webview.clone(), url.to_string()));
         // 交出去之后 WebKit 立刻开始导航，didStart 回调可能赶不在这里设之前
         tab.loading.set(true);
@@ -659,12 +1108,64 @@ impl Shell {
         lite_core::ua::resolve_now(preset, &installed_browsers())
     }
 
+    /// 某个 URL 应使用的标识：兼容站点强制用系统 WebView 标识（None），其余按设置
+    fn user_agent_for_url(&self, url: &str) -> Option<String> {
+        let (preset, sites) = {
+            let p = self.prefs.borrow();
+            (
+                lite_core::ua::Preset::from_key(&p.ua_preset, p.ua_custom_major),
+                p.ua_system_sites.clone(),
+            )
+        };
+        if lite_core::ua::url_needs_system_ua(url, &sites) {
+            None
+        } else {
+            lite_core::ua::resolve_now(preset, &installed_browsers())
+        }
+    }
+
+    /// 地址栏是否正在编辑（field editor 存在即视为编辑中，含选中未输入）。
+    /// 编辑中时轮询与导航回调都不得覆盖用户正在输入的文字。
+    fn address_editing(&self) -> bool {
+        self.entry.currentEditor().is_some()
+    }
+
+    /// 导航提交：立即把提交后的真实 URL 写进地址栏（重定向也能实时显示）
+    pub fn sync_url_now(&self, webview: &WKWebView) {
+        let Some(t) = self.tab_for_webview(webview) else { return };
+        *t.pending_url.borrow_mut() = None;
+        let Some(u) = (unsafe { webview.URL() }) else { return };
+        let s = u.absoluteString().map(|s| s.to_string()).unwrap_or_default();
+        let shown = if s.starts_with("data:") || s.starts_with("about:blank") {
+            START_URL.to_string()
+        } else {
+            s
+        };
+        *t.url.borrow_mut() = shown.clone();
+        let current = self
+            .current_tab()
+            .map(|c| Rc::ptr_eq(&c, &t))
+            .unwrap_or(false);
+        if current {
+            if !self.address_editing() {
+                self.entry.setStringValue(&NSString::from_str(&shown));
+            }
+            self.update_star();
+        }
+    }
+
+    /// 主框架导航前按目标站点切换标识（兼容站点 ↔ 普通站点）
+    pub fn apply_ua_for_navigation(&self, webview: &WKWebView, url: &str) {
+        let ua = self.user_agent_for_url(url).map(|s| NSString::from_str(&s));
+        unsafe { webview.setCustomUserAgent(ua.as_deref()) };
+    }
+
     /// 给所有已开标签换上当前标识（设置保存后调用；对后续请求生效，不重载页面）
     pub fn apply_user_agent_all(&self) {
-        let ua = self.user_agent().map(|s| NSString::from_str(&s));
         for t in self.tabs.borrow().iter() {
+            let url = t.url.borrow().clone();
             if let Some(w) = t.webview() {
-                unsafe { w.setCustomUserAgent(ua.as_deref()) };
+                self.apply_ua_for_navigation(&w, &url);
             }
         }
     }
@@ -674,13 +1175,43 @@ impl Shell {
     pub fn apply_layout(&self) {
         let Some(root) = self.window.contentView() else { return };
         let b = root.bounds();
-        let bm_visible = self.prefs.borrow().bookmark_bar_visible;
-        self.bmbar.setHidden(!bm_visible);
-        let bm_h = if bm_visible { BM_BAR_H } else { 0.0 };
-        let cy = TABBAR_H + TOOLBAR_H + bm_h;
-        let drawer_w = crate::drawer::DRAWER_W.min(b.size.width);
-        let visible = self.any_drawer_visible();
-        let docked = visible && self.drawer_pinned.get();
+        let (bm_visible, bm_auto_hide) = {
+            let p = self.prefs.borrow();
+            (p.bookmark_bar_visible, p.bookmark_bar_auto_hide)
+        };
+        // 常显（显示收藏栏 + 关自动隐藏）：收藏栏占据布局空间，页面下移，不遮挡内容；
+        // 自动隐藏开：覆盖层，不挤压页面，悬停滑出、离开收起。
+        let bm_pinned = bm_visible && !bm_auto_hide;
+        let cy = TABBAR_H + TOOLBAR_H + if bm_pinned { BM_BAR_H } else { 0.0 };
+        if bm_pinned {
+            self.bm_hide_at.set(None);
+            self.bm_anim.set(None);
+            self.stop_bm_anim();
+            self.bm_shown.set(true);
+            self.bm_container.setHidden(false);
+            self.set_bm_height(BM_BAR_H);
+        }
+        // 收藏栏是覆盖层（自动隐藏时）：布局只更新容器宽度/位置，不挤压页面
+        if !bm_visible {
+            self.bm_hide_at.set(None);
+            self.bm_shown.set(false);
+            self.bm_anim.set(None);
+            self.stop_bm_anim();
+            self.bm_container.setHidden(true);
+            self.set_bm_height(0.0);
+        } else if !bm_pinned {
+            let bh = self.bm_container.frame().size.height;
+            self.bm_container.setFrame(NSRect::new(
+                NSPoint::new(0.0, cy),
+                NSSize::new(b.size.width, bh),
+            ));
+        }
+        let visible_kind = self.visible_drawer_kind();
+        let drawer_w = visible_kind
+            .map(|k| self.drawer_width(k))
+            .unwrap_or(crate::drawer::DRAWER_W)
+            .min(b.size.width);
+        let docked = visible_kind.is_some() && self.drawer_pinned.get();
         let content_w = if docked {
             (b.size.width - drawer_w).max(0.0)
         } else {
@@ -690,23 +1221,141 @@ impl Shell {
             NSPoint::new(0.0, cy),
             NSSize::new(content_w, (b.size.height - cy).max(0.0)),
         ));
-        let dframe = NSRect::new(
-            NSPoint::new(b.size.width - drawer_w, cy),
-            NSSize::new(drawer_w, (b.size.height - cy).max(0.0)),
-        );
-        self.download_drawer.setFrame(dframe);
-        self.bookmarks_drawer.setFrame(dframe);
-        self.settings_drawer.setFrame(dframe);
-        self.stats_drawer.setFrame(dframe);
-        self.settings_drawer.layout_content();
-        self.stats_drawer.layout_content();
+        let dh = (b.size.height - cy).max(0.0);
+        for (view, kind) in [
+            (&self.download_drawer, crate::drawer::Drawer::Downloads),
+            (&self.bookmarks_drawer, crate::drawer::Drawer::Bookmarks),
+            (&self.history_drawer, crate::drawer::Drawer::History),
+            (&self.settings_drawer, crate::drawer::Drawer::Settings),
+            (&self.stats_drawer, crate::drawer::Drawer::Stats),
+        ] {
+            let w = self.drawer_width(kind).min(b.size.width);
+            view.setFrame(NSRect::new(
+                NSPoint::new(b.size.width - w, cy),
+                NSSize::new(w, dh),
+            ));
+            view.layout_content();
+        }
+        // 左边缘拖拽/边线：放在抽屉左侧的页面区域，避免和条目 hover 跟踪区重叠
+        if let Some(kind) = visible_kind {
+            let w = self.drawer_width(kind).min(b.size.width);
+            let x = (b.size.width - w - crate::drawer::RESIZE_EDGE).max(0.0);
+            self.drawer_resize.setFrame(NSRect::new(
+                NSPoint::new(x, cy),
+                NSSize::new(crate::drawer::RESIZE_EDGE, dh),
+            ));
+            self.drawer_resize.setHidden(false);
+        } else {
+            self.drawer_resize.setHidden(true);
+        }
         self.layout_webviews();
-        crate::download_panel::refresh();
+        crate::download_panel::relayout();
+        // 所有抽屉/收藏栏都收起后，恢复网页的 tracking（否则指针不再移动时网页悬停会一直失效）
+        if !self.any_drawer_visible()
+            && (self.bm_container.isHidden() || self.bm_container.frame().size.height <= 1.0)
+        {
+            self.resume_web_tracking();
+        }
+    }
+
+    pub fn visible_drawer_kind(&self) -> Option<crate::drawer::Drawer> {
+        if !self.download_drawer.isHidden() {
+            Some(crate::drawer::Drawer::Downloads)
+        } else if !self.bookmarks_drawer.isHidden() {
+            Some(crate::drawer::Drawer::Bookmarks)
+        } else if !self.history_drawer.isHidden() {
+            Some(crate::drawer::Drawer::History)
+        } else if !self.settings_drawer.isHidden() {
+            Some(crate::drawer::Drawer::Settings)
+        } else if !self.stats_drawer.isHidden() {
+            Some(crate::drawer::Drawer::Stats)
+        } else {
+            None
+        }
+    }
+
+    /// 每个抽屉各自的宽度（设置里有最小宽度限制）
+    pub fn drawer_width(&self, kind: crate::drawer::Drawer) -> f64 {
+        let p = self.prefs.borrow();
+        (match kind {
+            crate::drawer::Drawer::Downloads => p.drawer_downloads_w,
+            crate::drawer::Drawer::Bookmarks => p.drawer_bookmarks_w,
+            crate::drawer::Drawer::History => p.drawer_history_w,
+            crate::drawer::Drawer::Settings => p.drawer_settings_w,
+            crate::drawer::Drawer::Stats => p.drawer_stats_w,
+        }) as f64
+    }
+
+    /// 指针是否正压在抽屉左侧的调宽条上。
+    /// 各列表的 10ms 光标定时器据此让位，否则会把 resize 光标改回箭头造成闪烁。
+    pub fn pointer_over_resize_strip(&self) -> bool {
+        if crate::drawer::resizing() {
+            return true;
+        }
+        if self.drawer_resize.isHidden() {
+            return false;
+        }
+        let p = self.window.mouseLocationOutsideOfEventStream();
+        let rp = self.drawer_resize.convertPoint_fromView(p, None);
+        let b = self.drawer_resize.bounds();
+        rp.x >= 0.0 && rp.x < b.size.width && rp.y >= 0.0 && rp.y < b.size.height
+    }
+
+    /// 当前实际显示宽度（窗口比持久化宽度窄时会被裁到窗口宽）
+    pub fn drawer_visible_width(&self, kind: crate::drawer::Drawer) -> f64 {
+        let win_w = self
+            .window
+            .contentView()
+            .map(|v| v.bounds().size.width)
+            .unwrap_or(f64::MAX);
+        self.drawer_width(kind).min(win_w)
+    }
+
+    fn drawer_min_width(kind: crate::drawer::Drawer) -> f64 {
+        match kind {
+            // 设置表单按 440 排版，窄了会裁控件
+            crate::drawer::Drawer::Settings => 440.0,
+            _ => 320.0,
+        }
+    }
+
+    /// 拖动中实时改宽度（只更新内存 + 布局；松开鼠标再写盘）
+    pub fn set_drawer_width_live(&self, kind: crate::drawer::Drawer, width: f64) {
+        let Some(root) = self.window.contentView() else { return };
+        let win_w = root.bounds().size.width;
+        let min = Self::drawer_min_width(kind);
+        let max = (win_w - 160.0).max(min);
+        let width = width.clamp(min, max).round() as i32;
+        {
+            let mut p = self.prefs.borrow_mut();
+            match kind {
+                crate::drawer::Drawer::Downloads => p.drawer_downloads_w = width,
+                crate::drawer::Drawer::Bookmarks => p.drawer_bookmarks_w = width,
+                crate::drawer::Drawer::History => p.drawer_history_w = width,
+                crate::drawer::Drawer::Settings => p.drawer_settings_w = width,
+                crate::drawer::Drawer::Stats => p.drawer_stats_w = width,
+            }
+        }
+        self.apply_layout();
+        match kind {
+            crate::drawer::Drawer::Downloads => crate::download_panel::relayout_width(),
+            crate::drawer::Drawer::Bookmarks => crate::bookmarks_panel::relayout_width(),
+            crate::drawer::Drawer::History => crate::history_panel::relayout_width(),
+            crate::drawer::Drawer::Stats => crate::stats::update_layout(),
+            // 设置页由 SettingsRoot 的布局回调 + autoresizing 适配宽度
+            crate::drawer::Drawer::Settings => {}
+        }
+    }
+
+    /// 松开拖拽后持久化宽度
+    pub fn save_drawer_widths(&self) {
+        self.prefs.borrow().save();
     }
 
     pub fn any_drawer_visible(&self) -> bool {
         !self.download_drawer.isHidden()
             || !self.bookmarks_drawer.isHidden()
+            || !self.history_drawer.isHidden()
             || !self.settings_drawer.isHidden()
             || !self.stats_drawer.isHidden()
     }
@@ -715,6 +1364,7 @@ impl Shell {
     pub fn show_drawer(&self, which: crate::drawer::Drawer) {
         self.download_drawer.setHidden(true);
         self.bookmarks_drawer.setHidden(true);
+        self.history_drawer.setHidden(true);
         self.settings_drawer.setHidden(true);
         self.stats_drawer.setHidden(true);
         match which {
@@ -726,6 +1376,11 @@ impl Shell {
                 self.bookmarks_drawer.setHidden(false);
                 crate::bookmarks_panel::reset_editing();
                 crate::bookmarks_panel::refresh();
+            }
+            crate::drawer::Drawer::History => {
+                self.history_drawer.setHidden(false);
+                crate::history_panel::reset_editing();
+                crate::history_panel::refresh();
             }
             crate::drawer::Drawer::Settings => {
                 self.settings_drawer.setHidden(false);
@@ -743,6 +1398,7 @@ impl Shell {
         match which {
             crate::drawer::Drawer::Downloads => self.download_drawer.setHidden(true),
             crate::drawer::Drawer::Bookmarks => self.bookmarks_drawer.setHidden(true),
+            crate::drawer::Drawer::History => self.history_drawer.setHidden(true),
             crate::drawer::Drawer::Settings => self.settings_drawer.setHidden(true),
             crate::drawer::Drawer::Stats => self.stats_drawer.setHidden(true),
         }
@@ -753,6 +1409,7 @@ impl Shell {
         let visible = match which {
             crate::drawer::Drawer::Downloads => !self.download_drawer.isHidden(),
             crate::drawer::Drawer::Bookmarks => !self.bookmarks_drawer.isHidden(),
+            crate::drawer::Drawer::History => !self.history_drawer.isHidden(),
             crate::drawer::Drawer::Settings => !self.settings_drawer.isHidden(),
             crate::drawer::Drawer::Stats => !self.stats_drawer.isHidden(),
         };
@@ -775,8 +1432,28 @@ impl Shell {
 
     fn load_in(&self, tab: &Rc<Tab>, url: &str) {
         let target = normalize_input(url, self.prefs.borrow().search_prefix());
+        if crate::adblock::should_defer(&target) {
+            // 所有地址栏/收藏/历史导航共用这道门：网络页不能绕过启动规则等待
+            *tab.deferred_url.borrow_mut() = Some(target.clone());
+            *tab.pending_url.borrow_mut() = Some(target.clone());
+            *tab.url.borrow_mut() = target.clone();
+            tab.loading.set(false);
+            if let Some(w) = tab.webview() {
+                unsafe { w.stopLoading(); };
+            }
+            if self.current_tab().is_some_and(|current| Rc::ptr_eq(&current, tab)) {
+                self.entry.setStringValue(&NSString::from_str(&target));
+            }
+            return;
+        }
+        // 显式导航也要清掉旧等待，避免规则就绪时把更早的 about:blank 再加载回来
+        *tab.deferred_url.borrow_mut() = None;
         if let Some(w) = tab.webview() {
             unsafe {
+                let ua = self
+                    .user_agent_for_url(&target)
+                    .map(|s| NSString::from_str(&s));
+                w.setCustomUserAgent(ua.as_deref());
                 if url == START_URL || target == START_URL {
                     let html = NSString::from_str(&start_page_html("Cmd"));
                     w.loadHTMLString_baseURL(&html, None);
@@ -784,10 +1461,49 @@ impl Shell {
                     let req = NSURLRequest::requestWithURL(&nsurl);
                     w.loadRequest(&req);
                 }
-                *tab.url.borrow_mut() = target;
+                *tab.pending_url.borrow_mut() = Some(target.clone());
+                *tab.url.borrow_mut() = target.clone();
                 tab.loading.set(true);
             }
         }
+        // 当前标签：点击收藏/历史等导航时，地址栏立刻显示目标，不等轮询
+        let is_current = self
+            .current_tab()
+            .map(|c| Rc::ptr_eq(&c, tab))
+            .unwrap_or(false);
+        if is_current {
+            let shown = if target == START_URL || target.starts_with("data:") {
+                START_URL.to_string()
+            } else {
+                target
+            };
+            self.entry.setStringValue(&NSString::from_str(&shown));
+        }
+    }
+
+    /// 拖拽排序：把 from 位置的标签移到 to（保持当前激活的仍是同一个标签）
+    pub fn move_tab(&self, from: usize, to: usize) {
+        let len = self.tabs.borrow().len();
+        if from >= len || to >= len || from == to {
+            return;
+        }
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            let tab = tabs.remove(from);
+            tabs.insert(to, tab);
+        }
+        let cur = self.current.get();
+        let new_cur = if cur == from {
+            to
+        } else if from < cur && to >= cur {
+            cur - 1
+        } else if from > cur && to <= cur {
+            cur + 1
+        } else {
+            cur
+        };
+        self.current.set(new_cur);
+        self.tabbar.setNeedsDisplay(true);
     }
 
     /// 切换标签：旧视图隐藏、新视图显示（不重载），同步工具栏
@@ -830,6 +1546,19 @@ impl Shell {
     pub fn navigate(&self, text: &str) {
         let url = normalize_input(text, self.prefs.borrow().search_prefix());
         let Some(tab) = self.current_tab() else { return };
+        // 「新标签打开」开关：地址栏回车保留当前页面；空白起始页则直接复用
+        let new_tab_pref = self.prefs.borrow().new_tab_links;
+        let blank = self.current_tab_is_new_page();
+        if new_tab_pref && !blank && url != START_URL && !url.starts_with("data:text/html") {
+            self.new_tab(&url);
+            // 地址栏回车必须看到结果：即使用户关了「自动切换新标签」，这里也切过去
+            let idx = self.tabs.borrow().len().saturating_sub(1);
+            if self.current.get() != idx {
+                self.switch_tab(idx);
+            }
+            self.entry.setStringValue(&NSString::from_str(&url));
+            return;
+        }
         if url == START_URL || url.starts_with("data:text/html") {
             self.load_in(&tab, START_URL);
         } else {
@@ -856,9 +1585,25 @@ impl Shell {
     }
 
     pub fn current_reload(&self) {
-        if let Some(w) = self.current_tab().and_then(|t| t.webview()) {
-            unsafe { w.reload(); }
+        let Some(tab) = self.current_tab() else { return };
+        let Some(w) = tab.webview() else { return };
+        crate::adblock::init();
+        let url = tab.url.borrow().clone();
+        if crate::adblock::should_defer(&url) {
+            // 冷启动后刚开启过滤：本次刷新等已有规则就绪，而不是再放行一次无规则页面
+            if tab.deferred_url.borrow().is_none() {
+                *tab.deferred_url.borrow_mut() = Some(url);
+            }
+            return;
         }
+        // WKWebView 不会因全局编译了新列表就自动换掉已有规则；刷新前同步一次
+        crate::adblock::apply_to_webview(&w);
+        if let Some(url) = tab.deferred_url.borrow_mut().take() {
+            // 等待期间用户关闭了过滤，或要刷新一个仍在等待的页面：按当前开关放行
+            self.load_in(&tab, &url);
+            return;
+        }
+        unsafe { w.reload(); }
     }
 
     /// 按偏移循环切换标签（Ctrl+Tab / Ctrl+Shift+Tab）
@@ -928,8 +1673,17 @@ impl Shell {
         if !self.prefs.borrow().tab_sleep_enabled {
             return;
         }
-        let current = self.current.get();
+        // 降频到 5s：休眠粒度是 10s/60s/30min，没必要每 0.3s 做一次
+        // sysctl(内存压力) + 每个标签一次 proc_pid_rusage(内存占用)
+        thread_local! { static LAST_CHECK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
         let now = Instant::now();
+        if let Some(last) = LAST_CHECK.with(|c| c.get()) {
+            if now.duration_since(last) < Duration::from_secs(5) {
+                return;
+            }
+        }
+        LAST_CHECK.with(|c| c.set(Some(now)));
+        let current = self.current.get();
         // 系统内存压力（1 正常 / 2 警告 / 4 严重）与网页进程总占用：
         // 压力大或总占用超过预算时，不等 30 分钟就休眠最久没看的后台标签
         let pressure = crate::stats::memory_pressure_level();
@@ -1033,6 +1787,8 @@ impl Shell {
 
     /// 状态轮询：读 title/url/前进后退，同步 UI（当前标签）
     pub fn poll_current(&self) {
+        // 后台标签的图标也可能已完成下载，不能等切到那个标签才处理结果
+        crate::favicon::poll();
         let Some(t) = self.current_tab() else { return };
         let Some(w) = t.webview() else { return };
         unsafe {
@@ -1045,11 +1801,35 @@ impl Shell {
             }
             if let Some(u) = w.URL() {
                 let s = u.absoluteString().map(|s| s.to_string()).unwrap_or_default();
-                let shown = if s.starts_with("data:") || s.starts_with("about:blank") { START_URL.to_string() } else { s };
-                if shown != *t.url.borrow() {
-                    *t.url.borrow_mut() = shown.clone();
-                    self.entry.setStringValue(&NSString::from_str(&shown));
-                    self.update_star();
+                let mut shown = if s.starts_with("data:") || s.starts_with("about:blank") {
+                    START_URL.to_string()
+                } else {
+                    s
+                };
+                // 暂缓期间 WebView 仍是 about:blank；地址栏和标签状态要继续显示真正目标
+                if let Some(deferred) = t.deferred_url.borrow().clone() {
+                    shown = deferred;
+                }
+                let loading = w.isLoading();
+                let pending = t.pending_url.borrow().clone();
+                let mut allow_update = true;
+                if let Some(p) = pending {
+                    if shown == p || !loading {
+                        *t.pending_url.borrow_mut() = None;
+                    } else {
+                        // 还在加载、webview 仍报旧 URL：保持地址栏显示用户目标
+                        allow_update = false;
+                    }
+                }
+                if allow_update {
+                    if shown != *t.url.borrow() {
+                        *t.url.borrow_mut() = shown.clone();
+                        self.update_star();
+                    }
+                    // 正在编辑地址栏时不覆盖用户输入（否则每 0.3s 清空正在输入的字符）
+                    if !self.address_editing() && self.entry.stringValue().to_string() != shown {
+                        self.entry.setStringValue(&NSString::from_str(&shown));
+                    }
                 }
             }
             let loading = w.isLoading();
@@ -1070,8 +1850,32 @@ impl Shell {
         crate::adblock::poll();
         crate::settings::refresh_adblock_status();
         crate::stats::refresh_if_open();
+        // 标题晚于 didFinish 到达时，补写历史标题（History 去重）。
+        // 只补当前这条记录，不因为切换标签就把旧页面重新记一遍。
+        if !t.loading.get() {
+            let url = t.url.borrow().clone();
+            let title = t.title.borrow().clone();
+            let same = {
+                let last = self.last_recorded.borrow();
+                last.0 == url
+            };
+            if same {
+                self.record_url_title(url, title);
+            }
+        }
+        // 鼠标离开收藏栏/地址栏超过 2 秒 → 滑回收起
+        if let Some(deadline) = self.bm_hide_at.get() {
+            if Instant::now() >= deadline {
+                self.bm_hide_at.set(None);
+                if self.bm_shown.get() || self.bm_anim.get().is_some() {
+                    self.animate_bookmark_bar(false);
+                }
+            }
+        }
         // 后台标签休眠（30 分钟没看、且不在播放音视频）
         self.maybe_suspend_inactive();
+        // Cookie 变化（登录/退出）合并写盘
+        crate::cookies::poll(&self.data_store);
     }
 
     fn start_polling(&self) {
@@ -1084,6 +1888,427 @@ impl Shell {
             )
         };
         *self.poll_timer.borrow_mut() = Some(timer);
+    }
+
+    /// 点击兜底：点落在可见抽屉/收藏栏范围内，但命中测试落到其它地方（网页）时返回 true。
+    /// 正常命中抽屉子视图时返回 false，让按钮/列表正常工作。
+    pub fn click_guard(&self, p_window: NSPoint) -> bool {
+        let Some(root) = self.window.contentView() else {
+            return false;
+        };
+        // 拖拽条本身是有效控件：它位于抽屉外侧，不能被当成“点到了网页”吞掉
+        if !self.drawer_resize.isHidden() {
+            let sp = self.drawer_resize.convertPoint_fromView(p_window, None);
+            let b = self.drawer_resize.bounds();
+            if sp.x >= 0.0 && sp.x < b.size.width && sp.y >= 0.0 && sp.y < b.size.height {
+                return false;
+            }
+        }
+        let mut surfaces: Vec<&NSView> = Vec::new();
+        for d in [
+            &self.download_drawer as &NSView,
+            &self.bookmarks_drawer as &NSView,
+            &self.history_drawer as &NSView,
+            &self.settings_drawer as &NSView,
+            &self.stats_drawer as &NSView,
+        ] {
+            if !d.isHidden() {
+                surfaces.push(d);
+            }
+        }
+        if !self.bm_container.isHidden() && self.bm_container.frame().size.height > 1.0 {
+            surfaces.push(&self.bm_container);
+        }
+        let hit: Option<Retained<NSView>> = root.hitTest(p_window);
+        for surface in surfaces {
+            let sp = surface.convertPoint_fromView(p_window, None);
+            let b = surface.bounds();
+            if sp.x < 0.0 || sp.x >= b.size.width || sp.y < 0.0 || sp.y >= b.size.height {
+                continue;
+            }
+            // 命中视图是抽屉/收藏栏自身或它的子视图 → 正常
+            let mut cur = hit.clone();
+            while let Some(v) = cur {
+                if std::ptr::eq(Retained::as_ptr(&v) as *const NSView, surface as *const NSView) {
+                    return false;
+                }
+                cur = unsafe { v.superview() };
+            }
+            // 落在抽屉范围内却没命中抽屉 → 吞掉这次事件
+            let class = hit
+                .as_ref()
+                .map(|v| unsafe {
+                    let cls: &objc2::runtime::AnyClass = msg_send![&**v, class];
+                    cls.name().to_string_lossy().to_string()
+                })
+                .unwrap_or_else(|| "(nil)".to_string());
+            self.log_click_guard(p_window, &class);
+            return true;
+        }
+        false
+    }
+
+    fn log_click_guard(&self, p: NSPoint, hit: &str) {
+        // 默认不写盘；需要排查点击透传时用 LITE_CLICK_DEBUG=1 打开
+        if std::env::var_os("LITE_CLICK_DEBUG").is_none() {
+            return;
+        }
+        let path = lite_core::paths::config_dir().join("click-debug.log");
+        if std::fs::metadata(&path).map(|m| m.len() > 200_000).unwrap_or(false) {
+            let _ = std::fs::remove_file(&path);
+        }
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(f, "{secs} swallow p=({:.1},{:.1}) hit={}", p.x, p.y, hit);
+        }
+    }
+
+    // ---- 收藏栏自动展开/收起 ----
+
+    /// 本地鼠标移动监听：不依赖窗口子视图（鼠标在网页上也能收到）
+    pub fn install_bm_monitor(&self) {
+        let block = block2::RcBlock::new(|event: NonNull<objc2_app_kit::NSEvent>| {
+            let e = unsafe { event.as_ref() };
+            if e.r#type() == NSEventType::MouseMoved {
+                let p = e.locationInWindow();
+                with_shell(|sh| sh.note_mouse_position(p));
+            }
+            event.as_ptr()
+        });
+        let token = unsafe {
+            objc2_app_kit::NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                NSEventMask::MouseMoved,
+                &block,
+            )
+        };
+        *self.bm_monitor.borrow_mut() = token;
+    }
+
+    /// 根据鼠标位置决定收藏栏展开/保持/计划收起
+    pub fn note_mouse_position(&self, p_window: NSPoint) {
+        let Some(root) = self.window.contentView() else { return };
+        let p = root.convertPoint_fromView(p_window, None);
+        // 指针在抽屉/收藏栏上时，暂停网页的 tracking（光标/悬停），离开后恢复
+        if self.point_over_surface(p) {
+            self.suspend_web_tracking();
+        } else {
+            self.resume_web_tracking();
+        }
+        if !self.prefs.borrow().bookmark_bar_visible {
+            return;
+        }
+        if !self.prefs.borrow().bookmark_bar_auto_hide {
+            return; // 常显：不做展开/收起调度
+        }
+        let ef = self.entry.frame();
+        let in_address = p.x >= ef.origin.x - 6.0
+            && p.x < ef.origin.x + ef.size.width + 6.0
+            && p.y >= TABBAR_H
+            && p.y < TABBAR_H + TOOLBAR_H;
+        let cf = self.bm_container.frame();
+        let in_bar = !self.bm_container.isHidden()
+            && cf.size.height > 0.5
+            && p.x >= 0.0
+            && p.x < root.bounds().size.width
+            && p.y >= cf.origin.y - 1.0
+            && p.y < cf.origin.y + cf.size.height + 1.0;
+        if in_address || in_bar {
+            self.bm_hide_at.set(None);
+            let showing = self.bm_shown.get()
+                || self
+                    .bm_anim
+                    .get()
+                    .map(|(_, _, to)| to > 1.0)
+                    .unwrap_or(false);
+            if !showing {
+                self.animate_bookmark_bar(true);
+            }
+        } else if self.bm_shown.get() || self.bm_anim.get().is_some() {
+            if self.bm_hide_at.get().is_none() {
+                self.bm_hide_at.set(Some(Instant::now() + BM_HIDE_DELAY));
+            }
+        }
+    }
+
+    fn point_over_surface(&self, p_root: NSPoint) -> bool {
+        for d in [
+            &self.download_drawer as &NSView,
+            &self.bookmarks_drawer as &NSView,
+            &self.history_drawer as &NSView,
+            &self.settings_drawer as &NSView,
+            &self.stats_drawer as &NSView,
+        ] {
+            if d.isHidden() {
+                continue;
+            }
+            let f = d.frame();
+            if p_root.x >= f.origin.x
+                && p_root.x < f.origin.x + f.size.width
+                && p_root.y >= f.origin.y
+                && p_root.y < f.origin.y + f.size.height
+            {
+                return true;
+            }
+        }
+        if !self.bm_container.isHidden() && self.bm_container.frame().size.height > 1.0 {
+            let f = self.bm_container.frame();
+            if p_root.x >= f.origin.x
+                && p_root.x < f.origin.x + f.size.width
+                && p_root.y >= f.origin.y
+                && p_root.y < f.origin.y + f.size.height
+            {
+                return true;
+            }
+        }
+        if !self.drawer_resize.isHidden() {
+            let f = self.drawer_resize.frame();
+            if p_root.x >= f.origin.x
+                && p_root.x < f.origin.x + f.size.width
+                && p_root.y >= f.origin.y
+                && p_root.y < f.origin.y + f.size.height
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn suspend_web_tracking(&self) {
+        if WEB_TRACKING_SUSPENDED.with(|s| s.get()) {
+            return;
+        }
+        let mut saved: Vec<(Retained<WKWebView>, Vec<Retained<objc2_app_kit::NSTrackingArea>>)> =
+            Vec::new();
+        for tab in self.tabs.borrow().iter() {
+            let Some(w) = tab.webview() else { continue };
+            let mut removed = Vec::new();
+            for ta in w.trackingAreas().iter() {
+                let opts = ta.options().0;
+                // MouseMoved(0x2) | CursorUpdate(0x4)：网页靠它们改光标/悬停
+                if opts & (0x2 | 0x4) != 0 {
+                    w.removeTrackingArea(&ta);
+                    removed.push(ta);
+                }
+            }
+            if !removed.is_empty() {
+                saved.push((w, removed));
+            }
+        }
+        WEB_AREAS.with(|a| *a.borrow_mut() = saved);
+        WEB_TRACKING_SUSPENDED.with(|s| s.set(true));
+    }
+
+    fn resume_web_tracking(&self) {
+        if !WEB_TRACKING_SUSPENDED.with(|s| s.get()) {
+            return;
+        }
+        WEB_AREAS.with(|a| {
+            for (w, areas) in a.borrow_mut().drain(..) {
+                for ta in areas {
+                    w.addTrackingArea(&ta);
+                }
+            }
+        });
+        WEB_TRACKING_SUSPENDED.with(|s| s.set(false));
+    }
+
+    fn set_bm_height(&self, h: f64) {
+        let Some(root) = self.window.contentView() else { return };
+        let w = root.bounds().size.width;
+        let h = h.clamp(0.0, BM_BAR_H);
+        self.bm_container.setFrame(NSRect::new(
+            NSPoint::new(0.0, TABBAR_H + TOOLBAR_H),
+            NSSize::new(w, h),
+        ));
+        // 让收藏栏跟着容器下边缘一起下移，视觉上是「从地址栏下方滑出」，
+        // 而不是把内容从上往下「卷开」。
+        self.bmbar.setFrame(NSRect::new(
+            NSPoint::new(0.0, h - BM_BAR_H),
+            NSSize::new(w, BM_BAR_H),
+        ));
+    }
+
+    fn animate_bookmark_bar(&self, show: bool) {
+        if show && !self.prefs.borrow().bookmark_bar_visible {
+            return;
+        }
+        let from = self.bm_container.frame().size.height;
+        let to = if show { BM_BAR_H } else { 0.0 };
+        if show {
+            self.bm_container.setHidden(false);
+        }
+        self.bm_anim.set(Some((Instant::now(), from, to)));
+        self.ensure_bm_anim();
+    }
+
+    fn ensure_bm_anim(&self) {
+        if self.bm_timer.borrow().is_some() {
+            return;
+        }
+        let block = block2::RcBlock::new(|_timer: NonNull<objc2_foundation::NSTimer>| {
+            with_shell(|sh| sh.tick_bookmark_bar_anim());
+        });
+        let timer = unsafe {
+            objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(
+                1.0 / 60.0,
+                true,
+                &block,
+            )
+        };
+        *self.bm_timer.borrow_mut() = Some(timer);
+    }
+
+    fn stop_bm_anim(&self) {
+        if let Some(timer) = self.bm_timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+    }
+
+    /// 动画定时器（60Hz，只有滑动期间运行）
+    pub fn tick_bookmark_bar_anim(&self) {
+        let Some((start, from, to)) = self.bm_anim.get() else {
+            self.stop_bm_anim();
+            return;
+        };
+        let t = ((Instant::now().saturating_duration_since(start)).as_secs_f64() / BM_ANIM_SECS)
+            .min(1.0);
+        let eased = 1.0 - (1.0 - t) * (1.0 - t);
+        self.set_bm_height(from + (to - from) * eased);
+        if t >= 1.0 {
+            self.bm_anim.set(None);
+            self.bm_shown.set(to > 1.0);
+            if to <= 0.0 {
+                self.bm_container.setHidden(true);
+                if !self.any_drawer_visible() {
+                    self.resume_web_tracking();
+                }
+            }
+            self.stop_bm_anim();
+        }
+    }
+
+    // ---- 历史 ----
+
+    /// 导航完成后记录（加密存 SQLite；内部页不记）。标题可能稍后才解析出来，
+    /// 由 `poll_current` 在标题变化时再补写一次（History 自带 60 秒去重）。
+    pub fn record_visit(&self, webview: &WKWebView) {
+        self.record_url_title(
+            unsafe {
+                webview
+                    .URL()
+                    .and_then(|u| u.absoluteString())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default()
+            },
+            unsafe { webview.title().map(|s| s.to_string()).unwrap_or_default() },
+        );
+    }
+
+    fn record_url_title(&self, url: String, title: String) {
+        if !self.prefs.borrow().history_enabled {
+            return;
+        }
+        if url.is_empty()
+            || url == START_URL
+            || url.starts_with("data:")
+            || url.starts_with("about:")
+        {
+            return;
+        }
+        {
+            let mut last = self.last_recorded.borrow_mut();
+            if last.0 == url && last.1 == title {
+                return;
+            }
+            *last = (url.clone(), title.clone());
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if let Some(h) = self.history.borrow().as_ref() {
+            h.add(&url, &title, ts);
+        }
+    }
+
+    /// 清空历史；返回白名单保留的条数（0 表示全清或没有白名单）
+    pub fn clear_history(&self) -> usize {
+        let rules = lite_core::whitelist::parse(&self.prefs.borrow().clear_whitelist);
+        if let Some(h) = self.history.borrow().as_ref() {
+            return h.clear_except(&rules).1;
+        }
+        0
+    }
+
+    /// 开关历史记录：打开时惰性创建加密库；关闭时释放句柄（已有记录保留）
+    pub fn set_history_enabled(&self, on: bool) {
+        let mut slot = self.history.borrow_mut();
+        if on && slot.is_none() {
+            *slot = lite_core::history::History::open().ok();
+        } else if !on {
+            slot.take();
+        }
+    }
+
+    /// 清空网页数据：磁盘模式清缓存 + Cookie；内存模式清内存 Cookie。
+    /// 无论哪种模式都删掉持久化的 cookies.enc。
+    pub fn clear_site_data(&self, include_cache: bool) {
+        crate::cookies::clear_all(&self.data_store);
+        if include_cache {
+            use objc2_foundation::{NSArray, NSDate, NSMutableArray, NSSet, NSString};
+            let arr = NSMutableArray::<NSString>::array();
+            for t in unsafe {
+                [
+                    objc2_web_kit::WKWebsiteDataTypeDiskCache,
+                    objc2_web_kit::WKWebsiteDataTypeMemoryCache,
+                    objc2_web_kit::WKWebsiteDataTypeOfflineWebApplicationCache,
+                ]
+            } {
+                arr.addObject(t);
+            }
+            let arr_ref: &NSArray<NSString> =
+                unsafe { &*(Retained::as_ptr(&arr) as *const NSArray<NSString>) };
+            let set = NSSet::setWithArray(arr_ref);
+            let rules = lite_core::whitelist::parse(&self.prefs.borrow().clear_whitelist);
+            if rules.is_empty() {
+                let since = NSDate::dateWithTimeIntervalSince1970(0.0);
+                let block = block2::RcBlock::new(|| {});
+                unsafe {
+                    self.data_store
+                        .removeDataOfTypes_modifiedSince_completionHandler(&set, &since, &block);
+                }
+            } else {
+                // 有白名单：按记录域名逐条保留（displayName 即站点域名）
+                let store = self.data_store.clone();
+                let set2 = set.clone();
+                let block = block2::RcBlock::new(
+                    move |records: std::ptr::NonNull<objc2_foundation::NSArray<objc2_web_kit::WKWebsiteDataRecord>>| {
+                        let records = unsafe { records.as_ref() };
+                        let remove = NSMutableArray::<objc2_web_kit::WKWebsiteDataRecord>::array();
+                        for r in records.iter() {
+                            let name = unsafe { r.displayName() }.to_string();
+                            if !lite_core::whitelist::host_allowed(&name, &rules) {
+                                remove.addObject(&r);
+                            }
+                        }
+                        if remove.count() > 0 {
+                            let arr_ref: &NSArray<objc2_web_kit::WKWebsiteDataRecord> = &remove;
+                            let done = block2::RcBlock::new(|| {});
+                            unsafe {
+                                store.removeDataOfTypes_forDataRecords_completionHandler(
+                                    &set2, arr_ref, &done,
+                                );
+                            }
+                        }
+                    },
+                );
+                unsafe { self.data_store.fetchDataRecordsOfTypes_completionHandler(&set, &block) };
+            }
+        }
     }
 
     // ---- 收藏夹 ----
@@ -1127,7 +2352,14 @@ impl Shell {
             p.bookmark_bar_visible = visible;
             p.save();
         }
-        self.bmbar.setHidden(!visible);
+        if !visible {
+            self.bm_shown.set(false);
+            self.bm_hide_at.set(None);
+            self.bm_anim.set(None);
+            self.stop_bm_anim();
+            self.bm_container.setHidden(true);
+            self.set_bm_height(0.0);
+        }
         if visible {
             self.refresh_bookmark_bar();
         }
@@ -1155,7 +2387,15 @@ impl Shell {
                 hb.setTitle(&NSString::from_str(&shown));
                 hb.setAction(Some(sel!(liteOpenBookmark:)));
                 let btn: Retained<NSButton> = hb.into_super();
-                let w = (shown.chars().count() as f64 * 13.0 + 16.0).min(220.0);
+                // 按字体真实宽度排版：中文/英文混排时字符数×固定值会让按钮留白忽宽忽窄
+                let font = NSFont::systemFontOfSize(13.0);
+                let values: [&objc2::runtime::AnyObject; 1] = [font.as_ref()];
+                let attrs: Retained<NSDictionary<_, _>> =
+                    NSDictionary::from_slices(&[NSFontAttributeName], &values);
+                let tw = NSString::from_str(&shown)
+                    .sizeWithAttributes(Some(&attrs))
+                    .width;
+                let w = (tw.ceil() + 20.0).min(220.0);
                 btn.setFrame(NSRect::new(NSPoint::new(x, 2.0), NSSize::new(w, BM_BAR_H - 4.0)));
                 btn.setTag(i as isize);
                 btn.setTarget(target);
@@ -1169,7 +2409,7 @@ impl Shell {
                     menu.addItem(&item);
                 };
                 mk("在新标签页打开", sel!(liteBookmarkNewTab:));
-                mk("重命名…", sel!(liteBookmarkRename:));
+                mk("编辑…", sel!(liteBookmarkRename:));
                 mk("删除", sel!(liteBookmarkDelete:));
                 btn.setMenu(Some(&menu));
                 self.bmbar.addSubview(&btn);
@@ -1177,6 +2417,38 @@ impl Shell {
             }
         }
         self.update_star();
+    }
+
+    /// 打开一个外部地址（历史/收藏用）：new_tab=false 时在当前标签打开
+    pub fn open_url(&self, url: &str, new_tab: bool) {
+        if new_tab {
+            self.new_tab(url);
+        } else if let Some(t) = self.current_tab() {
+            self.load_in(&t, url);
+            self.entry.setStringValue(&NSString::from_str(url));
+        }
+    }
+
+    /// 当前标签是否是刚新建、还没访问过实际网页的空白页
+    pub fn current_tab_is_new_page(&self) -> bool {
+        let Some(t) = self.current_tab() else { return false };
+        let url = t.url.borrow();
+        if url.is_empty()
+            || *url == START_URL
+            || url.starts_with("about:")
+            || url.starts_with("data:")
+        {
+            return true;
+        }
+        // 自定义主页的新标签：当前地址是主页、且没有前进后退历史，也算「新标签页」
+        let homepage = self.prefs.borrow().homepage.clone();
+        *url == homepage && !t.can_go_back.get() && !t.can_go_forward.get()
+    }
+
+    /// 按收藏设置打开：空白新标签优先复用当前标签；其它情况看「新标签打开」开关
+    pub fn open_bookmark_by_pref(&self, idx: usize) {
+        let new_tab = self.prefs.borrow().new_tab_links && !self.current_tab_is_new_page();
+        self.open_bookmark(idx, new_tab);
     }
 
     pub fn open_bookmark(&self, idx: usize, new_tab: bool) {
@@ -1194,18 +2466,60 @@ impl Shell {
         let Some(b) = items.get(idx) else { return };
         let mtm = MainThreadMarker::new().unwrap();
         let alert = objc2_app_kit::NSAlert::new(mtm);
-        alert.setMessageText(&NSString::from_str("重命名收藏"));
-        let field = NSTextField::new(mtm);
-        field.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(240.0, 24.0)));
-        field.setStringValue(&NSString::from_str(&b.title));
-        alert.setAccessoryView(Some(&field));
+        alert.setMessageText(&NSString::from_str("编辑收藏"));
+        alert.setInformativeText(&NSString::from_str("可以修改标题和网址"));
+
+        let accessory = FlippedView::new(mtm);
+        accessory.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(360.0, 92.0)));
+        let mk_label = |text: &str, y: f64| {
+            let f = NSTextField::new(mtm);
+            f.setFrame(NSRect::new(NSPoint::new(0.0, y), NSSize::new(40.0, 20.0)));
+            f.setStringValue(&NSString::from_str(text));
+            f.setEditable(false);
+            f.setBezeled(false);
+            f.setDrawsBackground(false);
+            accessory.addSubview(&f);
+        };
+        mk_label("标题", 68.0);
+        mk_label("网址", 30.0);
+        let title_field = NSTextField::new(mtm);
+        title_field.setFrame(NSRect::new(NSPoint::new(44.0, 64.0), NSSize::new(300.0, 24.0)));
+        title_field.setStringValue(&NSString::from_str(&b.title));
+        accessory.addSubview(&title_field);
+        let url_field = NSTextField::new(mtm);
+        url_field.setFrame(NSRect::new(NSPoint::new(44.0, 26.0), NSSize::new(300.0, 24.0)));
+        url_field.setStringValue(&NSString::from_str(&b.url));
+        accessory.addSubview(&url_field);
+        alert.setAccessoryView(Some(&accessory));
+
         alert.addButtonWithTitle(&NSString::from_str("确定"));
         alert.addButtonWithTitle(&NSString::from_str("取消"));
-        if alert.runModal() == 1000 {
-            let t = field.stringValue().to_string();
-            if !t.trim().is_empty() {
-                self.bookmarks.rename(&b.url, t.trim());
+        if alert.runModal() != 1000 {
+            return;
+        }
+        let mut url = url_field.stringValue().to_string();
+        url = url.trim().to_string();
+        if url.is_empty() {
+            url = b.url.clone();
+        } else if !url.contains("://")
+            && !url.starts_with("about:")
+            && !url.starts_with("file:")
+            && !url.starts_with("data:")
+        {
+            url = format!("https://{url}");
+        }
+        let title = title_field.stringValue().to_string();
+        match self.bookmarks.update(&b.url, &url, &title) {
+            Ok(()) => {
                 self.refresh_bookmark_bar();
+                self.update_star();
+                crate::bookmarks_panel::refresh();
+            }
+            Err(msg) => {
+                let warn = objc2_app_kit::NSAlert::new(mtm);
+                warn.setMessageText(&NSString::from_str(msg));
+                warn.addButtonWithTitle(&NSString::from_str("好"));
+                warn.runModal();
             }
         }
     }

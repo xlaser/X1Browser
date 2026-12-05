@@ -6,16 +6,24 @@
 use crate::shell::{installed_browsers, total_mem_bytes, with_shell};
 use lite_core::ua::Preset;
 use objc2::rc::Retained;
-use objc2::{sel, MainThreadMarker, MainThreadOnly};
+use objc2::runtime::{Bool, NSObjectProtocol};
+use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSButton, NSPopUpButton, NSSlider, NSTextField, NSView,
+    NSBezierPath, NSButton, NSColor, NSFont, NSOpenPanel, NSPopUpButton, NSScrollView, NSSlider,
+    NSTextField, NSView,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
 use std::cell::RefCell;
 
 struct SettingsWindow {
     root: Retained<NSView>,
     auto_switch: Retained<NSButton>,
+    /// 点击收藏在新标签打开
+    new_tab_links: Retained<NSButton>,
+    /// 显示收藏栏
+    bookmark_bar: Retained<NSButton>,
+    /// 收藏栏自动隐藏（关闭则常显）
+    bookmark_auto_hide: Retained<NSButton>,
     engine: Retained<NSPopUpButton>,
     homepage: Retained<NSTextField>,
     cache: Retained<NSPopUpButton>,
@@ -28,6 +36,12 @@ struct SettingsWindow {
     adblock_enabled: Retained<NSButton>,
     /// 后台标签休眠
     tab_sleep: Retained<NSButton>,
+    /// 内存模式也保存 Cookie
+    persist_cookies: Retained<NSButton>,
+    /// 记录浏览历史
+    history_enabled: Retained<NSButton>,
+    /// 清理白名单（域名，空格分隔）
+    whitelist: Retained<NSTextField>,
     /// 广告过滤状态文字
     adblock_status: Retained<NSTextField>,
     /// 规则订阅地址（空格分隔）
@@ -36,6 +50,10 @@ struct SettingsWindow {
     ua: Retained<NSPopUpButton>,
     /// 选"自定义版本…"时才显示：填 Chrome 主版本号
     ua_custom: Retained<NSTextField>,
+    /// 使用系统 WebView 标识的兼容站点
+    ua_sites: Retained<NSTextField>,
+    /// 表单滚动区
+    scroll: Retained<NSScrollView>,
 }
 
 thread_local! {
@@ -91,6 +109,8 @@ pub fn refresh_values() {
         sw.ask_dl.setState(if prefs.ask_download_path { 1 } else { 0 });
         sw.adblock_enabled.setState(if prefs.adblock_enabled { 1 } else { 0 });
         sw.tab_sleep.setState(if prefs.tab_sleep_enabled { 1 } else { 0 });
+        sw.persist_cookies.setState(if prefs.persist_cookies { 1 } else { 0 });
+        sw.history_enabled.setState(if prefs.history_enabled { 1 } else { 0 });
         sw.adblock_subs
             .setStringValue(&NSString::from_str(&prefs.adblock_subscriptions));
         // 浏览器标识：选中当前预设；下拉标题带当前能声明的版本号，每次打开时刷新
@@ -108,34 +128,30 @@ pub fn refresh_values() {
             prefs.ua_custom_major.to_string()
         };
         sw.ua_custom.setStringValue(&NSString::from_str(&custom));
-        sw.ua_custom.setHidden(sw.ua.indexOfSelectedItem() != custom_index());
+        sw.ua_sites
+            .setStringValue(&NSString::from_str(&prefs.ua_system_sites));
+        sw.new_tab_links.setState(if prefs.new_tab_links { 1 } else { 0 });
+        sw.bookmark_bar.setState(if prefs.bookmark_bar_visible { 1 } else { 0 });
+        sw.bookmark_auto_hide.setState(if prefs.bookmark_bar_auto_hide { 1 } else { 0 });
+        sw.whitelist.setStringValue(&NSString::from_str(&prefs.clear_whitelist));
     });
+    update_ua_fields();
+    sync_bm_auto_hide_enabled();
     // 注意：update_slider_label 内部也 s.borrow()，必须在上面 borrow_mut
     // 释放后调用，否则 RefCell 重入借用 panic（经 objc2 → ObjC 异常 → abort）
     update_slider_label();
     refresh_adblock_status();
 }
 
-/// 设置抽屉的内容视图（由 Shell 创建一次；内容比抽屉高时可滚动）
+/// 设置抽屉的内容视图（由 Shell 创建一次）。
+/// 结构：上方是可滚动的分组表单，下方是固定的按钮栏（不随内容滚动）。
 pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
     SETTINGS.with(|s| {
         let mut slot = s.borrow_mut();
         if slot.is_none() {
             *slot = Some(build(mtm));
         }
-        let root = slot.as_ref().unwrap().root.clone();
-        let scroll = objc2_app_kit::NSScrollView::initWithFrame(
-            objc2_app_kit::NSScrollView::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 620.0)),
-        );
-        scroll.setHasVerticalScroller(true);
-        scroll.setAutohidesScrollers(true);
-        scroll.setAutomaticallyAdjustsContentInsets(false);
-        scroll.setBorderType(objc2_app_kit::NSBorderType::NoBorder);
-        scroll.setDrawsBackground(true);
-        scroll.setBackgroundColor(&objc2_app_kit::NSColor::whiteColor());
-        scroll.setDocumentView(Some(&root));
-        scroll.into_super()
+        slot.as_ref().unwrap().root.clone()
     })
 }
 
@@ -159,111 +175,609 @@ pub fn update_slider_label() {
 pub fn update_ua_fields() {
     SETTINGS.with(|s| {
         if let Some(sw) = s.borrow().as_ref() {
-            sw.ua_custom.setHidden(sw.ua.indexOfSelectedItem() != custom_index());
+            let custom_on = sw.ua.indexOfSelectedItem() == custom_index();
+            sw.ua_custom.setHidden(!custom_on);
+            if custom_on {
+                // 版本号输入框靠右（已随卡片 autoresizing 对齐右缘），下拉让出它的位置；
+                // 此状态下拉固定宽度，继续拉宽时只是与版本号间距变大，不会重叠。
+                let cx = sw.ua_custom.frame().origin.x;
+                let w = (cx - 8.0 - CARD_CTRL_X).max(80.0);
+                let f = sw.ua.frame();
+                sw.ua.setTag(0);
+                sw.ua.setFrame(NSRect::new(f.origin, NSSize::new(w, f.size.height)));
+            } else {
+                // 非自定义：下拉恢复整列宽，并继续随卡片伸缩
+                let w = unsafe { sw.ua.superview() }
+                    .map(|c| c.bounds().size.width - CARD_CTRL_X - CARD_PAD)
+                    .unwrap_or(CARD_CTRL_W);
+                let f = sw.ua.frame();
+                sw.ua.setFrame(NSRect::new(f.origin, NSSize::new(w, f.size.height)));
+                sw.ua.setTag(TAG_FILL);
+            }
         }
     });
 }
 
+const FOOTER_H: f64 = 52.0;
+const CARD_X: f64 = 20.0;
+const CARD_W: f64 = 400.0;
+const CARD_PAD: f64 = 14.0;
+const CARD_CTRL_X: f64 = 170.0;
+/// 控件列右边缘统一贴到卡片内右边距：所有下拉/输入框右缘对齐
+const CARD_CTRL_W: f64 = CARD_W - CARD_PAD - CARD_CTRL_X;
+// 控件布局角色（用 tag 标记；重排是幂等的，反复拉宽/收窄不会漂移）
+const TAG_FILL: isize = 1; // 整列控件：x=170，右缘贴卡片内右边距
+const TAG_RIGHT: isize = 2; // 靠右控件：宽不变，右缘贴卡片内右边距
+const TAG_WIDE: isize = 3; // 整行文字/复选框：x 不变，右缘贴卡片内右边距
+const TAG_FLEX: isize = 4; // 滑块/下载目录：右缘给右侧按钮/标签留出 86pt
+
+fn gray(v: f64) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(v, v, v, 1.0)
+}
+
+/// 根容器：自己负责「上方滚动 + 下方固定底栏」的布局
+pub struct SettingsRootIvars;
+
+define_class! {
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SettingsRootIvars]
+    pub struct SettingsRoot;
+
+    impl SettingsRoot {
+        #[unsafe(method(isFlipped))]
+        unsafe fn is_flipped(&self) -> Bool {
+            Bool::YES
+        }
+
+        #[unsafe(method(resizeSubviewsWithOldSize:))]
+        unsafe fn resize_subviews(&self, _old: NSSize) {
+            self.layout_children();
+        }
+    }
+
+    unsafe impl NSObjectProtocol for SettingsRoot {}
+}
+
+impl SettingsRoot {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = SettingsRoot::alloc(mtm).set_ivars(SettingsRootIvars);
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn layout_children(&self) {
+        let b = self.bounds();
+        let subs: Vec<Retained<NSView>> = self.subviews().iter().collect();
+        if subs.len() < 2 {
+            return;
+        }
+        let scroll = &subs[0];
+        let footer = &subs[1];
+        scroll.setFrame(NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(b.size.width, (b.size.height - FOOTER_H).max(0.0)),
+        ));
+        // 表单（documentView）宽度跟随滚动区，卡片与控件按 tag 幂等重排：
+        // 拉宽抽屉后不再出现右侧空白，反复拖拽也不会累积漂移。
+        let scroll: Retained<NSScrollView> = unsafe { Retained::cast_unchecked(scroll.clone()) };
+        if let Some(form) = scroll.documentView() {
+            layout_form(&form, b.size.width);
+        }
+        // 底栏按钮固定靠右（保存最右，取消在它左边）
+        let fb: Vec<Retained<NSView>> = footer.subviews().iter().collect();
+        if fb.len() == 2 {
+            let save = &fb[0];
+            let cancel = &fb[1];
+            save.setFrame(NSRect::new(
+                NSPoint::new(b.size.width - 20.0 - 80.0, 11.0),
+                NSSize::new(80.0, 30.0),
+            ));
+            cancel.setFrame(NSRect::new(
+                NSPoint::new(b.size.width - 20.0 - 80.0 - 8.0 - 80.0, 11.0),
+                NSSize::new(80.0, 30.0),
+            ));
+        }
+        footer.setFrame(NSRect::new(
+            NSPoint::new(0.0, (b.size.height - FOOTER_H).max(0.0)),
+            NSSize::new(b.size.width, FOOTER_H),
+        ));
+    }
+}
+
+/// 按当前宽度重排表单：卡片铺满（左右各 20），控件按 tag 对齐。
+/// 所有坐标都是绝对重算，重复调用结果一致。
+fn layout_form(form: &NSView, width: f64) {
+    let f = form.frame();
+    if (f.size.width - width).abs() > 0.5 {
+        form.setFrame(NSRect::new(f.origin, NSSize::new(width, f.size.height)));
+    }
+    let card_w = (width - CARD_X * 2.0).max(200.0);
+    for card in form.subviews().iter() {
+        let cf = card.frame();
+        card.setFrame(NSRect::new(
+            NSPoint::new(CARD_X, cf.origin.y),
+            NSSize::new(card_w, cf.size.height),
+        ));
+        for v in card.subviews().iter() {
+            let mut vf = v.frame();
+            match v.tag() {
+                TAG_FILL => {
+                    vf.origin.x = CARD_CTRL_X;
+                    vf.size.width = (card_w - CARD_CTRL_X - CARD_PAD).max(40.0);
+                }
+                TAG_RIGHT => {
+                    vf.origin.x = card_w - CARD_PAD - vf.size.width;
+                }
+                TAG_WIDE => {
+                    vf.size.width = (card_w - vf.origin.x - CARD_PAD).max(40.0);
+                }
+                TAG_FLEX => {
+                    vf.size.width = (card_w - CARD_CTRL_X - CARD_PAD - 86.0).max(40.0);
+                }
+                _ => continue,
+            }
+            v.setFrame(vf);
+        }
+    }
+}
+
+pub struct SettingsFooterIvars;
+
+define_class! {
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SettingsFooterIvars]
+    pub struct SettingsFooter;
+
+    impl SettingsFooter {
+        #[unsafe(method(isFlipped))]
+        unsafe fn is_flipped(&self) -> Bool {
+            Bool::YES
+        }
+
+        #[unsafe(method(drawRect:))]
+        unsafe fn draw_rect(&self, _dirty: NSRect) {
+            NSColor::whiteColor().setFill();
+            NSBezierPath::fillRect(self.bounds());
+            gray(0.90).setFill();
+            NSBezierPath::fillRect(NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(self.bounds().size.width, 1.0),
+            ));
+        }
+    }
+
+    unsafe impl NSObjectProtocol for SettingsFooter {}
+}
+
+impl SettingsFooter {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = SettingsFooter::alloc(mtm).set_ivars(SettingsFooterIvars);
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// 自检用：(表单宽, 各卡片宽, 各控件(名字, x, 右缘到卡片右缘的距离))
+/// 右缘距离统一应为 CARD_PAD（14），即所有控件列右缘对齐。
+#[allow(dead_code)]
+pub fn debug_layout() -> (f64, Vec<f64>, Vec<(&'static str, f64, f64)>) {
+    SETTINGS.with(|s| {
+        let slot = s.borrow();
+        let Some(sw) = slot.as_ref() else {
+            return (0.0, Vec::new(), Vec::new());
+        };
+        let form = sw.scroll.documentView();
+        let form_w = form.as_ref().map(|f| f.frame().size.width).unwrap_or(0.0);
+        let cards: Vec<f64> = form
+            .as_ref()
+            .map(|f| f.subviews().iter().map(|c| c.frame().size.width).collect())
+            .unwrap_or_default();
+        let mut out: Vec<(&'static str, f64, f64)> = Vec::new();
+        let mut m = |name: &'static str, v: &NSView| {
+            let f = v.frame();
+            let right = unsafe { v.superview() }
+                .map(|sv| sv.bounds().size.width)
+                .unwrap_or(0.0);
+            out.push((name, f.origin.x, right - (f.origin.x + f.size.width)));
+        };
+        m("engine", &sw.engine);
+        m("homepage", &sw.homepage);
+        m("cache", &sw.cache);
+        m("ua", &sw.ua);
+        m("ua_custom", &sw.ua_custom);
+        m("ua_sites", &sw.ua_sites);
+        m("adblock_subs", &sw.adblock_subs);
+        m("whitelist", &sw.whitelist);
+        m("download_dir", &sw.download_dir); // 伸缩控件，右缘给「浏览」按钮留位
+        m("slider", &sw.slider);
+        m("slider_label", &sw.slider_label);
+        (form_w, cards, out)
+    })
+}
+
+/// 自检用：切到/离开「自定义版本…」并触发 UA 行重排
+#[allow(dead_code)]
+pub fn debug_select_ua_custom(custom: bool) {
+    SETTINGS.with(|s| {
+        if let Some(sw) = s.borrow().as_ref() {
+            sw.ua.selectItemAtIndex(if custom { custom_index() } else { 0 });
+        }
+    });
+    update_ua_fields();
+    sync_bm_auto_hide_enabled();
+}
+
+/// 「显示收藏栏」关掉时，「自动隐藏」无意义 → 禁用
+pub fn sync_bm_auto_hide_enabled() {
+    SETTINGS.with(|s| {
+        if let Some(sw) = s.borrow().as_ref() {
+            sw.bookmark_auto_hide.setEnabled(sw.bookmark_bar.state() == 1);
+        }
+    });
+}
+
+/// 自检用：两个收藏栏开关的 frame（核查同一行、不重叠）
+#[allow(dead_code)]
+pub fn debug_bm_checkboxes() -> (NSRect, NSRect) {
+    SETTINGS.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map(|sw| (sw.bookmark_bar.frame(), sw.bookmark_auto_hide.frame()))
+            .unwrap_or((NSRect::ZERO, NSRect::ZERO))
+    })
+}
+
+/// 自检用：下载目录输入框的单行/截断设置
+#[allow(dead_code)]
+pub fn debug_download_field() -> (bool, bool, usize, bool) {
+    SETTINGS.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map(|sw| {
+                let wraps = sw.download_dir.cell().map(|c| c.wraps()).unwrap_or(true);
+                let single = sw
+                    .download_dir
+                    .cell()
+                    .map(|c| c.usesSingleLineMode())
+                    .unwrap_or(false);
+                let mode = sw
+                    .download_dir
+                    .cell()
+                    .map(|c| c.lineBreakMode().0)
+                    .unwrap_or(0);
+                (wraps, single, mode, sw.download_dir.isEditable())
+            })
+            .unwrap_or((true, false, 0, false))
+    })
+}
+
+/// 自检用：当前表单（documentView）高度
+#[allow(dead_code)]
+pub fn debug_form_height() -> f64 {
+    SETTINGS.with(|s| {
+        s.borrow()
+            .as_ref()
+            .and_then(|sw| sw.scroll.documentView().map(|v| v.frame().size.height))
+            .unwrap_or(0.0)
+    })
+}
+
+/// 选择下载目录（不可手输，点「浏览…」自由选）
+pub fn choose_download_dir() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let current = SETTINGS.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map(|sw| sw.download_dir.stringValue().to_string())
+    })
+    .unwrap_or_default();
+    let panel = NSOpenPanel::new(mtm);
+    panel.setCanChooseFiles(false);
+    panel.setCanChooseDirectories(true);
+    panel.setAllowsMultipleSelection(false);
+    panel.setCanCreateDirectories(true);
+    panel.setMessage(Some(&NSString::from_str("选择下载文件保存的目录")));
+    if !current.is_empty() {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&current));
+        panel.setDirectoryURL(Some(&url));
+    }
+    if panel.runModal() == 1 {
+        if let Some(url) = panel.URL() {
+            if let Some(path) = url.path() {
+                SETTINGS.with(|s| {
+                    if let Some(sw) = s.borrow().as_ref() {
+                        sw.download_dir.setStringValue(&path);
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// 设置分组卡片：浅灰圆角底 + 细边框（圆角 8，保持收敛）
+pub struct SettingsGroupIvars;
+
+define_class! {
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SettingsGroupIvars]
+    pub struct SettingsGroup;
+
+    impl SettingsGroup {
+        #[unsafe(method(isFlipped))]
+        unsafe fn is_flipped(&self) -> Bool {
+            Bool::YES
+        }
+
+        #[unsafe(method(drawRect:))]
+        unsafe fn draw_rect(&self, _dirty: NSRect) {
+            let r = self.bounds();
+            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 8.0, 8.0);
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.969, 0.973, 0.980, 1.0).setFill();
+            path.fill();
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.918, 0.929, 0.941, 1.0).setStroke();
+            path.setLineWidth(1.0);
+            path.stroke();
+        }
+    }
+
+    unsafe impl NSObjectProtocol for SettingsGroup {}
+}
+
+impl SettingsGroup {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = SettingsGroup::alloc(mtm).set_ivars(SettingsGroupIvars);
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+unsafe fn card_header(mtm: MainThreadMarker, card: &SettingsGroup, title: &str) {
+    let f = label(mtm, title, CARD_PAD, 10.0);
+    f.setFrame(NSRect::new(
+        NSPoint::new(CARD_PAD, 10.0),
+        NSSize::new(240.0, 20.0),
+    ));
+    f.setFont(Some(&NSFont::boldSystemFontOfSize(12.0)));
+    f.setTextColor(Some(&gray(0.42)));
+    card.addSubview(&f);
+}
+
+fn card_label(mtm: MainThreadMarker, card: &SettingsGroup, text: &str, y: f64) -> Retained<NSTextField> {
+    let f = label(mtm, text, CARD_PAD, y + 4.0);
+    f.setFrame(NSRect::new(
+        NSPoint::new(CARD_PAD, y + 4.0),
+        NSSize::new(150.0, 20.0),
+    ));
+    card.addSubview(&f);
+    f
+}
+
 fn build(mtm: MainThreadMarker) -> SettingsWindow {
     unsafe {
-        let root = crate::shell::FlippedView::new(mtm);
-        root.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 620.0)));
+        let root = SettingsRoot::new(mtm);
+        root.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 700.0)));
 
         let app = objc2_app_kit::NSApp(mtm);
         let delegate = app.delegate();
         let target: Option<&objc2::runtime::AnyObject> = delegate.as_ref().map(|d| d.as_ref());
 
-        root.addSubview(&label(mtm, "打开新标签后自动切换", 20.0, 24.0));
+        let form = crate::shell::FlippedView::new(mtm);
+        let mut outer = 16.0;
+
+        // ---- 常规 ----
+        let g = SettingsGroup::new(mtm);
+        card_header(mtm, &g, "常规");
+        let mut y = 36.0;
+        card_label(mtm, &g, "打开新标签后自动切换", y);
         let auto_switch = NSButton::checkboxWithTitle_target_action(
             &NSString::from_str(""),
             None,
             None,
             mtm,
         );
-        auto_switch.setFrame(NSRect::new(NSPoint::new(230.0, 24.0), NSSize::new(20.0, 20.0)));
-        root.addSubview(&auto_switch);
+        auto_switch.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X, y), NSSize::new(20.0, 20.0)));
+        g.addSubview(&auto_switch);
+        y += 32.0;
 
-        root.addSubview(&label(mtm, "搜索引擎", 20.0, 64.0));
+        card_label(mtm, &g, "点击收藏在新标签打开", y);
+        let new_tab_links = NSButton::checkboxWithTitle_target_action(&NSString::from_str(""), None, None, mtm);
+        new_tab_links.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X, y), NSSize::new(20.0, 20.0)));
+        g.addSubview(&new_tab_links);
+        y += 32.0;
+
+        // 收藏栏：显示开关 + 自动隐藏开关，同一行
+        let bookmark_bar = NSButton::checkboxWithTitle_target_action(
+            &NSString::from_str("显示收藏栏"),
+            target,
+            Some(sel!(liteBmVisible:)),
+            mtm,
+        );
+        bookmark_bar.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X, y), NSSize::new(112.0, 20.0)));
+        g.addSubview(&bookmark_bar);
+        let bookmark_auto_hide = NSButton::checkboxWithTitle_target_action(
+            &NSString::from_str("自动隐藏"),
+            None,
+            None,
+            mtm,
+        );
+        bookmark_auto_hide.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X + 122.0, y), NSSize::new(86.0, 20.0)));
+        g.addSubview(&bookmark_auto_hide);
+        y += 32.0;
+
+        card_label(mtm, &g, "搜索引擎", y);
         let engine = NSPopUpButton::new(mtm);
-        engine.setFrame(NSRect::new(NSPoint::new(230.0, 60.0), NSSize::new(180.0, 26.0)));
+        engine.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X, y), NSSize::new(CARD_CTRL_W, 26.0)));
         engine.addItemWithTitle(&NSString::from_str("必应"));
         engine.addItemWithTitle(&NSString::from_str("百度"));
-        root.addSubview(&engine);
+        engine.setTag(TAG_FILL);
+        g.addSubview(&engine);
+        y += 36.0;
 
-        root.addSubview(&label(mtm, "主页（新标签页）", 20.0, 104.0));
+        card_label(mtm, &g, "主页（新标签页）", y);
         let homepage = NSTextField::new(mtm);
-        homepage.setFrame(NSRect::new(NSPoint::new(230.0, 100.0), NSSize::new(200.0, 24.0)));
+        homepage.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X, y + 1.0), NSSize::new(CARD_CTRL_W, 24.0)));
         homepage.setPlaceholderString(Some(&NSString::from_str("about:start 或任意网址")));
-        root.addSubview(&homepage);
+        homepage.setTag(TAG_FILL);
+        g.addSubview(&homepage);
+        y += 36.0;
+        let h = y + 10.0;
+        g.setFrame(NSRect::new(NSPoint::new(CARD_X, outer), NSSize::new(CARD_W, h)));
+        form.addSubview(&g);
+        outer += h + 12.0;
 
-        root.addSubview(&label(mtm, "缓存模式", 20.0, 144.0));
+        // ---- 缓存与下载 ----
+        let g = SettingsGroup::new(mtm);
+        card_header(mtm, &g, "缓存与下载");
+        y = 36.0;
+        card_label(mtm, &g, "缓存模式", y);
         let cache = NSPopUpButton::new(mtm);
-        cache.setFrame(NSRect::new(NSPoint::new(230.0, 140.0), NSSize::new(180.0, 26.0)));
+        cache.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X, y), NSSize::new(CARD_CTRL_W, 26.0)));
         cache.addItemWithTitle(&NSString::from_str("内存（重启清空）"));
         cache.addItemWithTitle(&NSString::from_str("磁盘（保留登录态）"));
-        root.addSubview(&cache);
+        cache.setTag(TAG_FILL);
+        g.addSubview(&cache);
+        y += 36.0;
 
-        // 缓存容量滑块（物理内存百分比 1–80%）
-        root.addSubview(&label(mtm, "缓存容量", 20.0, 184.0));
+        card_label(mtm, &g, "缓存容量", y);
         let slider = NSSlider::new(mtm);
-        slider.setFrame(NSRect::new(NSPoint::new(170.0, 184.0), NSSize::new(170.0, 24.0)));
+        slider.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X, y + 2.0), NSSize::new(130.0, 24.0)));
         slider.setMinValue(1.0);
         slider.setMaxValue(80.0);
         slider.setContinuous(true);
         slider.setTarget(target);
         slider.setAction(Some(sel!(liteCacheSlider:)));
-        root.addSubview(&slider);
-        let slider_label = label(mtm, "", 350.0, 184.0);
-        root.addSubview(&slider_label);
+        slider.setTag(TAG_FLEX);
+        g.addSubview(&slider);
+        let slider_label = label(mtm, "", CARD_CTRL_X + 138.0, y + 4.0);
+        slider_label.setFrame(NSRect::new(
+            NSPoint::new(CARD_CTRL_X + 138.0, y + 4.0),
+            NSSize::new(72.0, 20.0),
+        ));
+        slider_label.setTag(TAG_RIGHT);
+        g.addSubview(&slider_label);
+        y += 34.0;
 
-        root.addSubview(&label(mtm, "下载目录", 20.0, 224.0));
+        card_label(mtm, &g, "下载目录", y);
         let download_dir = NSTextField::new(mtm);
-        download_dir.setFrame(NSRect::new(NSPoint::new(230.0, 220.0), NSSize::new(200.0, 24.0)));
-        root.addSubview(&download_dir);
+        download_dir.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X, y + 1.0), NSSize::new(130.0, 24.0)));
+        // 单行显示：路径过长时从左侧截断，只露出最右端的目录名；
+        // 点进输入框后可以移动光标/横向滚动查看左侧完整路径。
+        download_dir.setEditable(true);
+        download_dir.setSelectable(true);
+        if let Some(cell) = download_dir.cell() {
+            cell.setWraps(false);
+            cell.setUsesSingleLineMode(true);
+            cell.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingHead);
+        }
+        download_dir.setTag(TAG_FLEX);
+        g.addSubview(&download_dir);
+        let browse = NSButton::buttonWithTitle_target_action(
+            &NSString::from_str("浏览…"),
+            target,
+            Some(sel!(liteChooseDownloadDir:)),
+            mtm,
+        );
+        browse.setFrame(NSRect::new(
+            NSPoint::new(CARD_CTRL_X + 138.0, y),
+            NSSize::new(72.0, 26.0),
+        ));
+        browse.setTag(TAG_RIGHT);
+        g.addSubview(&browse);
+        y += 36.0;
 
-        // 每次下载前询问保存位置（与 Linux 版一致；默认勾选）
         let ask_dl = NSButton::checkboxWithTitle_target_action(
             &NSString::from_str("每次下载前询问保存位置"),
             None,
             None,
             mtm,
         );
-        ask_dl.setFrame(NSRect::new(NSPoint::new(20.0, 264.0), NSSize::new(240.0, 20.0)));
-        root.addSubview(&ask_dl);
+        ask_dl.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 20.0)));
+        ask_dl.setTag(TAG_WIDE);
+        g.addSubview(&ask_dl);
+        y += 30.0;
+        let h = y + 10.0;
+        g.setFrame(NSRect::new(NSPoint::new(CARD_X, outer), NSSize::new(CARD_W, h)));
+        form.addSubview(&g);
+        outer += h + 12.0;
 
-        // 浏览器标识：报给网站看的名字（见 lite-core ua 模块）。标题带当前能声明的版本号
-        root.addSubview(&label(mtm, "浏览器标识", 20.0, 304.0));
+        // ---- 浏览器标识 ----
+        let g = SettingsGroup::new(mtm);
+        card_header(mtm, &g, "浏览器标识");
+        y = 36.0;
+        card_label(mtm, &g, "报给网站的名称", y);
         let ua = NSPopUpButton::new(mtm);
-        ua.setFrame(NSRect::new(NSPoint::new(230.0, 300.0), NSSize::new(160.0, 26.0)));
+        ua.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X, y), NSSize::new(CARD_CTRL_W, 26.0)));
         for title in lite_core::ua::preset_titles_now(&installed_browsers()) {
             ua.addItemWithTitle(&NSString::from_str(&title));
         }
         ua.setTarget(target);
         ua.setAction(Some(sel!(liteUaPreset:)));
-        root.addSubview(&ua);
+        ua.setTag(TAG_FILL);
+        g.addSubview(&ua);
         let ua_custom = NSTextField::new(mtm);
-        ua_custom.setFrame(NSRect::new(NSPoint::new(396.0, 302.0), NSSize::new(44.0, 22.0)));
+        ua_custom.setFrame(NSRect::new(
+            NSPoint::new(CARD_CTRL_X + CARD_CTRL_W - 52.0, y + 2.0),
+            NSSize::new(52.0, 22.0),
+        ));
         ua_custom.setPlaceholderString(Some(&NSString::from_str("版本")));
         ua_custom.setHidden(true);
-        root.addSubview(&ua_custom);
+        ua_custom.setTag(TAG_RIGHT);
+        g.addSubview(&ua_custom);
+        y += 34.0;
 
-        root.addSubview(&label_wide(mtm, "浏览器标识对已打开的页面即时生效；缓存模式与容量重启后生效", 20.0, 344.0, 420.0));
+        card_label(mtm, &g, "兼容站点", y);
+        let ua_sites = NSTextField::new(mtm);
+        ua_sites.setFrame(NSRect::new(
+            NSPoint::new(CARD_CTRL_X, y + 1.0),
+            NSSize::new(CARD_CTRL_W, 24.0),
+        ));
+        ua_sites.setPlaceholderString(Some(&NSString::from_str("atcoder.jp（空格分隔）")));
+        ua_sites.setTag(TAG_FILL);
+        g.addSubview(&ua_sites);
+        y += 34.0;
 
-        // 广告过滤
-        root.addSubview(&label(mtm, "广告过滤", 20.0, 408.0));
+        let ua_note = label_wide(
+            mtm,
+            "兼容站点自动使用系统标识（解决 Cloudflare 验证）；其余站点按上方标识",
+            CARD_PAD,
+            y,
+            372.0,
+        );
+        ua_note.setTextColor(Some(&gray(0.48)));
+        // 说明允许换行（两行），窄宽度下也能读完整，不再截断后半句
+        if let Some(c) = ua_note.cell() { c.setWraps(true); }
+        ua_note.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 34.0)));
+        ua_note.setTag(TAG_WIDE);
+        g.addSubview(&ua_note);
+        y += 38.0;
+        let h = y + 10.0;
+        g.setFrame(NSRect::new(NSPoint::new(CARD_X, outer), NSSize::new(CARD_W, h)));
+        form.addSubview(&g);
+        outer += h + 12.0;
+
+        // ---- 广告过滤 ----
+        let g = SettingsGroup::new(mtm);
+        card_header(mtm, &g, "广告过滤");
+        y = 36.0;
         let adblock_enabled = NSButton::checkboxWithTitle_target_action(
             &NSString::from_str("启用广告过滤"),
             None,
             None,
             mtm,
         );
-        adblock_enabled.setFrame(NSRect::new(NSPoint::new(230.0, 408.0), NSSize::new(200.0, 20.0)));
-        root.addSubview(&adblock_enabled);
+        adblock_enabled.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 20.0)));
+        adblock_enabled.setTag(TAG_WIDE);
+        g.addSubview(&adblock_enabled);
+        y += 30.0;
 
-        root.addSubview(&label(mtm, "规则订阅", 20.0, 440.0));
+        let sub_label = label(mtm, "规则订阅", CARD_PAD, y + 4.0);
+        sub_label.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y + 4.0), NSSize::new(70.0, 20.0)));
+        g.addSubview(&sub_label);
         let adblock_subs = NSTextField::new(mtm);
-        adblock_subs.setFrame(NSRect::new(NSPoint::new(110.0, 436.0), NSSize::new(320.0, 24.0)));
-        root.addSubview(&adblock_subs);
+        adblock_subs.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X, y + 1.0), NSSize::new(CARD_CTRL_W, 24.0)));
+        adblock_subs.setTag(TAG_FILL);
+        g.addSubview(&adblock_subs);
+        y += 34.0;
 
         let adblock_rules = NSButton::buttonWithTitle_target_action(
             &NSString::from_str("编辑自定义规则…"),
@@ -271,60 +785,166 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
             Some(sel!(liteAdblockRules:)),
             mtm,
         );
-        adblock_rules.setFrame(NSRect::new(NSPoint::new(20.0, 468.0), NSSize::new(150.0, 28.0)));
-        root.addSubview(&adblock_rules);
-
+        adblock_rules.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(150.0, 28.0)));
+        g.addSubview(&adblock_rules);
         let adblock_update = NSButton::buttonWithTitle_target_action(
             &NSString::from_str("更新规则"),
             target,
             Some(sel!(liteAdblockUpdate:)),
             mtm,
         );
-        adblock_update.setFrame(NSRect::new(NSPoint::new(175.0, 468.0), NSSize::new(90.0, 28.0)));
-        root.addSubview(&adblock_update);
+        adblock_update.setFrame(NSRect::new(NSPoint::new(CARD_PAD + 158.0, y), NSSize::new(90.0, 28.0)));
+        g.addSubview(&adblock_update);
+        y += 34.0;
 
         let adblock_status = NSTextField::new(mtm);
-        adblock_status.setFrame(NSRect::new(NSPoint::new(20.0, 500.0), NSSize::new(420.0, 20.0)));
+        adblock_status.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 20.0)));
         adblock_status.setEditable(false);
         adblock_status.setBezeled(false);
         adblock_status.setDrawsBackground(false);
         adblock_status.setStringValue(&NSString::from_str(""));
-        root.addSubview(&adblock_status);
+        adblock_status.setTag(TAG_WIDE);
+        g.addSubview(&adblock_status);
+        y += 22.0;
 
-        root.addSubview(&label_wide(mtm, "规则更新后对新打开的标签生效", 20.0, 520.0, 420.0));
+        let adblock_note = label_wide(mtm, "规则更新后对新打开的标签生效", CARD_PAD, y, 372.0);
+        adblock_note.setTextColor(Some(&gray(0.48)));
+        adblock_note.setTag(TAG_WIDE);
+        g.addSubview(&adblock_note);
+        y += 22.0;
+        let h = y + 10.0;
+        g.setFrame(NSRect::new(NSPoint::new(CARD_X, outer), NSSize::new(CARD_W, h)));
+        form.addSubview(&g);
+        outer += h + 12.0;
 
-        // 后台标签休眠：30 分钟没看的标签释放页面进程，切回时重载
+        // ---- 隐私与性能 ----
+        let g = SettingsGroup::new(mtm);
+        card_header(mtm, &g, "隐私与性能");
+        y = 36.0;
         let tab_sleep = NSButton::checkboxWithTitle_target_action(
-            &NSString::from_str("后台标签休眠（长时间没看或内存紧张时释放内存，切回时重新加载）"),
+            &NSString::from_str("后台标签休眠（切回时重新加载）"),
             None,
             None,
             mtm,
         );
-        tab_sleep.setFrame(NSRect::new(NSPoint::new(20.0, 556.0), NSSize::new(400.0, 20.0)));
-        root.addSubview(&tab_sleep);
+        tab_sleep.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 20.0)));
+        tab_sleep.setTag(TAG_WIDE);
+        g.addSubview(&tab_sleep);
+        y += 22.0;
+        let sleep_note = label_wide(
+            mtm,
+            "长时间没看或内存紧张时释放页面内存；播放音视频的标签不会休眠",
+            CARD_PAD + 20.0,
+            y,
+            352.0,
+        );
+        sleep_note.setTextColor(Some(&gray(0.48)));
+        if let Some(c) = sleep_note.cell() { c.setWraps(true); }
+        sleep_note.setFrame(NSRect::new(NSPoint::new(CARD_PAD + 20.0, y), NSSize::new(352.0, 34.0)));
+        sleep_note.setTag(TAG_WIDE);
+        g.addSubview(&sleep_note);
+        y += 38.0;
 
+        let persist_cookies = NSButton::checkboxWithTitle_target_action(
+            &NSString::from_str("内存模式加密保存 Cookie（重启后保持登录）"),
+            None,
+            None,
+            mtm,
+        );
+        persist_cookies.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 20.0)));
+        persist_cookies.setTag(TAG_WIDE);
+        g.addSubview(&persist_cookies);
+        y += 30.0;
+
+        let history_enabled = NSButton::checkboxWithTitle_target_action(
+            &NSString::from_str("记录浏览历史（地址与标题加密存储，可随时清空）"),
+            None,
+            None,
+            mtm,
+        );
+        history_enabled.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 20.0)));
+        history_enabled.setTag(TAG_WIDE);
+        g.addSubview(&history_enabled);
+        y += 30.0;
+
+        card_label(mtm, &g, "清理白名单", y);
+        let whitelist = NSTextField::new(mtm);
+        whitelist.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X, y + 1.0), NSSize::new(CARD_CTRL_W, 24.0)));
+        whitelist.setPlaceholderString(Some(&NSString::from_str("example.com *.163.com（空格分隔）")));
+        whitelist.setTag(TAG_FILL);
+        g.addSubview(&whitelist);
+        y += 32.0;
+        let wl_note = label_wide(
+            mtm,
+            "清空历史 / 清除 Cookie 与缓存时保留这些域名；*. 开头包含所有子域名",
+            CARD_PAD,
+            y,
+            372.0,
+        );
+        wl_note.setTextColor(Some(&gray(0.48)));
+        if let Some(c) = wl_note.cell() { c.setWraps(true); }
+        wl_note.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 34.0)));
+        wl_note.setTag(TAG_WIDE);
+        g.addSubview(&wl_note);
+        y += 38.0;
+        let h = y + 10.0;
+        g.setFrame(NSRect::new(NSPoint::new(CARD_X, outer), NSSize::new(CARD_W, h)));
+        form.addSubview(&g);
+        outer += h + 4.0;
+
+        form.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, outer)));
+
+        let scroll = NSScrollView::initWithFrame(
+            NSScrollView::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 700.0 - FOOTER_H)),
+        );
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
+        scroll.setAutomaticallyAdjustsContentInsets(false);
+        scroll.setBorderType(objc2_app_kit::NSBorderType::NoBorder);
+        scroll.setDrawsBackground(true);
+        scroll.setBackgroundColor(&NSColor::whiteColor());
+        scroll.setDocumentView(Some(&form));
+
+        // 固定底栏：不随表单滚动，按钮靠右
+        let footer = SettingsFooter::new(mtm);
+        footer.setFrame(NSRect::new(
+            NSPoint::new(0.0, 700.0 - FOOTER_H),
+            NSSize::new(440.0, FOOTER_H),
+        ));
         let save = NSButton::buttonWithTitle_target_action(
             &NSString::from_str("保存"),
             target,
             Some(sel!(liteSaveSettings:)),
             mtm,
         );
-        save.setFrame(NSRect::new(NSPoint::new(20.0, 584.0), NSSize::new(80.0, 30.0)));
+        save.setFrame(NSRect::new(NSPoint::new(440.0 - 20.0 - 80.0, 11.0), NSSize::new(80.0, 30.0)));
         save.setKeyEquivalent(&NSString::from_str("\r"));
-        root.addSubview(&save);
-
+        footer.addSubview(&save);
         let cancel = NSButton::buttonWithTitle_target_action(
             &NSString::from_str("取消"),
             target,
             Some(sel!(liteCancelSettings:)),
             mtm,
         );
-        cancel.setFrame(NSRect::new(NSPoint::new(110.0, 584.0), NSSize::new(80.0, 30.0)));
-        root.addSubview(&cancel);
+        cancel.setFrame(NSRect::new(
+            NSPoint::new(440.0 - 20.0 - 80.0 - 8.0 - 80.0, 11.0),
+            NSSize::new(80.0, 30.0),
+        ));
+        cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+        footer.addSubview(&cancel);
+
+        root.addSubview(&scroll);
+        root.addSubview(&footer);
+        root.layout_children();
 
         SettingsWindow {
-            root,
+            root: root.into_super(),
             auto_switch,
+            new_tab_links,
+            bookmark_bar,
+            bookmark_auto_hide,
+            whitelist,
             engine,
             homepage,
             cache,
@@ -334,10 +954,14 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
             ask_dl,
             adblock_enabled,
             tab_sleep,
+            persist_cookies,
+            history_enabled,
             adblock_status,
             adblock_subs,
             ua,
             ua_custom,
+            ua_sites,
+            scroll,
         }
     }
 }
@@ -355,6 +979,16 @@ pub fn save_and_close() {
         let ask_dl = sw.ask_dl.state() == 1;
         let adblock_enabled = sw.adblock_enabled.state() == 1;
         let tab_sleep = sw.tab_sleep.state() == 1;
+        let persist_cookies = sw.persist_cookies.state() == 1;
+        let history_enabled = sw.history_enabled.state() == 1;
+        let new_tab_links = sw.new_tab_links.state() == 1;
+        let bookmark_bar = sw.bookmark_bar.state() == 1;
+        let ua_sites = sw.ua_sites.stringValue().to_string();
+        let ua_sites = ua_sites
+            .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
         let ua_index = sw.ua.indexOfSelectedItem();
         let ua_custom = sw
             .ua_custom
@@ -382,6 +1016,17 @@ pub fn save_and_close() {
                 p.ask_download_path = ask_dl;
                 p.adblock_enabled = adblock_enabled;
                 p.tab_sleep_enabled = tab_sleep;
+                p.persist_cookies = persist_cookies;
+                p.history_enabled = history_enabled;
+                p.new_tab_links = new_tab_links;
+                p.bookmark_bar_auto_hide = sw.bookmark_auto_hide.state() == 1;
+                p.clear_whitelist = sw
+                    .whitelist
+                    .stringValue()
+                    .to_string()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 let subs = sw.adblock_subs.stringValue().to_string();
                 let subs = subs.split_whitespace().collect::<Vec<_>>().join(" ");
                 if !subs.is_empty() {
@@ -393,10 +1038,21 @@ pub fn save_and_close() {
                 if let (Preset::Custom(_), Some(n)) = (preset, ua_custom) {
                     p.ua_custom_major = n;
                 }
+                p.ua_system_sites = ua_sites.clone();
                 p.save();
             }
             // 浏览器标识对已开标签即时生效（后续请求用新标识，不重载页面）
             sh.apply_user_agent_all();
+            sh.set_history_enabled(history_enabled);
+            // 收藏栏开关即时生效（展开/收起并触发布局）
+            sh.set_bookmark_bar_visible(bookmark_bar);
+            // Cookie 持久化开关：关掉就删除磁盘备份；打开就立即把当前 Cookie 落盘
+            if persist_cookies {
+                crate::cookies::start(&sh.data_store);
+                crate::cookies::flush_blocking(&sh.data_store);
+            } else {
+                crate::cookies::clear_persisted();
+            }
         });
     });
     crate::drawer::hide_settings();
@@ -410,6 +1066,10 @@ pub fn close() {
 
 /// 刷新设置窗口里的广告过滤状态（设置窗口没开着时无操作；由 0.3 秒轮询调用）
 pub fn refresh_adblock_status() {
+    // 设置抽屉关着就不刷（0.3s 轮询里被调用，别给不可见 UI 做功）
+    if with_shell(|sh| sh.settings_drawer.isHidden()).unwrap_or(true) {
+        return;
+    }
     SETTINGS.with(|s| {
         let slot = s.borrow();
         let Some(sw) = slot.as_ref() else { return };
@@ -426,8 +1086,9 @@ pub fn refresh_adblock_status() {
         } else {
             "未加载".to_string()
         };
-        sw.adblock_status
-            .setStringValue(&NSString::from_str(&text));
+        if sw.adblock_status.stringValue().to_string() != text {
+            sw.adblock_status.setStringValue(&NSString::from_str(&text));
+        }
     });
 }
 

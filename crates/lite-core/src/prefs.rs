@@ -37,6 +37,24 @@ pub struct Prefs {
     pub adblock_subscriptions: String,
     /// 显示横向收藏栏（隐藏不删数据）
     pub bookmark_bar_visible: bool,
+    /// 内存缓存模式下也把 Cookie 加密保存到磁盘（重启后保持登录）
+    pub persist_cookies: bool,
+    /// 记录浏览历史（地址与标题加密存 SQLite）
+    pub history_enabled: bool,
+    /// 点击收藏/地址栏回车时在新标签页打开（保留当前页面）
+    pub new_tab_links: bool,
+    /// 使用系统 WebView 标识的兼容站点（空格/逗号分隔）
+    pub ua_system_sites: String,
+    /// 各抽屉宽度（每个抽屉独立，最小宽度在壳里限制）
+    /// 收藏栏自动隐藏（悬停展开、离开收起）；关闭则常显并占据布局空间
+    pub bookmark_bar_auto_hide: bool,
+    /// 清理白名单（域名，空格分隔；*. 开头含子域名）
+    pub clear_whitelist: String,
+    pub drawer_downloads_w: i32,
+    pub drawer_bookmarks_w: i32,
+    pub drawer_history_w: i32,
+    pub drawer_settings_w: i32,
+    pub drawer_stats_w: i32,
 }
 
 impl Default for Prefs {
@@ -57,6 +75,17 @@ impl Default for Prefs {
             tab_sleep_enabled: true,
             adblock_subscriptions: crate::adblock::DEFAULT_SUBSCRIPTIONS.to_string(),
             bookmark_bar_visible: true,
+            persist_cookies: true,
+            history_enabled: true,
+            new_tab_links: false,
+            ua_system_sites: crate::ua::DEFAULT_SYSTEM_UA_SITES.to_string(),
+            bookmark_bar_auto_hide: true,
+            clear_whitelist: String::new(),
+            drawer_downloads_w: 440,
+            drawer_bookmarks_w: 440,
+            drawer_history_w: 440,
+            drawer_settings_w: 440,
+            drawer_stats_w: 440,
         }
     }
 }
@@ -132,6 +161,49 @@ impl Prefs {
                     "bookmark_bar_visible" => {
                         p.bookmark_bar_visible = v.trim() != "false"
                     }
+                    "persist_cookies" => {
+                        p.persist_cookies = v.trim() != "false"
+                    }
+                    "history_enabled" => {
+                        p.history_enabled = v.trim() != "false"
+                    }
+                    "new_tab_links" => {
+                        p.new_tab_links = v.trim() == "true"
+                    }
+                    "ua_system_sites" => {
+                        p.ua_system_sites = v.trim().to_string()
+                    }
+                    "clear_whitelist" => {
+                        p.clear_whitelist = v.trim().to_string()
+                    }
+                    "bookmark_bar_auto_hide" => {
+                        p.bookmark_bar_auto_hide = v.trim() == "true"
+                    }
+                    "drawer_downloads_w" => {
+                        if let Ok(n) = v.trim().parse::<i32>() {
+                            if (280..=5000).contains(&n) { p.drawer_downloads_w = n; }
+                        }
+                    }
+                    "drawer_bookmarks_w" => {
+                        if let Ok(n) = v.trim().parse::<i32>() {
+                            if (280..=5000).contains(&n) { p.drawer_bookmarks_w = n; }
+                        }
+                    }
+                    "drawer_history_w" => {
+                        if let Ok(n) = v.trim().parse::<i32>() {
+                            if (280..=5000).contains(&n) { p.drawer_history_w = n; }
+                        }
+                    }
+                    "drawer_settings_w" => {
+                        if let Ok(n) = v.trim().parse::<i32>() {
+                            if (280..=5000).contains(&n) { p.drawer_settings_w = n; }
+                        }
+                    }
+                    "drawer_stats_w" => {
+                        if let Ok(n) = v.trim().parse::<i32>() {
+                            if (280..=5000).contains(&n) { p.drawer_stats_w = n; }
+                        }
+                    }
                     "ua_custom_major" => {
                         if let Ok(n) = v.trim().parse::<u32>() {
                             // 版本号至少为 1；上限只防手滑多敲几位
@@ -153,12 +225,15 @@ impl Prefs {
 
     pub fn save(&self) {
         let plain = format!(
-            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\n",
+            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\npersist_cookies={}\nhistory_enabled={}\nnew_tab_links={}\nua_system_sites={}\nclear_whitelist={}\nbookmark_bar_auto_hide={}\ndrawer_downloads_w={}\ndrawer_bookmarks_w={}\ndrawer_history_w={}\ndrawer_settings_w={}\ndrawer_stats_w={}\n",
             self.auto_switch_new_tab, self.search_engine, self.homepage,
             self.tab_min_width, self.tab_max_width, self.cache_backend, self.cache_quota_mb,
             self.ask_download_path, self.download_dir, self.ua_preset, self.ua_custom_major,
             self.adblock_enabled, self.tab_sleep_enabled, self.adblock_subscriptions,
-            self.bookmark_bar_visible
+            self.bookmark_bar_visible, self.persist_cookies, self.history_enabled,
+            self.new_tab_links, self.ua_system_sites, self.clear_whitelist, self.bookmark_bar_auto_hide,
+            self.drawer_downloads_w, self.drawer_bookmarks_w, self.drawer_history_w,
+            self.drawer_settings_w, self.drawer_stats_w
         );
         let enc = format!("LSET1:{}", crate::crypto::encrypt_ini(&plain));
         let _ = std::fs::write(Prefs::path(), enc);
@@ -184,11 +259,27 @@ mod tests {
         p.homepage = "https://example.org/".into();
         p.cache_backend = "disk".into();
         p.bookmark_bar_visible = false;
+        p.new_tab_links = true;
+        p.ua_system_sites = "atcoder.jp example.com".into();
+        p.bookmark_bar_auto_hide = false;
+        p.drawer_downloads_w = 520;
+        p.drawer_bookmarks_w = 360;
+        p.drawer_history_w = 610;
+        p.drawer_settings_w = 440;
+        p.drawer_stats_w = 480;
         p.save();
         let q = Prefs::load();
         assert_eq!(q.homepage, "https://example.org/");
         assert_eq!(q.cache_backend, "disk");
         assert!(!q.bookmark_bar_visible);
+        assert!(q.new_tab_links);
+        assert_eq!(q.ua_system_sites, "atcoder.jp example.com");
+        assert!(!q.bookmark_bar_auto_hide);
+        assert_eq!(q.drawer_downloads_w, 520);
+        assert_eq!(q.drawer_bookmarks_w, 360);
+        assert_eq!(q.drawer_history_w, 610);
+        assert_eq!(q.drawer_settings_w, 440);
+        assert_eq!(q.drawer_stats_w, 480);
     }
 
     #[test]

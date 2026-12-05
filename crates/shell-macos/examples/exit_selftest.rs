@@ -33,10 +33,16 @@ mod delegates;
 mod download_panel;
 #[path = "../src/downloads.rs"]
 mod downloads;
+#[path = "../src/cookies.rs"]
+mod cookies;
+#[path = "../src/history_panel.rs"]
+mod history_panel;
 #[path = "../src/hover.rs"]
 mod hover;
 #[path = "../src/settings.rs"]
 mod settings;
+#[path = "../src/favicon.rs"]
+mod favicon;
 #[path = "../src/shell.rs"]
 mod shell;
 #[path = "../src/stats.rs"]

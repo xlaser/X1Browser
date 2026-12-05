@@ -493,7 +493,8 @@ fn switch_tab(tab: usize) {
     });
 }
 
-fn update_layout() {
+/// 只同步列表宽高（拖拽调宽时用；不重新采样进程数据）
+pub fn update_layout() {
     WINDOW.with(|w| {
         if let Some(sw) = w.borrow().as_ref() {
             let h = (row_count() as f64 * ROW_H + 20.0).max(sw.scroll.bounds().size.height);

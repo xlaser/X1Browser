@@ -1,4 +1,4 @@
-//! 广告过滤：规则订阅缓存、后台下载/转换、主线程编译 WKContentRuleList 并挂到新标签。
+//! 广告过滤：规则订阅缓存、后台下载/转换、主线程编译 WKContentRuleList，并同步到新建/刷新页面。
 //!
 //! 规则转换（ABP → 内容拦截器 JSON）在后台线程做（纯 Rust）；`WKContentRuleList`
 //! 的编译与挂载在主线程（这些类型是 MainThreadOnly，实测编译回调也在主线程）。
@@ -11,7 +11,7 @@ use objc2::MainThreadMarker;
 use objc2_foundation::{
     NSBundle, NSData, NSError, NSString, NSURL, NSURLRequest, NSURLResponse, NSURLSession,
 };
-use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKWebViewConfiguration};
+use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKWebView, WKWebViewConfiguration};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +20,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// 每个规则列表最多 2 万条（Safari 对单个列表有大小限制；实测全量约 15 万条
 /// 按此拆分后 8 块都能编译，总共约 3 秒）
+/// 规则转换/缓存格式版本：转换逻辑变化时递增，旧缓存自动失效重建
+const CACHE_VERSION: &str = "v2";
 const CHUNK: usize = 20_000;
 
 enum Outcome {
@@ -40,6 +42,15 @@ struct CompileJob {
     updated: u64,
 }
 
+/// 启动时先查系统已经编译过的列表；只有缺失时才退回 CompileJob。
+struct LookupJob {
+    remaining: usize,
+    lists: Vec<Option<Retained<WKContentRuleList>>>,
+    chunks: Vec<String>,
+    count: usize,
+    updated: u64,
+}
+
 struct State {
     lists: Vec<Retained<WKContentRuleList>>,
     count: usize,
@@ -56,6 +67,8 @@ thread_local! {
     }) };
     /// 正在进行的多块编译任务
     static JOB: RefCell<Option<CompileJob>> = const { RefCell::new(None) };
+    /// 启动时查询系统已编译列表的任务
+    static LOOKUP: RefCell<Option<LookupJob>> = const { RefCell::new(None) };
     /// 后台任务结果（线程间交接）
     static PENDING: Arc<Mutex<Option<Outcome>>> = Arc::new(Mutex::new(None));
 }
@@ -65,6 +78,28 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 
 fn enabled() -> bool {
     with_shell(|sh| sh.prefs.borrow().adblock_enabled).unwrap_or(true)
+}
+
+/// 启动规则仍在转换/编译，且没有旧规则可用：此时加载页面会漏过广告请求。
+/// 有旧规则时更新不阻塞新页面，继续使用旧规则，更新完成后刷新即可切换。
+fn load_pending() -> bool {
+    if !enabled() {
+        return false;
+    }
+    let empty = STATE.with(|s| s.borrow().lists.is_empty());
+    let compiling = JOB.with(|j| j.borrow().is_some())
+        || LOOKUP.with(|j| j.borrow().is_some());
+    empty && (compiling || RUNNING.load(Ordering::SeqCst))
+}
+
+/// 只有网络页面需要等广告规则；about:blank、起始页和 data: 不应被无故延迟。
+pub fn should_defer(url: &str) -> bool {
+    let network = url
+        .split_once(':')
+        .is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        });
+    network && load_pending()
 }
 
 fn now_secs() -> u64 {
@@ -112,24 +147,33 @@ fn bundled_texts() -> Option<Vec<String>> {
     None
 }
 
-/// 启动：有缓存直接编译；没有就用内置规则后台转换
+/// 启动：有 JSON 缓存先查系统编译列表，缺失才编译；没有缓存就用内置规则后台转换
 pub fn init() {
     if !enabled() {
         return;
     }
+    let ready = STATE.with(|s| !s.borrow().lists.is_empty());
+    let compiling = JOB.with(|j| j.borrow().is_some())
+        || LOOKUP.with(|j| j.borrow().is_some());
+    if ready || compiling || RUNNING.load(Ordering::SeqCst) {
+        return;
+    }
     match read_cache() {
         Some((chunks, count, updated)) => {
-            compile_chunks(chunks, count, updated);
+            lookup_or_compile_chunks(chunks, count, updated);
         }
         None => spawn_conversion(),
     }
 }
 
-/// 读分块缓存（meta.txt：count / updated / chunks，规则在 rules-<i>.json）
+/// 读分块缓存（meta.txt：version / count / updated / chunks，规则在 rules-<i>.json）
 fn read_cache() -> Option<(Vec<String>, usize, u64)> {
     let dir = config_dir();
     let meta = std::fs::read_to_string(dir.join("meta.txt")).ok()?;
     let mut lines = meta.lines();
+    if lines.next()?.trim() != CACHE_VERSION {
+        return None; // 旧版本转换结果，丢弃重建
+    }
     let count: usize = lines.next()?.trim().parse().ok()?;
     let updated: u64 = lines.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
     let chunks_n: usize = lines.next()?.trim().parse().ok()?;
@@ -159,8 +203,80 @@ fn write_cache(chunks: &[String], count: usize, updated: u64) {
     }
     let _ = std::fs::write(
         dir.join("meta.txt"),
-        format!("{count}\n{updated}\n{}\n", chunks.len()),
+        format!("{CACHE_VERSION}\n{count}\n{updated}\n{}\n", chunks.len()),
     );
+}
+
+/// 启动优先读取系统持久化的编译结果。标识符由规则内容哈希决定，更新后自然不会命中旧列表。
+fn lookup_or_compile_chunks(chunks: Vec<String>, count: usize, updated: u64) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(store) = (unsafe { WKContentRuleListStore::defaultStore(mtm) }) else {
+        return;
+    };
+    let n = chunks.len();
+    if n == 0 {
+        return;
+    }
+    LOOKUP.with(|job| {
+        *job.borrow_mut() = Some(LookupJob {
+            remaining: n,
+            lists: vec![None; n],
+            chunks,
+            count,
+            updated,
+        });
+    });
+    for idx in 0..n {
+        let json = LOOKUP.with(|job| job.borrow().as_ref().unwrap().chunks[idx].clone());
+        let identifier = format!("lite-adblock-{:016x}-{idx}", fnv(&json));
+        let id_ns = NSString::from_str(&identifier);
+        let block = block2::RcBlock::new(move |list: *mut WKContentRuleList, _err: *mut NSError| {
+            let retained = if list.is_null() {
+                None
+            } else {
+                unsafe { Retained::retain(list) }
+            };
+            let finished = LOOKUP.with(|job| {
+                let mut guard = job.borrow_mut();
+                let Some(job) = guard.as_mut() else {
+                    return None;
+                };
+                job.lists[idx] = retained;
+                job.remaining -= 1;
+                if job.remaining == 0 {
+                    guard.take()
+                } else {
+                    None
+                }
+            });
+            if let Some(job) = finished {
+                let complete = job.lists.iter().all(|list| list.is_some());
+                let lists: Vec<Retained<WKContentRuleList>> =
+                    job.lists.iter().flatten().cloned().collect();
+                if complete && lists.len() == n {
+                    STATE.with(|s| {
+                        let mut s = s.borrow_mut();
+                        s.lists = lists;
+                        s.count = job.count;
+                        s.updated = Some(job.updated);
+                        s.error = None;
+                    });
+                    with_shell(|sh| sh.load_deferred_tabs());
+                } else {
+                    // 任一块没有系统编译缓存（首次使用或更新后），退回完整编译
+                    compile_chunks(job.chunks, job.count, job.updated);
+                }
+            }
+        });
+        unsafe {
+            store.lookUpContentRuleListForIdentifier_completionHandler(
+                Some(&*id_ns),
+                Some(&*block),
+            );
+        }
+    }
 }
 
 /// 逐块编译（编译回调在主线程），全部成功后才替换生效的规则
@@ -238,6 +354,8 @@ fn compile_chunks(chunks: Vec<String>, count: usize, updated: u64) {
                 } else {
                     STATE.with(|s| s.borrow_mut().error = job.error.clone());
                 }
+                // 首个页面可能一直在等这批规则；成功时装上规则再加载，失败也不能卡住页面
+                with_shell(|sh| sh.load_deferred_tabs());
             }
         });
         unsafe {
@@ -295,10 +413,11 @@ pub fn poll() {
             updated,
         } => {
             write_cache(&chunks, count, updated);
-            compile_chunks(chunks, count, updated);
+            lookup_or_compile_chunks(chunks, count, updated);
         }
         Outcome::Failed(msg) => {
             STATE.with(|s| s.borrow_mut().error = Some(msg));
+            with_shell(|sh| sh.load_deferred_tabs());
         }
     }
 }
@@ -312,16 +431,25 @@ fn fnv(s: &str) -> u64 {
     h
 }
 
-/// 新建标签时挂规则（必须在创建 webview 之前调用）
+/// 同步当前规则到配置：先移旧列表再按开关安装；创建 WebView 前或刷新前都可调用
 pub fn apply_to(config: &WKWebViewConfiguration) {
+    let controller = unsafe { config.userContentController() };
+    // 配置也可能来自一个已有页面：先清掉旧列表，否则更新/关闭过滤后旧规则仍在
+    unsafe { controller.removeAllContentRuleLists() };
     if !enabled() {
         return;
     }
     STATE.with(|s| {
         for list in &s.borrow().lists {
-            unsafe { config.userContentController().addContentRuleList(list) };
+            unsafe { controller.addContentRuleList(list) };
         }
     });
+}
+
+/// 给已经创建的 WebView 同步当前规则；新建、暂缓后首次加载、刷新共用这一条路径。
+pub fn apply_to_webview(webview: &WKWebView) {
+    let config = unsafe { webview.configuration() };
+    apply_to(&config);
 }
 
 /// 设置里的「更新规则」：后台下载订阅 → 合并自定义规则 → 转换 → 主线程编译

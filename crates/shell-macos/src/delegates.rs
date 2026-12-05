@@ -47,11 +47,26 @@ define_class! {
             });
         }
 
+        /// 主框架提交：立即同步地址栏（点击收藏、重定向都不会再停在旧地址）
+        #[unsafe(method(webView:didCommitNavigation:))]
+        unsafe fn did_commit(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            with_shell(|sh| {
+                sh.sync_url_now(web_view);
+                if let Some(t) = sh.tab_for_webview(web_view) {
+                    crate::favicon::reset(&t);
+                    sh.tabbar.setNeedsDisplay(true);
+                }
+            });
+        }
+
         #[unsafe(method(webView:didFinishNavigation:))]
         unsafe fn did_finish(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
             with_shell(|sh| {
                 if let Some(t) = sh.tab_for_webview(web_view) {
                     t.loading.set(false);
+                    // 导航完成：记录到加密历史（内部页/重复访问由 History 自己过滤）
+                    sh.record_visit(web_view);
+                    crate::favicon::load(&t, web_view);
                 }
             });
         }
@@ -106,10 +121,49 @@ define_class! {
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         unsafe fn decide_action(
             &self,
-            _web_view: &WKWebView,
+            web_view: &WKWebView,
             action: &WKNavigationAction,
             decision_handler: &DynBlock<dyn Fn(WKNavigationActionPolicy)>,
         ) {
+            // 主框架导航：按目标站点切换浏览器标识（兼容站点用系统 UA）
+            let mut defer_for_rules = false;
+            if action.targetFrame().is_some_and(|f| f.isMainFrame()) {
+                let url = action
+                    .request()
+                    .URL()
+                    .and_then(|u| u.absoluteString())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                if !url.is_empty() {
+                    with_shell(|sh| {
+                        sh.apply_ua_for_navigation(web_view, &url);
+                        if !action.shouldPerformDownload() {
+                            crate::adblock::init();
+                            if crate::adblock::should_defer(&url) {
+                                if let Some(t) = sh.tab_for_webview(web_view) {
+                                    *t.deferred_url.borrow_mut() = Some(url.clone());
+                                    *t.pending_url.borrow_mut() = Some(url.clone());
+                                    *t.url.borrow_mut() = url.clone();
+                                    t.loading.set(false);
+                                    defer_for_rules = true;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            if defer_for_rules {
+                // WebKit 自己发起的 window.open/页面跳转同样等规则；就绪后由壳重新导航
+                decision_handler.call((WKNavigationActionPolicy::Cancel,));
+                return;
+            }
+            // 规则可能是在这个 WebView 创建之后才加载完成的（典型：启动页是 about:blank）。
+            // 每次主框架页面导航前都同步一次，普通导航与刷新走同一条路径。
+            if action.targetFrame().is_some_and(|f| f.isMainFrame())
+                && !action.shouldPerformDownload()
+            {
+                crate::adblock::apply_to_webview(web_view);
+            }
             let policy = if action.shouldPerformDownload() {
                 WKNavigationActionPolicy::Download
             } else {

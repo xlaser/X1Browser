@@ -22,10 +22,16 @@ mod delegates;
 mod download_panel;
 #[path = "../src/downloads.rs"]
 mod downloads;
+#[path = "../src/cookies.rs"]
+mod cookies;
+#[path = "../src/history_panel.rs"]
+mod history_panel;
 #[path = "../src/hover.rs"]
 mod hover;
 #[path = "../src/settings.rs"]
 mod settings;
+#[path = "../src/favicon.rs"]
+mod favicon;
 #[path = "../src/shell.rs"]
 mod shell;
 #[path = "../src/stats.rs"]
@@ -102,8 +108,8 @@ fn main() {
             .unwrap();
         tab0.last_active.set(old);
 
-        // 1) 后台老标签被休眠
-        let slept = wait_until(&sh, 3.0, || tab0.suspended.get());
+        // 1) 后台老标签被休眠（休眠检查已降频为 5s 一次，超时给足）
+        let slept = wait_until(&sh, 7.0, || tab0.suspended.get());
         all_ok &= expect(slept, "后台老标签被休眠");
         all_ok &= expect(tab0.webview().is_none(), "休眠后 webview 已释放");
         all_ok &= expect(!tab0.title.borrow().is_empty() || true, "标题/地址保留（可恢复）");

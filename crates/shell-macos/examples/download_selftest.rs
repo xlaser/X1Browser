@@ -3,7 +3,7 @@
 //!   cargo run -p shell-macos --example download_selftest
 //!
 //! 覆盖：单文件完成、并发、取消后继续、中断后继续、没有续传数据时不能继续、
-//! `<a download>` 链接、下载目录不可写。
+//! `<a download>` 链接、下载目录不可写、下载列表按可视宽度排版（常驻滚动条不盖住卡片）。
 //!
 //! 每个场景都用真文件逐字节比对；进度轮询由自检自己驱动（`Shell::build` 没装
 //! app delegate，`litePoll:` 定时器不会起，这里直接调 `poll_current`）。
@@ -22,10 +22,16 @@ mod delegates;
 mod download_panel;
 #[path = "../src/downloads.rs"]
 mod downloads;
+#[path = "../src/cookies.rs"]
+mod cookies;
+#[path = "../src/history_panel.rs"]
+mod history_panel;
 #[path = "../src/hover.rs"]
 mod hover;
 #[path = "../src/settings.rs"]
 mod settings;
+#[path = "../src/favicon.rs"]
+mod favicon;
 #[path = "../src/shell.rs"]
 mod shell;
 #[path = "../src/stats.rs"]
@@ -37,7 +43,7 @@ use lite_core::download::State;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSApplicationActivationPolicy, NSApplicationDelegate};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSApplicationDelegate, NSScrollView};
 use objc2_foundation::NSString;
 use shell::Shell;
 use std::io::{BufRead, BufReader, Write};
@@ -302,6 +308,19 @@ fn same_file(a: &Path, b: &Path) -> bool {
 fn expect(ok: bool, what: &str) -> bool {
     println!("{} {what}", if ok { "✓" } else { "❌" });
     ok
+}
+
+/// (滚动视图宽, 可视区宽, 文档视图宽)
+unsafe fn widths(scroll: &NSScrollView) -> (f64, f64, f64) {
+    let doc = scroll
+        .documentView()
+        .map(|d| d.bounds().size.width)
+        .unwrap_or(0.0);
+    (
+        scroll.bounds().size.width,
+        drawer::visible_size(scroll).width,
+        doc,
+    )
 }
 
 define_class! {
@@ -600,6 +619,36 @@ fn main() {
             println!("  当前下载目录（prefs）：{}", sh.prefs.borrow().download_dir);
         }
         with_shell_prefs(&sh, |p| p.download_dir = dl.to_string_lossy().to_string());
+
+        // ---- 9. 下载抽屉挂在公共容器上：列表按可视宽度排版 ----
+        // 常驻滚动条会从右侧占掉一条，列表不能按滚动视图的外框排，否则卡片右缘被盖住
+        sh.show_drawer(drawer::Drawer::Downloads);
+        match drawer::debug_find_scroll(&sh.download_drawer) {
+            Some(scroll) => {
+                let doc_h = scroll
+                    .documentView()
+                    .map(|d| d.bounds().size.height)
+                    .unwrap_or(0.0);
+                let clip_h = drawer::visible_size(&scroll).height;
+                all_ok &= expect(doc_h > clip_h, "下载记录够多，列表比可视区高（滚动条会显示）");
+                for legacy in [false, true] {
+                    drawer::debug_set_scroller_style(&scroll, legacy);
+                    sh.set_drawer_width_live(drawer::Drawer::Downloads, 520.0);
+                    let (sw, cw, dw) = widths(&scroll);
+                    let style = if legacy { "常驻" } else { "overlay" };
+                    if legacy {
+                        all_ok &= expect(sw - cw >= 10.0, "常驻滚动条确实占掉右侧空间");
+                    }
+                    all_ok &= expect(
+                        (dw - cw).abs() < 0.5,
+                        &format!("{style}滚动条下列表宽度 = 可视宽度（滚动视图 {sw} / 可视 {cw} / 列表 {dw}）"),
+                    );
+                }
+                drawer::debug_set_scroller_style(&scroll, false);
+                sh.set_drawer_width_live(drawer::Drawer::Downloads, 440.0);
+            }
+            None => all_ok &= expect(false, "下载抽屉里应有滚动视图"),
+        }
 
         println!();
         if all_ok {

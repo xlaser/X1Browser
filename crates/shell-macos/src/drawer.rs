@@ -1,21 +1,38 @@
 //! 右侧抽屉的通用容器：顶部标题栏（标题 / 图钉 / 关闭 / 可选的「全部清除」），
-//! 下方放内容视图。设置、状态、下载三个面板共用这一套外观与交互。
+//! 下方放内容视图。收藏、历史、设置、状态、下载五个抽屉共用这一套外观与交互。
 //!
 //! 图钉是全局的：任一抽屉固定时，页面内容区让出右侧空间（由 `Shell::apply_layout`）。
 
 use crate::shell::with_shell;
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, NSObjectProtocol};
-use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{class, define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSStringDrawing,
+    NSCursor, NSBezierPath, NSColor, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
+    NSScrollView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSStringDrawing,
 };
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 use std::cell::{Cell, RefCell};
 
 pub const DRAWER_W: f64 = 440.0;
 pub const HEADER_H: f64 = 44.0;
+/// 抽屉左侧外侧的拖拽区宽度（1px 边线画在拖拽条最右端，正好贴着抽屉边界）
+pub const RESIZE_EDGE: f64 = 8.0;
+
+/// 统一设置调宽光标（系统标记为 deprecated，但仍是 AppKit 的左右调整光标）
+#[allow(deprecated)]
+pub fn set_resize_cursor() {
+    NSCursor::resizeLeftRightCursor().set();
+}
+
+thread_local! {
+    /// 正在拖拽调宽（光标被夹到最小/最大宽度后可能已离开拖拽条）
+    static RESIZING: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn resizing() -> bool {
+    RESIZING.with(|r| r.get())
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum HeaderHit {
@@ -277,6 +294,15 @@ define_class! {
                 self.ivars().hover.set(hit);
                 self.setNeedsDisplay(true);
             }
+            // 空白区域由抽屉自己接管光标；命中子视图时交给子视图
+            let wp = self.convertPoint_toView(p, None);
+            let self_hit = self
+                .hitTest(wp)
+                .map(|v| std::ptr::eq(Retained::as_ptr(&v) as *const NSView, self as *const DrawerShell as *const NSView))
+                .unwrap_or(false);
+            if self_hit {
+                crate::shell::set_cursor_after_event(hit.is_some());
+            }
         }
 
         #[unsafe(method(mouseExited:))]
@@ -328,6 +354,12 @@ impl DrawerShell {
         }
     }
 
+    /// 标题栏右侧带「全部清除」（下载抽屉用）
+    pub fn set_show_clear(&self, show: bool) {
+        self.ivars().show_clear.set(show);
+        self.setNeedsDisplay(true);
+    }
+
     /// 设置内容视图（放在标题栏下方，铺满剩余区域）
     pub fn set_content(&self, view: &NSView) {
         let b = self.bounds();
@@ -361,17 +393,161 @@ pub fn hide(shell: &DrawerShell) {
     with_shell(|sh| sh.apply_layout());
 }
 
+pub struct ResizeHandleIvars {
+    hover: Cell<bool>,
+    drag: Cell<Option<(f64, f64, Drawer)>>,
+}
+
+define_class! {
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ResizeHandleIvars]
+    pub struct DrawerResizeHandle;
+
+    impl DrawerResizeHandle {
+        #[unsafe(method(isFlipped))]
+        unsafe fn is_flipped(&self) -> Bool {
+            Bool::YES
+        }
+
+        /// 拖拽条自己处理鼠标，不参与窗口拖动
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        unsafe fn mouse_down_can_move_window(&self) -> Bool {
+            Bool::NO
+        }
+
+        #[unsafe(method(drawRect:))]
+        unsafe fn draw_rect(&self, _dirty: NSRect) {
+            let b = self.bounds();
+            // 拖拽条贴在抽屉左侧：边线画在拖拽条最右端，正好落在抽屉边界上
+            if self.ivars().hover.get() {
+                NSColor::systemBlueColor().setFill();
+                NSBezierPath::fillRect(NSRect::new(
+                    NSPoint::new(b.origin.x + b.size.width - 2.0, b.origin.y),
+                    NSSize::new(2.0, b.size.height),
+                ));
+            } else {
+                gray(0.82).setFill();
+                NSBezierPath::fillRect(NSRect::new(
+                    NSPoint::new(b.origin.x + b.size.width - 1.0, b.origin.y),
+                    NSSize::new(1.0, b.size.height),
+                ));
+            }
+        }
+
+        #[unsafe(method(updateTrackingAreas))]
+        unsafe fn update_tracking_areas(&self) {
+            let _: () = msg_send![super(self), updateTrackingAreas];
+            for ta in self.trackingAreas().iter() {
+                self.removeTrackingArea(&ta);
+            }
+            let mtm = MainThreadMarker::new().unwrap();
+            let owner: &objc2::runtime::AnyObject =
+                &*(self as *const Self as *const objc2::runtime::AnyObject);
+            let ta = NSTrackingArea::initWithRect_options_owner_userInfo(
+                mtm.alloc(),
+                self.bounds(),
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::MouseMoved
+                    | NSTrackingAreaOptions::ActiveAlways
+                    | NSTrackingAreaOptions::InVisibleRect,
+                Some(owner),
+                None,
+            );
+            self.addTrackingArea(&ta);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        unsafe fn mouse_moved(&self, _event: &objc2_app_kit::NSEvent) {
+            self.ivars().hover.set(true);
+            set_resize_cursor();
+            self.setNeedsDisplay(true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        unsafe fn mouse_exited(&self, _event: &objc2_app_kit::NSEvent) {
+            self.ivars().hover.set(false);
+            NSCursor::arrowCursor().set();
+            self.setNeedsDisplay(true);
+        }
+
+        #[unsafe(method(mouseDown:))]
+        unsafe fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
+            let Some(kind) = with_shell(|sh| sh.visible_drawer_kind()).flatten() else { return };
+            let start_x = event.locationInWindow().x;
+            let start_w = with_shell(|sh| sh.drawer_visible_width(kind)).unwrap_or(DRAWER_W);
+            self.ivars().drag.set(Some((start_x, start_w, kind)));
+            RESIZING.with(|r| r.set(true));
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        unsafe fn mouse_dragged(&self, event: &objc2_app_kit::NSEvent) {
+            let Some((start_x, start_w, kind)) = self.ivars().drag.get() else { return };
+            let dx = event.locationInWindow().x - start_x;
+            with_shell(|sh| sh.set_drawer_width_live(kind, start_w - dx));
+        }
+
+        #[unsafe(method(mouseUp:))]
+        unsafe fn mouse_up(&self, _event: &objc2_app_kit::NSEvent) {
+            if self.ivars().drag.get().is_some() {
+                with_shell(|sh| sh.save_drawer_widths());
+            }
+            self.ivars().drag.set(None);
+            RESIZING.with(|r| r.set(false));
+        }
+    }
+
+    unsafe impl NSObjectProtocol for DrawerResizeHandle {}
+}
+
+impl DrawerResizeHandle {
+    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(ResizeHandleIvars {
+            hover: Cell::new(false),
+            drag: Cell::new(None),
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Drawer {
     Downloads,
     Bookmarks,
+    History,
     Settings,
     Stats,
+}
+
+/// 滚动区里内容的可视尺寸。列表要按它排版，而不是按滚动视图的外框：
+/// 常驻（传统样式）滚动条会从右侧占掉约 17pt，外框比可视区宽出这一截，
+/// 按外框排的内容右缘就被滚动条盖住了。overlay 样式下两者相等。
+pub fn visible_size(scroll: &NSScrollView) -> NSSize {
+    scroll.contentView().bounds().size
 }
 
 /// 关闭设置抽屉
 pub fn hide_settings() {
     with_shell(|sh| sh.hide_drawer(Drawer::Settings));
+}
+
+/// 自检用：视图树里的第一个滚动视图（视图本身就是滚动视图时就是它）
+#[allow(dead_code)]
+pub fn debug_find_scroll(view: &NSView) -> Option<Retained<NSScrollView>> {
+    let is: Bool = unsafe { msg_send![view, isKindOfClass: class!(NSScrollView)] };
+    if is.as_bool() {
+        return unsafe { Retained::retain(view as *const NSView as *mut NSScrollView) };
+    }
+    view.subviews().iter().find_map(|v| debug_find_scroll(&v))
+}
+
+/// 自检用：把滚动视图切到指定的滚动条样式（legacy = 常驻滚动条），并立刻重新排版。
+/// 只给 examples 切换环境用；`setScrollerStyle:` 直接发消息，不为它多开一个 feature。
+#[allow(dead_code)]
+pub fn debug_set_scroller_style(scroll: &NSScrollView, legacy: bool) {
+    let style: isize = if legacy { 0 } else { 1 };
+    let _: () = unsafe { msg_send![scroll, setScrollerStyle: style] };
+    scroll.displayIfNeeded();
 }
 
 

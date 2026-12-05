@@ -33,10 +33,16 @@ mod delegates;
 mod download_panel;
 #[path = "../src/downloads.rs"]
 mod downloads;
+#[path = "../src/cookies.rs"]
+mod cookies;
+#[path = "../src/history_panel.rs"]
+mod history_panel;
 #[path = "../src/hover.rs"]
 mod hover;
 #[path = "../src/settings.rs"]
 mod settings;
+#[path = "../src/favicon.rs"]
+mod favicon;
 #[path = "../src/shell.rs"]
 mod shell;
 #[path = "../src/stats.rs"]
@@ -168,10 +174,40 @@ fn main() {
         let mtm = MainThreadMarker::new().unwrap();
         objc2_app_kit::NSApp(mtm).setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
+        let with_rules = std::env::var_os("LITE_WINDOW_OPEN_RULES").is_some();
+        let root = std::env::temp_dir().join(format!("lite-window-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Library/Application Support/X1Browser/adblock")).unwrap();
+        std::env::set_var("HOME", &root);
+        {
+            let mut prefs = lite_core::prefs::Prefs::default();
+            prefs.cache_backend = "memory".into();
+            prefs.adblock_enabled = with_rules;
+            prefs.history_enabled = false;
+            prefs.persist_cookies = false;
+            prefs.save();
+        }
+        if with_rules {
+            // 与本站无关的小规则：只验证启动等待/释放，不干扰导航结果
+            std::fs::write(
+                root.join("Library/Application Support/X1Browser/adblock/rules-0.json"),
+                r#"[{"trigger":{"url-filter":"example\\.invalid"},"action":{"type":"block"}}]"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("Library/Application Support/X1Browser/adblock/meta.txt"),
+                "v2\n1\n0\n1\n",
+            )
+            .unwrap();
+        }
+
         let base = start_server();
-        // Shell::create 会把窗口显示出来；自检用不着上屏，立刻撤下
-        let sh = shell::Shell::create("about:blank");
-        sh.window.orderOut(None);
+        // 不上屏：这个测试只需要真实 WKWebView 和 delegate，不需要窗口可见
+        let sh = shell::Shell::build("about:blank");
+        if sh.window.isVisible() {
+            println!("❌ 窗口上屏了（不应该）");
+            std::process::exit(2);
+        }
         let mut failed: Vec<String> = Vec::new();
         let tab0 = sh.tabs.borrow()[0].clone();
         let _ = wait_until(5.0, || !tab0.loading.get());
@@ -268,6 +304,17 @@ fn main() {
             }
         } else {
             failed.push("window.open('about:blank') 没有开出新标签".into());
+        }
+
+        if failed.is_empty() && !with_rules {
+            let child_ok = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("LITE_WINDOW_OPEN_RULES", "1")
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if !child_ok {
+                failed.push("开启缓存规则后的导航子进程场景失败".into());
+            }
         }
 
         let _ = std::io::Write::flush(&mut std::io::stdout());

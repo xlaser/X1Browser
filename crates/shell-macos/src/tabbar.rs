@@ -1,4 +1,4 @@
-//! 自绘标签栏：标签（标题 + 关闭 ×）+ 尾随 "+"。
+//! 自绘标签栏：标签（网站图标 + 标题 + 关闭 ×）+ 尾随 "+"。
 //! 标签栏同时充当标题栏（窗口标题栏透明、内容顶到窗口上沿）：左侧给红黄绿按钮
 //! 留出 LEFT_INSET，空白处可拖动窗口、双击缩放。
 //! 宽度策略（首版）：固定最大 200px，装不下均分收缩，下限 80px；
@@ -15,17 +15,21 @@ use objc2::{
     define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSEvent, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSStringDrawing,
+    NSBezierPath, NSCursor, NSColor, NSEvent, NSFont, NSFontAttributeName,
+    NSForegroundColorAttributeName, NSImage, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSStringDrawing,
 };
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 pub const TABBAR_H: f64 = 36.0;
 /// 左侧留给窗口红黄绿按钮的宽度（三个按钮约占 x 7–61）
 const LEFT_INSET: f64 = 78.0;
 const PLUS_W: f64 = 36.0;
 const CLOSE_W: f64 = 22.0;
+const ICON_SIZE: f64 = 16.0;
+const ICON_GAP: f64 = 6.0;
+const TEXT_INSET: f64 = 10.0;
 const TAB_MAX: f64 = 200.0;
 const TAB_MIN: f64 = 80.0;
 
@@ -44,6 +48,8 @@ pub const CHROME_BG: (f64, f64, f64) = (1.0, 1.0, 1.0);
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Target {
     None,
+    /// 标签栏最左侧的窗口拖动手柄
+    Grip,
     /// 尾随 "+"
     Plus,
     /// 第 i 个标签的关闭 ×
@@ -54,7 +60,22 @@ pub enum Target {
 
 pub struct Ivars {
     target: Cell<Target>,
+    /// 左键按在标签上：(标签下标, 按下点)
+    press: Cell<Option<(i32, f64, f64)>>,
+    /// 是否已越过拖拽阈值
+    dragging: Cell<bool>,
+    /// 窗口拖动：(按下时鼠标屏幕坐标, 窗口原点)
+    win_drag: Cell<Option<(NSPoint, NSPoint)>>,
+    /// 拖动中标签的当前鼠标位置
+    drag_pos: Cell<Option<NSPoint>>,
+    /// 按下点相对标签左边缘的偏移
+    grab_dx: Cell<f64>,
 }
+
+const GRIP_W: f64 = 18.0;
+/// 标签从拖动手柄右侧开始（LEFT_INSET 右侧留出红黄绿按钮与手柄）
+const TAB_START: f64 = LEFT_INSET + GRIP_W;
+const DRAG_THRESHOLD: f64 = 4.0;
 
 define_class! {
     #[unsafe(super(NSView))]
@@ -66,6 +87,13 @@ define_class! {
         #[unsafe(method(isFlipped))]
         unsafe fn is_flipped(&self) -> Bool {
             Bool::YES
+        }
+
+        /// 关键：不要因为标题栏背景可拖动而让窗口抢走标签拖拽事件。
+        /// 空白处拖动窗口由 handle_click 里显式 performWindowDragWithEvent 处理。
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        unsafe fn mouse_down_can_move_window(&self) -> Bool {
+            Bool::NO
         }
 
         /// 整个标签栏一个 tracking area（含 MouseMoved，用于 hover）
@@ -103,13 +131,27 @@ define_class! {
 
         #[unsafe(method(drawRect:))]
         unsafe fn draw_rect(&self, _rect: NSRect) {
-            let Some((titles, current)) = with_shell(|sh| {
+            let Some((titles, icons, current)) = with_shell(|sh| {
                 let tabs = sh.tabs.borrow();
                 let titles: Vec<String> = tabs.iter().map(|t| t.title.borrow().clone()).collect();
-                (titles, sh.current.get())
+                let icons: Vec<Option<Retained<NSImage>>> = tabs
+                    .iter()
+                    .map(|t| t.favicon.borrow().clone())
+                    .collect();
+                (titles, icons, sh.current.get())
             }) else { return };
             let hover = self.current_target();
-            render(&titles, current, hover, self.bounds());
+            let drag = if self.ivars().dragging.get() {
+                self.ivars().press.get().and_then(|(i, _, _)| {
+                    self.ivars()
+                        .drag_pos
+                        .get()
+                        .map(|p| (i as usize, p.x, self.ivars().grab_dx.get()))
+                })
+            } else {
+                None
+            };
+            render(&titles, &icons, current, hover, drag, self.bounds());
         }
 
         #[unsafe(method(mouseDown:))]
@@ -127,6 +169,52 @@ define_class! {
                 let _: () = msg_send![super(self), otherMouseDown: event];
             }
         }
+
+        /// 左键拖拽：在标签上拖动时重排标签
+        #[unsafe(method(mouseDragged:))]
+        unsafe fn mouse_dragged(&self, event: &NSEvent) {
+            if let Some((start_mouse, origin)) = self.ivars().win_drag.get() {
+                if let Some(win) = self.window() {
+                    let cur = NSEvent::mouseLocation();
+                    win.setFrameOrigin(NSPoint::new(
+                        origin.x + (cur.x - start_mouse.x),
+                        origin.y + (cur.y - start_mouse.y),
+                    ));
+                }
+                return;
+            }
+            let Some((from, sx, sy)) = self.ivars().press.get() else { return };
+            let p = self.convertPoint_fromView(event.locationInWindow(), None);
+            if !self.ivars().dragging.get() {
+                if (p.x - sx).abs() < DRAG_THRESHOLD && (p.y - sy).abs() < DRAG_THRESHOLD {
+                    return;
+                }
+                self.ivars().dragging.set(true);
+                NSCursor::closedHandCursor().set();
+            }
+            self.ivars().drag_pos.set(Some(p));
+            self.setNeedsDisplay(true);
+            let n = with_shell(|sh| sh.tabs.borrow().len()).unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            let to = drop_index(p.x, n, self.bounds().size.width);
+            if to as i32 != from {
+                with_shell(|sh| sh.move_tab(from as usize, to));
+                self.ivars().press.set(Some((to as i32, sx, sy)));
+                self.setNeedsDisplay(true);
+            }
+        }
+
+        #[unsafe(method(mouseUp:))]
+        unsafe fn mouse_up(&self, _event: &NSEvent) {
+            self.ivars().press.set(None);
+            self.ivars().dragging.set(false);
+            self.ivars().win_drag.set(None);
+            self.ivars().drag_pos.set(None);
+            NSCursor::arrowCursor().set();
+            self.setNeedsDisplay(true);
+        }
     }
 }
 
@@ -134,6 +222,11 @@ impl TabBar {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = TabBar::alloc(mtm).set_ivars(Ivars {
             target: Cell::new(Target::None),
+            press: Cell::new(None),
+            dragging: Cell::new(false),
+            win_drag: Cell::new(None),
+            drag_pos: Cell::new(None),
+            grab_dx: Cell::new(0.0),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -143,31 +236,42 @@ impl TabBar {
     unsafe fn handle_click(&self, event: &NSEvent) {
         let p = self.convertPoint_fromView(event.locationInWindow(), None);
         let middle = event.buttonNumber() == 2;
+        self.ivars().press.set(None);
+        self.ivars().dragging.set(false);
         match self.target_at(p) {
-            Target::Plus => with_shell(|sh| {
-                let home = sh.prefs.borrow().homepage.clone();
-                sh.new_tab(&home);
-            }),
-            Target::Close(i) => with_shell(|sh| sh.close_tab(i as usize)),
+            Target::Plus => {
+                let _ = with_shell(|sh| {
+                    let home = sh.prefs.borrow().homepage.clone();
+                    sh.new_tab(&home);
+                });
+            }
+            Target::Close(i) => {
+                let _ = with_shell(|sh| sh.close_tab(i as usize));
+            }
             // 中键点标签体也关闭
             Target::Tab(i) => {
                 if middle {
-                    with_shell(|sh| sh.close_tab(i as usize))
+                    let _ = with_shell(|sh| sh.close_tab(i as usize));
                 } else {
-                    with_shell(|sh| sh.switch_tab(i as usize))
+                    let n = with_shell(|sh| sh.tabs.borrow().len()).unwrap_or(0);
+                    let w = tab_width(n, self.bounds().size.width);
+                    self.ivars().grab_dx.set(p.x - (TAB_START + i as f64 * w));
+                    self.ivars().press.set(Some((i, p.x, p.y)));
+                    let _ = with_shell(|sh| sh.switch_tab(i as usize));
                 }
             }
-            Target::None => {
+            Target::Grip | Target::None => {
                 // 空白处（含左侧按钮位）：拖动移动窗口，双击缩放——标签栏
                 // 顶着透明标题栏，窗口得靠这里来拖
                 if let Some(win) = self.window() {
                     if event.clickCount() == 2 {
                         win.zoom(None);
                     } else {
-                        win.performWindowDragWithEvent(event);
+                        self.ivars()
+                            .win_drag
+                            .set(Some((NSEvent::mouseLocation(), win.frame().origin)));
                     }
                 }
-                None
             }
         };
         // 新建/关闭后布局已变：按鼠标实时位置刷新 hover
@@ -254,20 +358,60 @@ unsafe fn tab_shape(rect: NSRect, radius: f64) -> Retained<NSBezierPath> {
     path
 }
 
+/// 标题相对页签左边缘的位置，以及当前宽度能容纳的字符预算。
+/// 图标永远占位，加载中也一样，避免图标到达时标题左右跳动。
+fn title_metrics(width: f64, inset: f64) -> (f64, usize) {
+    let title_offset = TEXT_INSET + ICON_SIZE + ICON_GAP;
+    let available = width - 2.0 * inset - CLOSE_W - title_offset;
+    (title_offset, (available / 12.0).max(1.0) as usize)
+}
+
 /// 标签栏的全部绘制（背景、各标签、"+"）。不依赖 Shell；bounds.origin 可以不为 0，
 /// 离屏预览时借此把几个场景排进同一张图
-unsafe fn render(titles: &[String], current: usize, hover: Target, bounds: NSRect) {
+unsafe fn render(
+    titles: &[String],
+    icons: &[Option<Retained<NSImage>>],
+    current: usize,
+    hover: Target,
+    drag: Option<(usize, f64, f64)>,
+    bounds: NSRect,
+) {
     let (ox, oy) = (bounds.origin.x, bounds.origin.y);
     rgb(BAR_BG).setFill();
     NSBezierPath::fillRect(bounds);
 
+    // 左侧窗口拖动手柄：两列三行小圆点，视觉上在红绿灯与第一个标签之间居中
+    const TRAFFIC_END: f64 = 67.0;
+    let gx = ox + (TRAFFIC_END + TAB_START) / 2.0;
+    let gy = oy + TABBAR_H / 2.0;
+    let dot = NSColor::colorWithSRGBRed_green_blue_alpha(
+        if hover == Target::Grip { 0.25 } else { 0.55 },
+        if hover == Target::Grip { 0.45 } else { 0.55 },
+        if hover == Target::Grip { 0.85 } else { 0.55 },
+        1.0,
+    );
+    dot.setFill();
+    for row in 0..3 {
+        for col in 0..2 {
+            let c = NSPoint::new(gx + col as f64 * 5.0 - 2.5, gy + row as f64 * 5.0 - 5.0);
+            NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                NSPoint::new(c.x - 1.3, c.y - 1.3),
+                NSSize::new(2.6, 2.6),
+            ))
+            .fill();
+        }
+    }
+
     let n = titles.len();
     let w = tab_width(n, bounds.size.width);
     for (i, title) in titles.iter().enumerate() {
+        if drag.map(|(d, _, _)| d) == Some(i) {
+            continue; // 被拖的标签画在最上层，原位留空
+        }
         let active = i == current;
         let on_tab = matches!(hover, Target::Tab(j) | Target::Close(j) if j == i as i32);
         let s = shape(active);
-        let x = ox + LEFT_INSET + i as f64 * w;
+        let x = ox + TAB_START + i as f64 * w;
         // 页签底色：激活 = 工具栏色；非激活悬停提亮；其余浅灰
         let color = if active {
             rgb(CHROME_BG)
@@ -286,8 +430,16 @@ unsafe fn render(titles: &[String], current: usize, hover: Target, bounds: NSRec
         )
         .fill();
 
-        // 标题（截断适配宽度）与关闭 ×，各自在页签内垂直居中
-        let max_chars = ((w - 2.0 * s.inset - CLOSE_W - 16.0) / 12.0).max(1.0) as usize;
+        // 图标、标题（截断适配宽度）与关闭 ×，各自在页签内垂直居中
+        let (title_offset, max_chars) = title_metrics(w, s.inset);
+        let icon_rect = NSRect::new(
+            NSPoint::new(
+                x + s.inset + TEXT_INSET,
+                oy + s.top + (TABBAR_H - s.top - ICON_SIZE) / 2.0,
+            ),
+            NSSize::new(ICON_SIZE, ICON_SIZE),
+        );
+        draw_favicon(icons.get(i).and_then(|icon| icon.as_deref()), icon_rect);
         let shown: String = if title.is_empty() {
             "新标签页".into()
         } else {
@@ -295,7 +447,7 @@ unsafe fn render(titles: &[String], current: usize, hover: Target, bounds: NSRec
         };
         draw_text(
             &shown,
-            x + s.inset + 10.0,
+            x + s.inset + title_offset,
             oy + s.top + (TABBAR_H - s.top - 15.0) / 2.0,
             12.0,
             &rgb(if active { TITLE_ACTIVE } else { TITLE_IDLE }),
@@ -320,7 +472,91 @@ unsafe fn render(titles: &[String], current: usize, hover: Target, bounds: NSRec
     } else {
         gray(0.4)
     };
-    draw_text("+", ox + LEFT_INSET + n as f64 * w + 12.0, oy + 8.0, 16.0, &plus);
+    draw_text("+", ox + TAB_START + n as f64 * w + 12.0, oy + 8.0, 16.0, &plus);
+
+    // 拖动中的标签：跟随鼠标、浮起、带阴影
+    if let Some((di, drag_x, grab_dx)) = drag {
+        if di < n {
+            let x = drag_x - grab_dx;
+            let rect = NSRect::new(
+                NSPoint::new(x, oy + 1.0),
+                NSSize::new(w, TABBAR_H - 1.0),
+            );
+            // 阴影
+            let shadow = NSRect::new(
+                NSPoint::new(rect.origin.x + 1.0, rect.origin.y + 2.0),
+                rect.size,
+            );
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.1, 0.12, 0.18, 0.18).setFill();
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(shadow, 8.0, 8.0).fill();
+            // 标签本体
+            NSColor::colorWithSRGBRed_green_blue_alpha(CHROME_BG.0, CHROME_BG.1, CHROME_BG.2, 0.97)
+                .setFill();
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 8.0, 8.0).fill();
+            let title = &titles[di];
+            let (title_offset, max_chars) = title_metrics(w, 0.0);
+            draw_favicon(
+                icons.get(di).and_then(|icon| icon.as_deref()),
+                NSRect::new(
+                    NSPoint::new(
+                        rect.origin.x + TEXT_INSET,
+                        rect.origin.y + (rect.size.height - ICON_SIZE) / 2.0,
+                    ),
+                    NSSize::new(ICON_SIZE, ICON_SIZE),
+                ),
+            );
+            let shown: String = if title.is_empty() {
+                "新标签页".into()
+            } else {
+                title.chars().take(max_chars).collect()
+            };
+            draw_text(
+                &shown,
+                rect.origin.x + title_offset,
+                rect.origin.y + (rect.size.height - 15.0) / 2.0,
+                12.0,
+                &rgb(TITLE_ACTIVE),
+            );
+        }
+    }
+}
+
+/// 网站图标等比缩放；没有图标时用系统 globe，且只创建一次。
+fn draw_favicon(icon: Option<&NSImage>, rect: NSRect) {
+    let fallback;
+    let image = if let Some(icon) = icon {
+        icon
+    } else {
+        fallback = default_favicon();
+        &fallback
+    };
+    let size = image.size();
+    if size.width <= 0.0 || size.height <= 0.0 {
+        return;
+    }
+    let scale = (rect.size.width / size.width).min(rect.size.height / size.height);
+    let scaled = NSSize::new(size.width * scale, size.height * scale);
+    let target = NSRect::new(
+        NSPoint::new(
+            rect.origin.x + (rect.size.width - scaled.width) / 2.0,
+            rect.origin.y + (rect.size.height - scaled.height) / 2.0,
+        ),
+        scaled,
+    );
+    image.drawInRect(target);
+}
+
+fn default_favicon() -> Retained<NSImage> {
+    thread_local! {
+        static GLOBE: RefCell<Option<Retained<NSImage>>> = const { RefCell::new(None) };
+    }
+    GLOBE.with(|icon| {
+        let mut icon = icon.borrow_mut();
+        if icon.is_none() {
+            *icon = Some(crate::shell::sf_icon("globe"));
+        }
+        icon.as_ref().unwrap().clone()
+    })
 }
 
 /// 标签宽度：n×max ≤ 可用（扣除左侧按钮位和 +）→ 全用 max；否则均分 clamp[min,max]
@@ -328,7 +564,7 @@ fn tab_width(n: usize, total: f64) -> f64 {
     if n == 0 {
         return TAB_MAX;
     }
-    let avail = (total - LEFT_INSET - PLUS_W).max(TAB_MIN);
+    let avail = (total - TAB_START - PLUS_W).max(TAB_MIN);
     if n as f64 * TAB_MAX <= avail {
         TAB_MAX
     } else {
@@ -336,9 +572,25 @@ fn tab_width(n: usize, total: f64) -> f64 {
     }
 }
 
+/// 拖拽时 x 对应要插入的标签槽位（0..n-1）
+fn drop_index(x: f64, n: usize, total: f64) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let x = x - TAB_START;
+    if x <= 0.0 {
+        return 0;
+    }
+    let w = tab_width(n, total);
+    ((x / w) as usize).min(n - 1)
+}
+
 /// 横坐标 x 处的点击目标：n 个标签、标签栏总宽 total。点击与 hover 共用同一套命中判定
 fn target_for(x: f64, n: usize, total: f64) -> Target {
-    let x = x - LEFT_INSET;
+    if x >= LEFT_INSET && x < TAB_START {
+        return Target::Grip;
+    }
+    let x = x - TAB_START;
     // `as i32` 向零截断，-0.5 会变成 0，所以越界判断必须放在截断之前
     if x < 0.0 {
         return Target::None;
@@ -385,12 +637,24 @@ mod tests {
     }
 
     #[test]
+    fn icon_and_title_fit_narrowest_tab() {
+        let inset = shape(false).inset;
+        let (title_offset, max_chars) = title_metrics(TAB_MIN, inset);
+        assert!(max_chars > 0);
+        // 图标左侧留边、图标与标题间距都必须真实反映到标题起点
+        assert!(title_offset >= 10.0 + 16.0 + 6.0);
+        // 按绘制时使用的 12pt 字符预算，标题不能进入关闭按钮区域
+        let close_left = TAB_MIN - inset - CLOSE_W;
+        assert!(title_offset + max_chars as f64 * 12.0 <= close_left);
+    }
+
+    #[test]
     fn width_full_then_shrink() {
         assert!(approx(tab_width(0, 1200.0), TAB_MAX));
         // 3 个标签装得下 → 各用最大宽
         assert!(approx(tab_width(3, 1200.0), 200.0));
-        // 12 个装不下 → 均分 (1200-78-36)/12
-        assert!(approx(tab_width(12, 1200.0), 90.5));
+        // 12 个装不下 → 均分 (1200-96-36)/12
+        assert!(approx(tab_width(12, 1200.0), 89.0));
         // 20 个均分已低于下限 → 卡在下限
         assert!(approx(tab_width(20, 1200.0), TAB_MIN));
     }
@@ -400,20 +664,33 @@ mod tests {
         // 左侧按钮位不算内容；其后是标签体 / 关闭 ×（末尾 22px）/ "+"（标签后 36px）/ 更右空白
         assert_eq!(target_for(0.0, 1, 1200.0), Target::None);
         assert_eq!(target_for(LEFT_INSET - 1.0, 1, 1200.0), Target::None);
-        assert_eq!(target_for(LEFT_INSET + 100.0, 1, 1200.0), Target::Tab(0));
-        assert_eq!(target_for(LEFT_INSET + 177.0, 1, 1200.0), Target::Tab(0));
-        assert_eq!(target_for(LEFT_INSET + 178.0, 1, 1200.0), Target::Close(0));
-        assert_eq!(target_for(LEFT_INSET + 199.0, 1, 1200.0), Target::Close(0));
-        assert_eq!(target_for(LEFT_INSET + 200.0, 1, 1200.0), Target::Plus);
-        assert_eq!(target_for(LEFT_INSET + 236.0, 1, 1200.0), Target::Plus);
-        assert_eq!(target_for(LEFT_INSET + 237.0, 1, 1200.0), Target::None);
+        assert_eq!(target_for(LEFT_INSET + 8.0, 1, 1200.0), Target::Grip);
+        assert_eq!(target_for(TAB_START + 100.0, 1, 1200.0), Target::Tab(0));
+        assert_eq!(target_for(TAB_START + 177.0, 1, 1200.0), Target::Tab(0));
+        assert_eq!(target_for(TAB_START + 178.0, 1, 1200.0), Target::Close(0));
+        assert_eq!(target_for(TAB_START + 199.0, 1, 1200.0), Target::Close(0));
+        assert_eq!(target_for(TAB_START + 200.0, 1, 1200.0), Target::Plus);
+        assert_eq!(target_for(TAB_START + 236.0, 1, 1200.0), Target::Plus);
+        assert_eq!(target_for(TAB_START + 237.0, 1, 1200.0), Target::None);
+    }
+
+    #[test]
+    fn drop_targets_clamp_to_tabs() {
+        // 3 个标签各 200 宽
+        assert_eq!(drop_index(TAB_START + 10.0, 3, 1200.0), 0);
+        assert_eq!(drop_index(TAB_START + 250.0, 3, 1200.0), 1);
+        assert_eq!(drop_index(TAB_START + 450.0, 3, 1200.0), 2);
+        // 拖到 "+" 或更右：落在最后一个
+        assert_eq!(drop_index(TAB_START + 900.0, 3, 1200.0), 2);
+        // 拖到最左：第一个
+        assert_eq!(drop_index(TAB_START - 5.0, 3, 1200.0), 0);
     }
 
     #[test]
     fn hit_no_tab() {
         // 没有标签时只有 "+" 可点
-        assert_eq!(target_for(LEFT_INSET + 20.0, 0, 1200.0), Target::Plus);
-        assert_eq!(target_for(LEFT_INSET + 100.0, 0, 1200.0), Target::None);
+        assert_eq!(target_for(TAB_START + 20.0, 0, 1200.0), Target::Plus);
+        assert_eq!(target_for(TAB_START + 100.0, 0, 1200.0), Target::None);
         // 视图最左（红黄绿按钮那一带）
         assert_eq!(target_for(0.0, 3, 1200.0), Target::None);
     }
@@ -422,20 +699,23 @@ mod tests {
     fn hit_shrunk_tabs() {
         // 12 个标签各 90.5 宽：第 3 个占 [271.5, 362)，× 占末尾 22 → 相对起点 x ≥ 340
         // （不取恰好等于边界的点：那里有 1e-13 级双精度歧义，对真实点击无影响）
-        assert_eq!(target_for(LEFT_INSET + 272.0, 12, 1200.0), Target::Tab(3));
-        assert_eq!(target_for(LEFT_INSET + 339.0, 12, 1200.0), Target::Tab(3));
-        assert_eq!(target_for(LEFT_INSET + 341.0, 12, 1200.0), Target::Close(3));
-        assert_eq!(target_for(LEFT_INSET + 361.0, 12, 1200.0), Target::Close(3));
-        assert_eq!(target_for(LEFT_INSET + 363.0, 12, 1200.0), Target::Tab(4));
-        // "+" 紧跟最后一个标签：相对起点 12 × 90.5 = 1086
-        assert_eq!(target_for(LEFT_INSET + 1087.0, 12, 1200.0), Target::Plus);
+        let w = tab_width(12, 1200.0);
+        // 第 3 个标签起点 = 3*w，× 占末尾 22px
+        assert_eq!(target_for(TAB_START + 3.0 * w + 1.0, 12, 1200.0), Target::Tab(3));
+        assert_eq!(target_for(TAB_START + 4.0 * w - 23.0, 12, 1200.0), Target::Tab(3));
+        assert_eq!(target_for(TAB_START + 4.0 * w - 21.0, 12, 1200.0), Target::Close(3));
+        assert_eq!(target_for(TAB_START + 4.0 * w + 1.0, 12, 1200.0), Target::Tab(4));
+        assert_eq!(target_for(TAB_START + 12.0 * w + 1.0, 12, 1200.0), Target::Plus);
     }
 
     #[test]
     fn hit_matches_legacy_click_rules() {
         // 旧 mouseDown 的三段式判定（+ 区 / 越界 / 关闭区），逐点对照
         fn legacy(x: f64, n: usize, total: f64) -> Target {
-            let x = x - LEFT_INSET;
+            if x >= LEFT_INSET && x < TAB_START {
+                return Target::Grip;
+            }
+            let x = x - TAB_START;
             if x < 0.0 {
                 return Target::None;
             }
@@ -495,10 +775,10 @@ mod preview {
         objc2::rc::autoreleasepool(|_| unsafe {
             // 每个场景 84pt 高：标签栏 36 + 工具栏 40 + 收藏栏 8（与实际布局一致）
             let (w, row) = (1143.0, 84.0);
-            let scenes: [(&[&str], usize, Target); 4] = [
-                (&["新标签页", "新标签页", "新标签页"], 1, Target::None),
-                (&["新标签页", "新标签页", "新标签页"], 1, Target::Tab(2)),
-                (&["新标签页"], 0, Target::None),
+            let scenes: [(&[&str], usize, Target, Option<(usize, f64, f64)>); 5] = [
+                (&["新标签页", "新标签页", "新标签页"], 1, Target::None, None),
+                (&["新标签页", "新标签页", "新标签页"], 1, Target::Tab(2), None),
+                (&["新标签页"], 0, Target::None, None),
                 (
                     &[
                         "洛谷", "GitHub", "Example Domain — IANA", "百度一下，你就知道",
@@ -506,6 +786,13 @@ mod preview {
                     ],
                     4,
                     Target::Close(6),
+                    None,
+                ),
+                (
+                    &["洛谷", "GitHub", "Example Domain", "新标签页"],
+                    1,
+                    Target::None,
+                    Some((1, TAB_START + 1.6 * 200.0, 40.0)),
                 ),
             ];
             let height = row * scenes.len() as f64;
@@ -517,11 +804,12 @@ mod preview {
             // 窗口背景 = 工具栏背景
             rgb(CHROME_BG).setFill();
             NSBezierPath::fillRect(whole);
-            for (i, (titles, current, hover)) in scenes.iter().enumerate() {
+            for (i, (titles, current, hover, drag)) in scenes.iter().enumerate() {
                 let y0 = i as f64 * row;
                 let titles: Vec<String> = titles.iter().map(|s| s.to_string()).collect();
+                let icons = vec![None; titles.len()];
                 let bar = NSRect::new(NSPoint::new(0.0, y0), NSSize::new(w, TABBAR_H));
-                render(&titles, *current, *hover, bar);
+                render(&titles, &icons, *current, *hover, *drag, bar);
                 // 场景之间的分隔线
                 gray(0.85).setFill();
                 NSBezierPath::fillRect(NSRect::new(

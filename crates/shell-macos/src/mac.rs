@@ -86,7 +86,7 @@ define_class! {
         unsafe fn lite_open_bookmark(&self, sender: Option<&AnyObject>) {
             let Some(sender) = sender else { return };
             let idx: isize = msg_send![sender, tag];
-            with_shell(|sh| sh.open_bookmark(idx as usize, false));
+            with_shell(|sh| sh.open_bookmark_by_pref(idx as usize));
         }
 
         #[unsafe(method(liteBookmarkNewTab:))]
@@ -166,6 +166,16 @@ define_class! {
             crate::settings::close();
         }
 
+        #[unsafe(method(liteChooseDownloadDir:))]
+        unsafe fn lite_choose_download_dir(&self, _sender: Option<&AnyObject>) {
+            crate::settings::choose_download_dir();
+        }
+
+        #[unsafe(method(liteShowHistory:))]
+        unsafe fn lite_show_history(&self, _sender: Option<&AnyObject>) {
+            with_shell(|sh| sh.toggle_drawer(crate::drawer::Drawer::History));
+        }
+
         #[unsafe(method(liteShowStats:))]
         unsafe fn lite_show_stats(&self, _sender: Option<&AnyObject>) {
             with_shell(|sh| sh.toggle_drawer(crate::drawer::Drawer::Stats));
@@ -205,6 +215,12 @@ define_class! {
         }
 
         /// 状态轮询（0.3s）：读 WKWebView 的 title/url/进度/前进后退同步 UI
+        /// 「显示收藏栏」开关：联动「自动隐藏」的可用状态
+        #[unsafe(method(liteBmVisible:))]
+        unsafe fn lite_bm_visible(&self, _sender: Option<&AnyObject>) {
+            crate::settings::sync_bm_auto_hide_enabled();
+        }
+
         #[unsafe(method(litePoll:))]
         unsafe fn lite_poll(&self, _sender: Option<&AnyObject>) {
             with_shell(|sh| sh.poll_current());
@@ -214,6 +230,12 @@ define_class! {
     unsafe impl NSObjectProtocol for LiteAppDelegate {}
 
     unsafe impl NSApplicationDelegate for LiteAppDelegate {
+        /// 退出前把 Cookie 变化同步落盘（最多等 1 秒）
+        #[unsafe(method(applicationWillTerminate:))]
+        unsafe fn application_will_terminate(&self, _notification: &objc2_foundation::NSNotification) {
+            with_shell(|sh| crate::cookies::flush_blocking(&sh.data_store));
+        }
+
         #[unsafe(method(applicationShouldTerminate:))]
         unsafe fn application_should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
             NSApplicationTerminateReply::TerminateNow

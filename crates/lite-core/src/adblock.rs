@@ -164,6 +164,18 @@ fn valid_domain(d: &str) -> bool {
 }
 
 /// 解析域名限定；出现不支持的域名时返回 None（该条规则整体丢弃，避免退化成全局规则）
+/// WebKit 的 if-domain 裸域名不匹配子域名，必须额外加 `*domain`（实测：
+/// `*a.com` 匹配 www.a.com；`*.a.com` 不匹配）。这里统一展开成两种形式。
+fn push_domain(list: &mut Vec<String>, domain: &str) {
+    if !list.iter().any(|x| x == domain) {
+        list.push(domain.to_string());
+    }
+    let wildcard = format!("*{domain}");
+    if !list.iter().any(|x| *x == wildcard) {
+        list.push(wildcard);
+    }
+}
+
 fn parse_domains(prefix: &str) -> Option<(Vec<String>, Vec<String>)> {
     let mut if_domain = Vec::new();
     let mut unless_domain = Vec::new();
@@ -177,13 +189,13 @@ fn parse_domains(prefix: &str) -> Option<(Vec<String>, Vec<String>)> {
                 if !valid_domain(neg) {
                     return None;
                 }
-                unless_domain.push(neg.to_string());
+                push_domain(&mut unless_domain, neg);
             }
             _ => {
                 if !valid_domain(d) {
                     return None;
                 }
-                if_domain.push(d.to_string());
+                push_domain(&mut if_domain, d);
             }
         }
     }
@@ -465,7 +477,7 @@ mod tests {
     #[test]
     fn domain_option() {
         let c = compile(&["/ad.js$domain=a.com"]);
-        assert_eq!(c.rules[0].trigger.if_domain, vec!["a.com"]);
+        assert_eq!(c.rules[0].trigger.if_domain, vec!["a.com", "*a.com"]);
         assert!(c.rules[0].trigger.unless_domain.is_empty());
     }
 
@@ -498,7 +510,7 @@ mod tests {
             Action::CssDisplayNone(".ad-banner".into())
         );
         assert!(c.rules[0].trigger.if_domain.is_empty());
-        assert_eq!(c.rules[1].trigger.if_domain, vec!["example.com"]);
+        assert_eq!(c.rules[1].trigger.if_domain, vec!["example.com", "*example.com"]);
         assert!(c.rules[1].trigger.unless_domain.is_empty());
         let json = rules_to_json(&c.rules);
         assert!(json.contains(r#""selector":".ad-banner""#));

@@ -4,9 +4,11 @@
 //! 读/改 HOME 的测试经 `paths::test_support` 串行并在结束时恢复原 HOME，
 //! 直接 `cargo test` 即可，无需额外参数。
 
+pub mod adblock;
 pub mod bookmarks;
 pub mod cache;
 pub mod crypto;
+pub mod download;
 pub mod paths;
 pub mod prefs;
 pub mod ua;

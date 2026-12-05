@@ -8,14 +8,13 @@ use lite_core::ua::Preset;
 use objc2::rc::Retained;
 use objc2::{sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSPopUpButton, NSSlider, NSTextField, NSWindow,
-    NSWindowStyleMask,
+    NSButton, NSPopUpButton, NSSlider, NSTextField, NSView,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use std::cell::RefCell;
 
 struct SettingsWindow {
-    window: Retained<NSWindow>,
+    root: Retained<NSView>,
     auto_switch: Retained<NSButton>,
     engine: Retained<NSPopUpButton>,
     homepage: Retained<NSTextField>,
@@ -23,6 +22,16 @@ struct SettingsWindow {
     slider: Retained<NSSlider>,
     slider_label: Retained<NSTextField>,
     download_dir: Retained<NSTextField>,
+    /// 每次下载前询问保存位置
+    ask_dl: Retained<NSButton>,
+    /// 广告过滤开关
+    adblock_enabled: Retained<NSButton>,
+    /// 后台标签休眠
+    tab_sleep: Retained<NSButton>,
+    /// 广告过滤状态文字
+    adblock_status: Retained<NSTextField>,
+    /// 规则订阅地址（空格分隔）
+    adblock_subs: Retained<NSTextField>,
     /// 浏览器标识下拉
     ua: Retained<NSPopUpButton>,
     /// 选"自定义版本…"时才显示：填 Chrome 主版本号
@@ -36,6 +45,13 @@ thread_local! {
 /// 下拉里"自定义版本…"的序号
 fn custom_index() -> isize {
     Preset::Custom(0).index() as isize
+}
+
+/// 加宽的说明文字（label 默认 160pt 会把长句截断）
+fn label_wide(mtm: MainThreadMarker, text: &str, x: f64, y: f64, w: f64) -> Retained<NSTextField> {
+    let f = label(mtm, text, x, y);
+    f.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(w, 22.0)));
+    f
 }
 
 fn label(mtm: MainThreadMarker, text: &str, x: f64, y: f64) -> Retained<NSTextField> {
@@ -54,7 +70,7 @@ fn total_mb() -> f64 {
 }
 
 /// 打开设置窗口（已存在则置前并刷新值）
-pub fn show() {
+pub fn refresh_values() {
     let mtm = MainThreadMarker::new().unwrap();
     let prefs = with_shell(|sh| sh.prefs.borrow().clone()).unwrap_or_default();
 
@@ -72,6 +88,11 @@ pub fn show() {
         let pct = (prefs.cache_quota_mb as f64 * 100.0 / total_mb()).clamp(1.0, 80.0);
         sw.slider.setDoubleValue(pct);
         sw.download_dir.setStringValue(&NSString::from_str(&prefs.download_dir));
+        sw.ask_dl.setState(if prefs.ask_download_path { 1 } else { 0 });
+        sw.adblock_enabled.setState(if prefs.adblock_enabled { 1 } else { 0 });
+        sw.tab_sleep.setState(if prefs.tab_sleep_enabled { 1 } else { 0 });
+        sw.adblock_subs
+            .setStringValue(&NSString::from_str(&prefs.adblock_subscriptions));
         // 浏览器标识：选中当前预设；下拉标题带当前能声明的版本号，每次打开时刷新
         let preset = Preset::from_key(&prefs.ua_preset, prefs.ua_custom_major);
         sw.ua.selectItemAtIndex(preset.index() as isize);
@@ -88,13 +109,34 @@ pub fn show() {
         };
         sw.ua_custom.setStringValue(&NSString::from_str(&custom));
         sw.ua_custom.setHidden(sw.ua.indexOfSelectedItem() != custom_index());
-        // 打开时居中于当前屏幕（而非默认左下角）
-        sw.window.center();
-        sw.window.makeKeyAndOrderFront(None);
     });
     // 注意：update_slider_label 内部也 s.borrow()，必须在上面 borrow_mut
     // 释放后调用，否则 RefCell 重入借用 panic（经 objc2 → ObjC 异常 → abort）
     update_slider_label();
+    refresh_adblock_status();
+}
+
+/// 设置抽屉的内容视图（由 Shell 创建一次；内容比抽屉高时可滚动）
+pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
+    SETTINGS.with(|s| {
+        let mut slot = s.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(build(mtm));
+        }
+        let root = slot.as_ref().unwrap().root.clone();
+        let scroll = objc2_app_kit::NSScrollView::initWithFrame(
+            objc2_app_kit::NSScrollView::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 620.0)),
+        );
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
+        scroll.setAutomaticallyAdjustsContentInsets(false);
+        scroll.setBorderType(objc2_app_kit::NSBorderType::NoBorder);
+        scroll.setDrawsBackground(true);
+        scroll.setBackgroundColor(&objc2_app_kit::NSColor::whiteColor());
+        scroll.setDocumentView(Some(&root));
+        scroll.into_super()
+    })
 }
 
 /// 滑块拖动时实时更新"X% · Y MB"标签
@@ -124,21 +166,8 @@ pub fn update_ua_fields() {
 
 fn build(mtm: MainThreadMarker) -> SettingsWindow {
     unsafe {
-        let window = NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(460.0, 420.0)),
-            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
-            NSBackingStoreType::Buffered,
-            false,
-        );
-        // 窗口对象由 SETTINGS 持有到进程结束。AppKit 默认"关闭即 release"，点红钮就会把窗口销毁，
-        // 留下一个悬垂引用：再点齿轮打开设置是在用它，退出时线程局部变量析构去释放它也会崩
-        window.setReleasedWhenClosed(false);
-        window.setTitle(&NSString::from_str("设置"));
-
         let root = crate::shell::FlippedView::new(mtm);
-        root.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(460.0, 420.0)));
-        window.setContentView(Some(&root));
+        root.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 620.0)));
 
         let app = objc2_app_kit::NSApp(mtm);
         let delegate = app.delegate();
@@ -192,10 +221,20 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         download_dir.setFrame(NSRect::new(NSPoint::new(230.0, 220.0), NSSize::new(200.0, 24.0)));
         root.addSubview(&download_dir);
 
+        // 每次下载前询问保存位置（与 Linux 版一致；默认勾选）
+        let ask_dl = NSButton::checkboxWithTitle_target_action(
+            &NSString::from_str("每次下载前询问保存位置"),
+            None,
+            None,
+            mtm,
+        );
+        ask_dl.setFrame(NSRect::new(NSPoint::new(20.0, 264.0), NSSize::new(240.0, 20.0)));
+        root.addSubview(&ask_dl);
+
         // 浏览器标识：报给网站看的名字（见 lite-core ua 模块）。标题带当前能声明的版本号
-        root.addSubview(&label(mtm, "浏览器标识", 20.0, 264.0));
+        root.addSubview(&label(mtm, "浏览器标识", 20.0, 304.0));
         let ua = NSPopUpButton::new(mtm);
-        ua.setFrame(NSRect::new(NSPoint::new(230.0, 260.0), NSSize::new(160.0, 26.0)));
+        ua.setFrame(NSRect::new(NSPoint::new(230.0, 300.0), NSSize::new(160.0, 26.0)));
         for title in lite_core::ua::preset_titles_now(&installed_browsers()) {
             ua.addItemWithTitle(&NSString::from_str(&title));
         }
@@ -203,12 +242,66 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         ua.setAction(Some(sel!(liteUaPreset:)));
         root.addSubview(&ua);
         let ua_custom = NSTextField::new(mtm);
-        ua_custom.setFrame(NSRect::new(NSPoint::new(396.0, 262.0), NSSize::new(44.0, 22.0)));
+        ua_custom.setFrame(NSRect::new(NSPoint::new(396.0, 302.0), NSSize::new(44.0, 22.0)));
         ua_custom.setPlaceholderString(Some(&NSString::from_str("版本")));
         ua_custom.setHidden(true);
         root.addSubview(&ua_custom);
 
-        root.addSubview(&label(mtm, "浏览器标识对已打开的页面即时生效；缓存模式与容量重启后生效", 20.0, 304.0));
+        root.addSubview(&label_wide(mtm, "浏览器标识对已打开的页面即时生效；缓存模式与容量重启后生效", 20.0, 344.0, 420.0));
+
+        // 广告过滤
+        root.addSubview(&label(mtm, "广告过滤", 20.0, 408.0));
+        let adblock_enabled = NSButton::checkboxWithTitle_target_action(
+            &NSString::from_str("启用广告过滤"),
+            None,
+            None,
+            mtm,
+        );
+        adblock_enabled.setFrame(NSRect::new(NSPoint::new(230.0, 408.0), NSSize::new(200.0, 20.0)));
+        root.addSubview(&adblock_enabled);
+
+        root.addSubview(&label(mtm, "规则订阅", 20.0, 440.0));
+        let adblock_subs = NSTextField::new(mtm);
+        adblock_subs.setFrame(NSRect::new(NSPoint::new(110.0, 436.0), NSSize::new(320.0, 24.0)));
+        root.addSubview(&adblock_subs);
+
+        let adblock_rules = NSButton::buttonWithTitle_target_action(
+            &NSString::from_str("编辑自定义规则…"),
+            target,
+            Some(sel!(liteAdblockRules:)),
+            mtm,
+        );
+        adblock_rules.setFrame(NSRect::new(NSPoint::new(20.0, 468.0), NSSize::new(150.0, 28.0)));
+        root.addSubview(&adblock_rules);
+
+        let adblock_update = NSButton::buttonWithTitle_target_action(
+            &NSString::from_str("更新规则"),
+            target,
+            Some(sel!(liteAdblockUpdate:)),
+            mtm,
+        );
+        adblock_update.setFrame(NSRect::new(NSPoint::new(175.0, 468.0), NSSize::new(90.0, 28.0)));
+        root.addSubview(&adblock_update);
+
+        let adblock_status = NSTextField::new(mtm);
+        adblock_status.setFrame(NSRect::new(NSPoint::new(20.0, 500.0), NSSize::new(420.0, 20.0)));
+        adblock_status.setEditable(false);
+        adblock_status.setBezeled(false);
+        adblock_status.setDrawsBackground(false);
+        adblock_status.setStringValue(&NSString::from_str(""));
+        root.addSubview(&adblock_status);
+
+        root.addSubview(&label_wide(mtm, "规则更新后对新打开的标签生效", 20.0, 520.0, 420.0));
+
+        // 后台标签休眠：30 分钟没看的标签释放页面进程，切回时重载
+        let tab_sleep = NSButton::checkboxWithTitle_target_action(
+            &NSString::from_str("后台标签休眠（30 分钟没看的标签释放内存，切回时重新加载）"),
+            None,
+            None,
+            mtm,
+        );
+        tab_sleep.setFrame(NSRect::new(NSPoint::new(20.0, 556.0), NSSize::new(400.0, 20.0)));
+        root.addSubview(&tab_sleep);
 
         let save = NSButton::buttonWithTitle_target_action(
             &NSString::from_str("保存"),
@@ -216,7 +309,7 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
             Some(sel!(liteSaveSettings:)),
             mtm,
         );
-        save.setFrame(NSRect::new(NSPoint::new(250.0, 352.0), NSSize::new(80.0, 30.0)));
+        save.setFrame(NSRect::new(NSPoint::new(20.0, 584.0), NSSize::new(80.0, 30.0)));
         save.setKeyEquivalent(&NSString::from_str("\r"));
         root.addSubview(&save);
 
@@ -226,11 +319,11 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
             Some(sel!(liteCancelSettings:)),
             mtm,
         );
-        cancel.setFrame(NSRect::new(NSPoint::new(340.0, 352.0), NSSize::new(80.0, 30.0)));
+        cancel.setFrame(NSRect::new(NSPoint::new(110.0, 584.0), NSSize::new(80.0, 30.0)));
         root.addSubview(&cancel);
 
         SettingsWindow {
-            window,
+            root,
             auto_switch,
             engine,
             homepage,
@@ -238,6 +331,11 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
             slider,
             slider_label,
             download_dir,
+            ask_dl,
+            adblock_enabled,
+            tab_sleep,
+            adblock_status,
+            adblock_subs,
             ua,
             ua_custom,
         }
@@ -254,6 +352,9 @@ pub fn save_and_close() {
         let homepage = sw.homepage.stringValue().to_string();
         let cache = if sw.cache.indexOfSelectedItem() == 1 { "disk" } else { "memory" };
         let dd = sw.download_dir.stringValue().to_string();
+        let ask_dl = sw.ask_dl.state() == 1;
+        let adblock_enabled = sw.adblock_enabled.state() == 1;
+        let tab_sleep = sw.tab_sleep.state() == 1;
         let ua_index = sw.ua.indexOfSelectedItem();
         let ua_custom = sw
             .ua_custom
@@ -278,6 +379,14 @@ pub fn save_and_close() {
                 if !dd.trim().is_empty() && std::path::Path::new(dd.trim()).is_dir() {
                     p.download_dir = dd.trim().to_string();
                 }
+                p.ask_download_path = ask_dl;
+                p.adblock_enabled = adblock_enabled;
+                p.tab_sleep_enabled = tab_sleep;
+                let subs = sw.adblock_subs.stringValue().to_string();
+                let subs = subs.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !subs.is_empty() {
+                    p.adblock_subscriptions = subs;
+                }
                 // 浏览器标识：下拉序号 → 预设；"自定义"时才采用输入框里的版本号
                 let preset = Preset::from_index(ua_index.max(0) as usize, p.ua_custom_major);
                 p.ua_preset = preset.key().to_string();
@@ -289,14 +398,90 @@ pub fn save_and_close() {
             // 浏览器标识对已开标签即时生效（后续请求用新标识，不重载页面）
             sh.apply_user_agent_all();
         });
-        sw.window.orderOut(None);
     });
+    crate::drawer::hide_settings();
 }
 
 pub fn close() {
+    crate::drawer::hide_settings();
+}
+
+// ============ 广告过滤 ============
+
+/// 刷新设置窗口里的广告过滤状态（设置窗口没开着时无操作；由 0.3 秒轮询调用）
+pub fn refresh_adblock_status() {
     SETTINGS.with(|s| {
-        if let Some(sw) = s.borrow().as_ref() {
-            sw.window.orderOut(None);
-        }
+        let slot = s.borrow();
+        let Some(sw) = slot.as_ref() else { return };
+        let (count, updated, error, running) = crate::adblock::status();
+        let text = if running {
+            "正在更新规则…".to_string()
+        } else if let Some(e) = error {
+            format!("⚠ {e}")
+        } else if count > 0 {
+            match updated {
+                Some(t) => format!("已加载 {count} 条 · {}", fmt_time(t)),
+                None => format!("已加载 {count} 条"),
+            }
+        } else {
+            "未加载".to_string()
+        };
+        sw.adblock_status
+            .setStringValue(&NSString::from_str(&text));
     });
+}
+
+/// 当前的订阅地址：优先用设置窗口输入框里尚未保存的值
+fn current_subscriptions() -> String {
+    let from_ui = SETTINGS.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map(|sw| sw.adblock_subs.stringValue().to_string())
+    });
+    if let Some(v) = from_ui {
+        if !v.trim().is_empty() {
+            return v;
+        }
+    }
+    with_shell(|sh| sh.prefs.borrow().adblock_subscriptions.clone()).unwrap_or_default()
+}
+
+/// 手动更新规则：订阅地址（输入框/设置）+ 自定义规则文件 → 后台下载并转换
+pub fn update_adblock() {
+    let subs = current_subscriptions();
+    let custom =
+        std::fs::read_to_string(lite_core::paths::config_dir().join("adblock/custom.txt"))
+            .unwrap_or_default();
+    crate::adblock::update(&subs, &custom);
+    refresh_adblock_status();
+}
+
+/// 用系统默认编辑器打开自定义规则文件（不存在则创建一个带说明的空文件）
+pub fn edit_custom_rules() {
+    let dir = lite_core::paths::config_dir().join("adblock");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("custom.txt");
+    if !path.exists() {
+        let template = "! 自定义广告过滤规则（Adblock Plus 语法），保存后回到设置点「更新规则」生效。\n! 例：\n! ||ads.example.com^\n! example.com##.ad-banner\n";
+        let _ = std::fs::write(&path, template);
+    }
+    let url =
+        objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    let _ = objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url);
+}
+
+fn fmt_time(secs: u64) -> String {
+    unsafe {
+        let t = secs as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        format!(
+            "{}-{:02}-{:02} {:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min
+        )
+    }
 }

@@ -18,7 +18,8 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
     "NSString", "NSBundle", "NSObject", "NSValue", "NSTimer", "NSNotification",
     "NSDictionary", "NSAttributedString", "NSURL", "NSError", "NSDate", "NSArray",
-    "NSURLRequest", "NSURLResponse", "NSData", "NSAutoreleasePool",
+    "NSURLRequest", "NSURLResponse", "NSData", "NSAutoreleasePool", "NSProgress",
+    "NSURLSession", "block2",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSApplication", "NSEvent", "NSResponder", "NSView", "NSWindow",
@@ -28,6 +29,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSSavePanel", "NSAlert", "NSPopUpButton", "NSGraphics", "NSPanel",
     "NSCell", "objc2-core-foundation", "NSSlider", "NSImage",
     "NSTrackingArea", "NSAppearance", "NSImageRep", "NSBitmapImageRep",
+    "NSScrollView", "NSWorkspace", "NSPasteboard", "block2",
 ] }
 objc2-web-kit = { version = "0.3", features = [
     "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWebpagePreferences",
@@ -36,4 +38,5 @@ objc2-web-kit = { version = "0.3", features = [
     "WKWindowFeatures", "WKFrameInfo", "WKSecurityOrigin", "WKBackForwardList",
     "WKPreferences", "WKURLSchemeHandler", "WKURLSchemeTask", "block2",
     "WKUserContentController", "WKUserScript", "WKScriptMessage",
+    "WKContentRuleList", "WKContentRuleListStore",
 ] }

@@ -21,14 +21,26 @@
 // 自检用 #[path] 把整个源码模块包进来，只调用其中一小部分：没被调用的函数在这里是正常的
 #![allow(dead_code)]
 
+#[path = "../src/adblock.rs"]
+mod adblock;
+#[path = "../src/drawer.rs"]
+mod drawer;
+#[path = "../src/bookmarks_panel.rs"]
+mod bookmarks_panel;
 #[path = "../src/delegates.rs"]
 mod delegates;
+#[path = "../src/download_panel.rs"]
+mod download_panel;
+#[path = "../src/downloads.rs"]
+mod downloads;
 #[path = "../src/hover.rs"]
 mod hover;
 #[path = "../src/settings.rs"]
 mod settings;
 #[path = "../src/shell.rs"]
 mod shell;
+#[path = "../src/stats.rs"]
+mod stats;
 #[path = "../src/tabbar.rs"]
 mod tabbar;
 
@@ -74,7 +86,7 @@ fn child() -> i32 {
         // 1–2. 打开设置窗口，像点红钮一样关掉它。放在一层 autoreleasepool 里：
         //      哪怕 AppKit 把 release 丢进池子，出池时也会兑现，下面的存活检查才作数
         let (opened, closable) = objc2::rc::autoreleasepool(|_| {
-            settings::show();
+            shell::with_shell(|sh| sh.toggle_drawer(drawer::Drawer::Settings));
             let w = objc2_app_kit::NSApp(mtm)
                 .windows()
                 .into_iter()
@@ -110,14 +122,14 @@ fn child() -> i32 {
         // 4. 再点一次齿轮：重新打开的应当还是同一个窗口（show 的语义：已存在则置前）
         //    窗口已经没了就跳过——对着悬垂引用调 show 只是把崩溃提前，这一步本身查不出东西
         if alive {
-            settings::show();
+            shell::with_shell(|sh| sh.toggle_drawer(drawer::Drawer::Settings));
             match settings_window(mtm) {
                 Some((a, true)) if a == first => println!("✓ 重新打开的还是同一个窗口，而且上屏了"),
                 Some((a, false)) if a == first => failed.push("重新打开后窗口没有上屏".into()),
                 Some(_) => failed.push("重新打开的是另一个窗口：原来那个被销毁了".into()),
                 None => failed.push("重新打开后找不到设置窗口".into()),
             }
-            settings::close();
+            shell::with_shell(|sh| sh.hide_drawer(drawer::Drawer::Settings));
         }
 
         let _ = std::io::Write::flush(&mut std::io::stdout());

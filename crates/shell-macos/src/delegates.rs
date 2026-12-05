@@ -16,7 +16,6 @@ use objc2::{
     runtime::{NSObject, NSObjectProtocol, ProtocolObject},
     MainThreadMarker, MainThreadOnly,
 };
-use objc2_app_kit::NSSavePanel;
 use objc2_foundation::{NSError, NSString, NSURL, NSURLResponse};
 use objc2_web_kit::{
     WKDownload, WKDownloadDelegate, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
@@ -102,15 +101,32 @@ define_class! {
             download.setDelegate(Some(&shared_download_delegate()));
         }
 
-        /// 导航动作一律放行（target=_blank 的新窗口由 UI delegate 接管）
+        /// 导航动作一律放行；页面要求按下载处理（`<a download>`，含指向文本/PDF 这类
+        /// 可显示类型的链接）时转成下载。只靠响应阶段会把这类链接当页面打开（实测）。
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         unsafe fn decide_action(
             &self,
             _web_view: &WKWebView,
-            _action: &WKNavigationAction,
+            action: &WKNavigationAction,
             decision_handler: &DynBlock<dyn Fn(WKNavigationActionPolicy)>,
         ) {
-            decision_handler.call((WKNavigationActionPolicy::Allow,));
+            let policy = if action.shouldPerformDownload() {
+                WKNavigationActionPolicy::Download
+            } else {
+                WKNavigationActionPolicy::Allow
+            };
+            decision_handler.call((policy,));
+        }
+
+        /// 导航动作变成下载（`<a download>`、blob: 等）：挂上下载 delegate
+        #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+        unsafe fn action_became_download(
+            &self,
+            _web_view: &WKWebView,
+            _navigation_action: &WKNavigationAction,
+            download: &WKDownload,
+        ) {
+            download.setDelegate(Some(&shared_download_delegate()));
         }
     }
 
@@ -168,49 +184,36 @@ define_class! {
     struct LiteDownloadDelegate;
 
     impl LiteDownloadDelegate {
-        /// 保存面板选目标路径；取消则传 null（下载取消）
+        /// 保存位置：交给下载管理器（询问模式排队弹面板；直接模式存下载目录）
         #[unsafe(method(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))]
         unsafe fn decide_destination(
             &self,
-            _download: &WKDownload,
-            _response: &NSURLResponse,
+            download: &WKDownload,
+            response: &NSURLResponse,
             suggested_filename: &NSString,
             completion_handler: &DynBlock<dyn Fn(*mut NSURL)>,
         ) {
-            let mtm = MainThreadMarker::new().unwrap();
-            let panel = NSSavePanel::savePanel(mtm);
-            panel.setNameFieldStringValue(suggested_filename);
-            panel.setCanCreateDirectories(true);
-            if panel.runModal() == 1 {
-                // NSModalResponseOK
-                if let Some(url) = panel.URL() {
-                    // +1 交给 completionHandler（WebKit 侧 retain；微泄漏可忽略）
-                    completion_handler.call((Retained::into_raw(url),));
-                    with_shell(|sh| {
-                        sh.set_status(Some(&format!("↓ 下载中 {}", suggested_filename.to_string())))
-                    });
-                    return;
-                }
-            }
-            completion_handler.call((std::ptr::null_mut(),));
+            crate::downloads::decide_destination(
+                download,
+                response,
+                suggested_filename,
+                completion_handler,
+            );
         }
 
         #[unsafe(method(downloadDidFinish:))]
-        unsafe fn did_finish(&self, _download: &WKDownload) {
-            with_shell(|sh| sh.set_status(Some("✓ 下载完成")));
+        unsafe fn did_finish(&self, download: &WKDownload) {
+            crate::downloads::did_finish(download);
         }
 
         #[unsafe(method(download:didFailWithError:resumeData:))]
         unsafe fn did_fail(
             &self,
-            _download: &WKDownload,
+            download: &WKDownload,
             error: &NSError,
-            _resume_data: Option<&objc2_foundation::NSData>,
+            resume_data: Option<&objc2_foundation::NSData>,
         ) {
-            // -999 = 用户取消
-            if error.code() != -999 {
-                with_shell(|sh| sh.set_status(Some(&format!("⚠ 下载失败：{}", error.localizedDescription()))));
-            }
+            crate::downloads::did_fail(download, error, resume_data);
         }
     }
 

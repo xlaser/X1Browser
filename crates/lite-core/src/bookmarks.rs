@@ -93,6 +93,60 @@ impl Bookmarks {
     pub fn remove(&self, url: &str) {
         self.toggle(url, ""); // toggle 对已存在项即删除
     }
+
+    /// 添加（已存在则不改动）。返回是否新增。
+    pub fn add(&self, url: &str, title: &str) -> bool {
+        if self.contains(url) {
+            return false;
+        }
+        let t = if title.trim().is_empty() {
+            url.to_string()
+        } else {
+            title.to_string()
+        };
+        self.list.borrow_mut().push(Bookmark {
+            title: t,
+            url: url.to_string(),
+        });
+        self.save();
+        true
+    }
+
+    /// 上移一位。返回是否移动。
+    pub fn move_up(&self, url: &str) -> bool {
+        let mut l = self.list.borrow_mut();
+        if let Some(pos) = l.iter().position(|b| b.url == url) {
+            if pos > 0 {
+                l.swap(pos, pos - 1);
+                drop(l);
+                self.save();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 下移一位。返回是否移动。
+    pub fn move_down(&self, url: &str) -> bool {
+        let mut l = self.list.borrow_mut();
+        if let Some(pos) = l.iter().position(|b| b.url == url) {
+            if pos + 1 < l.len() {
+                l.swap(pos, pos + 1);
+                drop(l);
+                self.save();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 批量删除
+    pub fn remove_many(&self, urls: &[String]) {
+        let set: std::collections::HashSet<&str> =
+            urls.iter().map(|s| s.as_str()).collect();
+        self.list.borrow_mut().retain(|b| !set.contains(b.url.as_str()));
+        self.save();
+    }
 }
 
 /// b64/xor 中转：&Vec<u8> → Option<String>
@@ -122,5 +176,34 @@ mod tests {
         assert!(bs2.contains("https://a.example/"));
         assert!(!bs2.toggle("https://a.example/", ""));
         assert!(bs2.all().is_empty());
+    }
+
+    #[test]
+    fn add_move_and_bulk_remove() {
+        let _home = crate::paths::test_support::TempHome::new("bookmarks-ops");
+        let bs = Bookmarks::new();
+        assert!(bs.add("https://a.example/", "A"));
+        assert!(!bs.add("https://a.example/", "A2")); // 已存在不改
+        assert!(bs.add("https://b.example/", "B"));
+        assert!(bs.add("https://c.example/", "C"));
+        // 下移 A：A B C -> B A C
+        assert!(bs.move_down("https://a.example/"));
+        let order: Vec<String> = bs.all().into_iter().map(|b| b.title).collect();
+        assert_eq!(order, vec!["B", "A", "C"]);
+        // 上移 A：B A C -> A B C
+        assert!(bs.move_up("https://a.example/"));
+        let order: Vec<String> = bs.all().into_iter().map(|b| b.title).collect();
+        assert_eq!(order, vec!["A", "B", "C"]);
+        // 顶部不能再上移、底部不能再下移
+        assert!(!bs.move_up("https://a.example/"));
+        assert!(!bs.move_down("https://c.example/"));
+        // 批量删除 A、C
+        bs.remove_many(&["https://a.example/".into(), "https://c.example/".into()]);
+        let order: Vec<String> = bs.all().into_iter().map(|b| b.title).collect();
+        assert_eq!(order, vec!["B"]);
+        // 持久化：重新加载仍是 B
+        let bs2 = Bookmarks::new();
+        assert_eq!(bs2.all().len(), 1);
+        assert_eq!(bs2.all()[0].title, "B");
     }
 }

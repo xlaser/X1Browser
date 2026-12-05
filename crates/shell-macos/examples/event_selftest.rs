@@ -14,14 +14,26 @@
 // 自检用 #[path] 把整个源码模块包进来，只调用其中一小部分：没被调用的函数在这里是正常的
 #![allow(dead_code)]
 
+#[path = "../src/adblock.rs"]
+mod adblock;
+#[path = "../src/drawer.rs"]
+mod drawer;
+#[path = "../src/bookmarks_panel.rs"]
+mod bookmarks_panel;
 #[path = "../src/delegates.rs"]
 mod delegates;
+#[path = "../src/download_panel.rs"]
+mod download_panel;
+#[path = "../src/downloads.rs"]
+mod downloads;
 #[path = "../src/hover.rs"]
 mod hover;
 #[path = "../src/settings.rs"]
 mod settings;
 #[path = "../src/shell.rs"]
 mod shell;
+#[path = "../src/stats.rs"]
+mod stats;
 #[path = "../src/tabbar.rs"]
 mod tabbar;
 

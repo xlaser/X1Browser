@@ -21,14 +21,26 @@
 // 自检用 #[path] 把整个源码模块包进来，只调用其中一小部分：没被调用的函数在这里是正常的
 #![allow(dead_code)]
 
+#[path = "../src/adblock.rs"]
+mod adblock;
+#[path = "../src/drawer.rs"]
+mod drawer;
+#[path = "../src/bookmarks_panel.rs"]
+mod bookmarks_panel;
 #[path = "../src/delegates.rs"]
 mod delegates;
+#[path = "../src/download_panel.rs"]
+mod download_panel;
+#[path = "../src/downloads.rs"]
+mod downloads;
 #[path = "../src/hover.rs"]
 mod hover;
 #[path = "../src/settings.rs"]
 mod settings;
 #[path = "../src/shell.rs"]
 mod shell;
+#[path = "../src/stats.rs"]
+mod stats;
 #[path = "../src/tabbar.rs"]
 mod tabbar;
 
@@ -166,24 +178,24 @@ fn main() {
 
         // 0. 前置：标签能从本机服务加载页面。不成立的话是自检环境有问题（比如明文 HTTP 被拦），不是壳的错
         sh.navigate(&format!("{base}/opener"));
-        if wait_until(5.0, || title_of(&tab0.webview).as_deref() == Some("opener page")) {
+        if wait_until(5.0, || title_of(&tab0.webview().unwrap()).as_deref() == Some("opener page")) {
             println!("✓ 标签能从本机测试服务加载页面");
         } else {
             failed.push(format!(
                 "标签 5 秒内没从本机测试服务加载出页面：自检环境有问题（现在停在 {}）",
-                url_of(&tab0.webview)
+                url_of(&tab0.webview().unwrap())
             ));
         }
 
         // 1. 闸门页：window.open("/", "_self") 是在当前标签里跳转
         let before = sh.tabs.borrow().len();
         sh.navigate(&format!("{base}/"));
-        if wait_until(5.0, || title_of(&tab0.webview).as_deref() == Some("real page")) {
+        if wait_until(5.0, || title_of(&tab0.webview().unwrap()).as_deref() == Some("real page")) {
             println!("✓ 闸门页在当前标签里跳转，到达了真正的页面");
         } else {
             failed.push(format!(
                 "闸门页的 window.open(\"/\", \"_self\") 没有在当前标签里跳转：现在停在 {}",
-                url_of(&tab0.webview)
+                url_of(&tab0.webview().unwrap())
             ));
         }
         let after = sh.tabs.borrow().len();
@@ -197,18 +209,18 @@ fn main() {
             ));
             // 别让它真的去访问搜索引擎
             for t in sh.tabs.borrow()[before..].iter() {
-                t.webview.stopLoading();
+                t.webview().unwrap().stopLoading();
             }
         }
-        if title_of(&tab0.webview).as_deref() == Some("search page") {
+        if title_of(&tab0.webview().unwrap()).as_deref() == Some("search page") {
             failed.push("当前标签自己变成了搜索页".into());
         }
 
         // 2. window.open 开新标签：相对地址要按页面基准解析
         sh.navigate(&format!("{base}/opener"));
-        let _ = wait_until(5.0, || title_of(&tab0.webview).as_deref() == Some("opener page"));
+        let _ = wait_until(5.0, || title_of(&tab0.webview().unwrap()).as_deref() == Some("opener page"));
         let before = sh.tabs.borrow().len();
-        tab0.webview.evaluateJavaScript_completionHandler(
+        tab0.webview().unwrap().evaluateJavaScript_completionHandler(
             &NSString::from_str("window.open('/opened');"),
             None,
         );
@@ -222,15 +234,15 @@ fn main() {
                 failed.push(format!(
                     "新标签的地址是 {got}（期望 {want}）：相对地址没有被按页面基准解析"
                 ));
-                t.webview.stopLoading();
+                t.webview().unwrap().stopLoading();
             }
-            if wait_until(10.0, || title_of(&t.webview).as_deref() == Some("opened page")) {
+            if wait_until(10.0, || title_of(&t.webview().unwrap()).as_deref() == Some("opened page")) {
                 println!("✓ 新标签真的把页面加载完了");
             } else {
                 failed.push(format!(
                     "新标签没有加载出目标页面（现在停在 {}，{}）",
-                    url_of(&t.webview),
-                    load_state_of(&t.webview)
+                    url_of(&t.webview().unwrap()),
+                    load_state_of(&t.webview().unwrap())
                 ));
             }
         } else {
@@ -239,19 +251,19 @@ fn main() {
 
         // 3. 窗口句柄：window.open("about:blank") 返回的窗口要能用（第三方登录弹窗的写法）
         let before = sh.tabs.borrow().len();
-        tab0.webview.evaluateJavaScript_completionHandler(
+        tab0.webview().unwrap().evaluateJavaScript_completionHandler(
             &NSString::from_str("var w = window.open('about:blank'); if (w) { w.location = '/moved'; }"),
             None,
         );
         if wait_until(3.0, || sh.tabs.borrow().len() > before) {
             let t = sh.tabs.borrow()[before].clone();
-            if wait_until(10.0, || title_of(&t.webview).as_deref() == Some("moved page")) {
+            if wait_until(10.0, || title_of(&t.webview().unwrap()).as_deref() == Some("moved page")) {
                 println!("✓ window.open 返回的窗口句柄可用：设置 location 后新标签到达了目标页");
             } else {
                 failed.push(format!(
                     "窗口句柄不可用：设置的 location 没有生效，新标签停在 {}（{}）",
-                    url_of(&t.webview),
-                    load_state_of(&t.webview)
+                    url_of(&t.webview().unwrap()),
+                    load_state_of(&t.webview().unwrap())
                 ));
             }
         } else {

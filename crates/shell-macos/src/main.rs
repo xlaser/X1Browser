@@ -3,7 +3,17 @@
 //! 页面数据默认走 nonPersistentDataStore（纯内存，零落盘）。
 
 #[cfg(target_os = "macos")]
+mod adblock;
+#[cfg(target_os = "macos")]
+mod bookmarks_panel;
+#[cfg(target_os = "macos")]
 mod delegates;
+#[cfg(target_os = "macos")]
+mod download_panel;
+#[cfg(target_os = "macos")]
+mod drawer;
+#[cfg(target_os = "macos")]
+mod downloads;
 #[cfg(target_os = "macos")]
 mod hover;
 #[cfg(target_os = "macos")]
@@ -12,6 +22,8 @@ mod mac;
 mod settings;
 #[cfg(target_os = "macos")]
 mod shell;
+#[cfg(target_os = "macos")]
+mod stats;
 #[cfg(target_os = "macos")]
 mod tabbar;
 

@@ -72,6 +72,11 @@ define_class! {
             });
         }
 
+        #[unsafe(method(liteShowBookmarks:))]
+        unsafe fn lite_show_bookmarks(&self, _sender: Option<&AnyObject>) {
+            with_shell(|sh| sh.toggle_drawer(crate::drawer::Drawer::Bookmarks));
+        }
+
         #[unsafe(method(liteToggleBookmark:))]
         unsafe fn lite_toggle_bookmark(&self, _sender: Option<&AnyObject>) {
             with_shell(|sh| sh.toggle_bookmark_current());
@@ -148,7 +153,7 @@ define_class! {
 
         #[unsafe(method(liteShowSettings:))]
         unsafe fn lite_show_settings(&self, _sender: Option<&AnyObject>) {
-            crate::settings::show();
+            with_shell(|sh| sh.toggle_drawer(crate::drawer::Drawer::Settings));
         }
 
         #[unsafe(method(liteSaveSettings:))]
@@ -161,6 +166,21 @@ define_class! {
             crate::settings::close();
         }
 
+        #[unsafe(method(liteShowStats:))]
+        unsafe fn lite_show_stats(&self, _sender: Option<&AnyObject>) {
+            with_shell(|sh| sh.toggle_drawer(crate::drawer::Drawer::Stats));
+        }
+
+        #[unsafe(method(liteAdblockUpdate:))]
+        unsafe fn lite_adblock_update(&self, _sender: Option<&AnyObject>) {
+            crate::settings::update_adblock();
+        }
+
+        #[unsafe(method(liteAdblockRules:))]
+        unsafe fn lite_adblock_rules(&self, _sender: Option<&AnyObject>) {
+            crate::settings::edit_custom_rules();
+        }
+
         #[unsafe(method(liteCacheSlider:))]
         unsafe fn lite_cache_slider(&self, _sender: Option<&AnyObject>) {
             crate::settings::update_slider_label();
@@ -169,6 +189,12 @@ define_class! {
         #[unsafe(method(liteUaPreset:))]
         unsafe fn lite_ua_preset(&self, _sender: Option<&AnyObject>) {
             crate::settings::update_ua_fields();
+        }
+
+        /// 窗口尺寸变化：抽屉固定时内容区要让出/收回空间
+        #[unsafe(method(liteWindowDidResize:))]
+        unsafe fn lite_window_did_resize(&self, _notification: Option<&AnyObject>) {
+            with_shell(|sh| sh.apply_layout());
         }
 
         /// 主窗口被关掉 = 退出应用。否则应用会留在 dock 里，成了一个点不开的图标

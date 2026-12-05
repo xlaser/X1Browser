@@ -29,6 +29,14 @@ pub struct Prefs {
     pub ua_preset: String,
     /// 自定义标识的 Chrome 主版本号（ua_preset == "custom" 时生效；0 = 未填，按最新稳定版）
     pub ua_custom_major: u32,
+    /// 启用广告过滤
+    pub adblock_enabled: bool,
+    /// 后台标签休眠（30 分钟没看的标签释放页面进程）
+    pub tab_sleep_enabled: bool,
+    /// 广告过滤规则订阅地址（空格分隔）
+    pub adblock_subscriptions: String,
+    /// 显示横向收藏栏（隐藏不删数据）
+    pub bookmark_bar_visible: bool,
 }
 
 impl Default for Prefs {
@@ -45,6 +53,10 @@ impl Default for Prefs {
             download_dir: crate::paths::downloads_dir().to_string_lossy().to_string(),
             ua_preset: "chrome".into(),
             ua_custom_major: 0,
+            adblock_enabled: true,
+            tab_sleep_enabled: true,
+            adblock_subscriptions: crate::adblock::DEFAULT_SUBSCRIPTIONS.to_string(),
+            bookmark_bar_visible: true,
         }
     }
 }
@@ -105,6 +117,21 @@ impl Prefs {
                             p.ua_preset = v.to_string();
                         }
                     }
+                    "adblock_enabled" => {
+                        p.adblock_enabled = v.trim() != "false"
+                    }
+                    "tab_sleep_enabled" => {
+                        p.tab_sleep_enabled = v.trim() != "false"
+                    }
+                    "adblock_subscriptions" => {
+                        let s = v.trim();
+                        if !s.is_empty() {
+                            p.adblock_subscriptions = s.to_string();
+                        }
+                    }
+                    "bookmark_bar_visible" => {
+                        p.bookmark_bar_visible = v.trim() != "false"
+                    }
                     "ua_custom_major" => {
                         if let Ok(n) = v.trim().parse::<u32>() {
                             // 版本号至少为 1；上限只防手滑多敲几位
@@ -126,10 +153,12 @@ impl Prefs {
 
     pub fn save(&self) {
         let plain = format!(
-            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\n",
+            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\n",
             self.auto_switch_new_tab, self.search_engine, self.homepage,
             self.tab_min_width, self.tab_max_width, self.cache_backend, self.cache_quota_mb,
-            self.ask_download_path, self.download_dir, self.ua_preset, self.ua_custom_major
+            self.ask_download_path, self.download_dir, self.ua_preset, self.ua_custom_major,
+            self.adblock_enabled, self.tab_sleep_enabled, self.adblock_subscriptions,
+            self.bookmark_bar_visible
         );
         let enc = format!("LSET1:{}", crate::crypto::encrypt_ini(&plain));
         let _ = std::fs::write(Prefs::path(), enc);
@@ -154,10 +183,12 @@ mod tests {
         let mut p = Prefs::default();
         p.homepage = "https://example.org/".into();
         p.cache_backend = "disk".into();
+        p.bookmark_bar_visible = false;
         p.save();
         let q = Prefs::load();
         assert_eq!(q.homepage, "https://example.org/");
         assert_eq!(q.cache_backend, "disk");
+        assert!(!q.bookmark_bar_visible);
     }
 
     #[test]

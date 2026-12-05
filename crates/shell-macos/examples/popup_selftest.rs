@@ -14,14 +14,26 @@
 // 自检用 #[path] 把整个源码模块包进来，只调用其中一小部分：没被调用的函数在这里是正常的
 #![allow(dead_code)]
 
+#[path = "../src/adblock.rs"]
+mod adblock;
+#[path = "../src/drawer.rs"]
+mod drawer;
+#[path = "../src/bookmarks_panel.rs"]
+mod bookmarks_panel;
 #[path = "../src/delegates.rs"]
 mod delegates;
+#[path = "../src/download_panel.rs"]
+mod download_panel;
+#[path = "../src/downloads.rs"]
+mod downloads;
 #[path = "../src/hover.rs"]
 mod hover;
 #[path = "../src/settings.rs"]
 mod settings;
 #[path = "../src/shell.rs"]
 mod shell;
+#[path = "../src/stats.rs"]
+mod stats;
 #[path = "../src/tabbar.rs"]
 mod tabbar;
 
@@ -79,26 +91,26 @@ fn main() {
         // 0. 等首屏自己的加载结束，再换成测试页。以页面标题为准：loading 标志分不清
         //    前一次加载的结束和这一次的开始，抢着发会被前一次的结束事件骗过去
         let _ = wait_until(5.0, || !tab0.loading.get());
-        tab0.webview.loadHTMLString_baseURL(&NSString::from_str(PAGE), None);
-        if wait_until(5.0, || title_of(&tab0.webview).as_deref() == Some("before")) {
+        tab0.webview().unwrap().loadHTMLString_baseURL(&NSString::from_str(PAGE), None);
+        if wait_until(5.0, || title_of(&tab0.webview().unwrap()).as_deref() == Some("before")) {
             println!("✓ 测试页面加载完成");
         } else {
             failed.push("测试页面 5 秒内没加载完：自检本身有问题".into());
         }
 
         // 1. 源 web view 必须挂着 UI delegate：没有它，target=_blank 的导航会被 WebKit 取消
-        if tab0.webview.UIDelegate().is_some() {
+        if tab0.webview().unwrap().UIDelegate().is_some() {
             println!("✓ web view 挂了 UI delegate");
         } else {
             failed.push("web view 没有 UI delegate：target=_blank 的导航会被 WebKit 取消".into());
         }
 
         // 2. 点击链接：evaluateJavaScript 自带用户手势，等同用户点击
-        tab0.webview.evaluateJavaScript_completionHandler(
+        tab0.webview().unwrap().evaluateJavaScript_completionHandler(
             &NSString::from_str("document.getElementById('l').click();"),
             None,
         );
-        if wait_until(2.0, || title_of(&tab0.webview).as_deref() == Some("clicked")) {
+        if wait_until(2.0, || title_of(&tab0.webview().unwrap()).as_deref() == Some("clicked")) {
             println!("✓ 点击到达了页面");
         } else {
             failed.push("点击没有到达页面（标题没变）：自检本身有问题".into());
@@ -127,14 +139,14 @@ fn main() {
             }
             // 壳不往页面里注入脚本：window.open 交给 WebKit 原生处理。
             // 注入覆写曾把洛谷闸门页的 window.open("/", "_self") 变成搜索"/"（见 window_open_selftest）
-            let scripts = t1.webview.configuration().userContentController().userScripts().len();
+            let scripts = t1.webview().unwrap().configuration().userContentController().userScripts().len();
             if scripts == 0 {
                 println!("✓ 壳没有往页面注入脚本（window.open 由 WebKit 原生处理）");
             } else {
                 failed.push(format!("新标签配置里有 {scripts} 个注入脚本（期望 0）：window.open 不能被覆写"));
             }
             let auto = sh.prefs.borrow().auto_switch_new_tab;
-            let ok = if auto { sh.current.get() == 1 } else { t1.webview.isHidden() };
+            let ok = if auto { sh.current.get() == 1 } else { t1.webview().unwrap().isHidden() };
             if ok {
                 println!("✓ 显示与否遵循设置（自动切换新标签 = {auto}）");
             } else {

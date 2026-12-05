@@ -25,6 +25,11 @@ cp "$BIN" "$APP/Contents/MacOS/x1-browser-macos"
 [ -f platform/macos/resources/mac/x1-browser-macos.icns ] && \
   cp platform/macos/resources/mac/x1-browser-macos.icns "$APP/Contents/Resources/"
 
+# 广告过滤的完整规则随应用分发（首次启动无需联网；GPLv3，LICENSES.md 一起带上）
+if [ -d platform/macos/resources/adblock ]; then
+  cp -R platform/macos/resources/adblock "$APP/Contents/Resources/"
+fi
+
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

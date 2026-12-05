@@ -112,23 +112,21 @@ find_identity() {
   echo "   签名证书：${IDENTITY}"
 }
 
-# notarytool 的凭据存在钥匙串：服务名 com.apple.gke.notary.tool，账户名即配置名
-notary_profile_in_keychain() {
-  security find-generic-password -s com.apple.gke.notary.tool -a "${NOTARY_PROFILE}" >/dev/null 2>&1
+# notarytool 的凭据存在钥匙串里，但 service/account 的命名在不同 macOS 版本上
+# 不固定（`security find-generic-password` 查不到不代表没配），所以直接用
+# notarytool history 做一次真实校验（会联网；dry-run 不联网，只提示无法确认）。
+notary_profile_works() {
+  xcrun notarytool history --keychain-profile "${NOTARY_PROFILE}" >/dev/null 2>&1
 }
 
 # 保证公证凭据可用：已配置就直接用；没配置就引导配置一次
 ensure_notary_profile() {
   local way apple_id team key_path key_id issuer
-  if notary_profile_in_keychain; then
-    return 0
-  fi
   if [ "${DRY}" -eq 1 ]; then
-    echo "   尚未配置公证凭据（正式运行时会引导配置，配置名 ${NOTARY_PROFILE}）"
+    echo "   dry-run 未联网校验公证凭据；正式运行会用「notarytool history」确认（配置名 ${NOTARY_PROFILE}）"
     return 0
   fi
-  # 钥匙串的存储方式万一与上面的查询不符，这里向 Apple 核实一次再决定要不要引导
-  if xcrun notarytool history --keychain-profile "${NOTARY_PROFILE}" >/dev/null 2>&1; then
+  if notary_profile_works; then
     return 0
   fi
   [ -t 0 ] || die "尚未配置公证凭据，且当前无法交互。请先手动执行：xcrun notarytool store-credentials ${NOTARY_PROFILE}"
@@ -175,8 +173,10 @@ submit_notarization() {
   out="$(xcrun notarytool submit "${zip}" --keychain-profile "${NOTARY_PROFILE}" --wait --output-format json 2>&1)"
   set -e
   printf '%s\n' "${out}" > "${STAGE}/notary-result.txt"
-  id="$(printf '%s\n' "${out}" | sed -nE 's/^[[:space:]]*"id"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n 1)"
-  status="$(printf '%s\n' "${out}" | sed -nE 's/^[[:space:]]*"status"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n 1)"
+  # notarytool 的 JSON 可能是单行，也可能是多行缩进格式（不同版本/终端下不同），
+  # 解析时不要锚定行首，单行和多行都能取到。
+  id="$(printf '%s\n' "${out}" | sed -nE 's/.*"id"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n 1)"
+  status="$(printf '%s\n' "${out}" | sed -nE 's/.*"status"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n 1)"
   if [ "${status}" = "Accepted" ]; then
     echo "   公证通过。"
     return 0

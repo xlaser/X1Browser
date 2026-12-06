@@ -2,8 +2,8 @@
 //!
 //!   cargo run -p shell-macos --example stats_selftest
 //!
-//! 打开两个 about:blank 标签，打印面板统计（phys_footprint），并做基本断言：
-//! 内核只列 X1Browser + 自己的 GPU/Networking，网页只列自己的标签页进程。
+//! 打开两个 about:blank 标签，打印面板统计（phys_footprint），并验证打开立即、
+//! 关闭十秒低频采样且零重绘、重开立即，以及临时 HOME 中无状态历史落盘。
 
 #![allow(dead_code)]
 
@@ -42,7 +42,7 @@ use objc2_app_kit::NSApplicationActivationPolicy;
 use objc2_foundation::NSString;
 use shell::Shell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn pump(seconds: f64) {
     unsafe {
@@ -65,6 +65,34 @@ fn wait_until(sh: &Rc<Shell>, timeout: f64, mut f: impl FnMut() -> bool) -> bool
         pump(0.05);
     }
     f()
+}
+
+fn file_fingerprint(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, (u64, SystemTime)> {
+    fn visit(
+        dir: &std::path::Path,
+        root: &std::path::Path,
+        out: &mut std::collections::BTreeMap<std::path::PathBuf, (u64, SystemTime)>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                visit(&path, root, out);
+            } else if kind.is_file() {
+                let metadata = entry.metadata().unwrap();
+                out.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    (metadata.len(), metadata.modified().unwrap_or(UNIX_EPOCH)),
+                );
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    visit(root, root, &mut out);
+    out
 }
 
 fn main() {
@@ -90,7 +118,7 @@ fn main() {
         sh.new_tab("about:blank");
         // 等两个 WebContent 进程都起来并产生内存
         let ready = wait_until(&sh, 10.0, || {
-            stats::report_text().contains("[网页独占]") && stats::page_memory_total() > 0
+            stats::report_text().contains("[网页]") && stats::page_memory_total() > 0
         });
 
         println!("{}", stats::report_text());
@@ -104,14 +132,75 @@ fn main() {
             }
         }
 
-        let ok = ready
-            && stats::page_memory_total() > 0
-            && !sh.window.isVisible();
+        let processes_complete = ready
+            && !stats::report_text().contains("[读取失败]")
+            && stats::page_memory_total() > 0;
+        if !processes_complete {
+            println!("❌ 进程读取不完整");
+            std::process::exit(1);
+        }
+
+        let files_before = file_fingerprint(&root);
+        let (before_samples, before_redraws) = stats::debug_counters();
+        sh.stats_drawer.setHidden(false);
+        stats::refresh_data();
+        let (open_samples, open_redraws) = stats::debug_counters();
+        assert_eq!(
+            open_samples,
+            before_samples + 1,
+            "进程读取不完整：打开必须立即追加有效样本"
+        );
+        assert_eq!(
+            open_redraws,
+            before_redraws + 1,
+            "打开必须重绘一次"
+        );
+        println!(
+            "打开立即采样: 样本 {} -> {}，重绘 {} -> {}",
+            before_samples, open_samples, before_redraws, open_redraws
+        );
+
+        sh.stats_drawer.setHidden(true);
+        let (hidden_samples, hidden_redraws) = stats::debug_counters();
+        let hidden_until = Instant::now() + Duration::from_secs(11);
+        while Instant::now() < hidden_until {
+            sh.poll_current();
+            pump(0.05);
+        }
+        let (after_samples, after_redraws) = stats::debug_counters();
+        assert!(
+            after_samples >= hidden_samples + 1,
+            "进程读取不完整：关闭后十秒仍记录总量"
+        );
+        assert_eq!(after_redraws, hidden_redraws, "关闭后不得重绘");
+        println!(
+            "关闭 11 秒: 样本 {} -> {}，重绘 {} -> {}",
+            hidden_samples, after_samples, hidden_redraws, after_redraws
+        );
+
+        sh.stats_drawer.setHidden(false);
+        stats::refresh_data();
+        let (reopened_samples, _) = stats::debug_counters();
+        assert_eq!(
+            reopened_samples,
+            after_samples + 1,
+            "进程读取不完整：重开不等待下一秒"
+        );
+        println!("重开立即采样: 样本 {} -> {}", after_samples, reopened_samples);
+
+        let files_after = file_fingerprint(&root);
+        let files_unchanged = files_after == files_before;
+        assert_eq!(files_after, files_before, "状态采样不得创建或修改历史文件");
+        sh.stats_drawer.setHidden(true);
+        assert!(!sh.window.isVisible());
+
+        let ok = ready && processes_complete && files_unchanged && !sh.window.isVisible();
         if ok {
+            println!("无状态历史落盘");
             println!("✅ 状态面板自检通过");
             std::process::exit(0);
         } else {
-            println!("❌ 状态面板自检失败（没有读到网页进程内存）");
+            println!("❌ 状态面板自检失败（进程读取或调度检查失败）");
             std::process::exit(1);
         }
     });

@@ -1849,7 +1849,7 @@ impl Shell {
         // 广告过滤：后台转换/下载完成后在这里编译并挂载
         crate::adblock::poll();
         crate::settings::refresh_adblock_status();
-        crate::stats::refresh_if_open();
+        crate::stats::tick();
         // 标题晚于 didFinish 到达时，补写历史标题（History 去重）。
         // 只补当前这条记录，不因为切换标签就把旧页面重新记一遍。
         if !t.loading.get() {

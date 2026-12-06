@@ -208,10 +208,45 @@ fn collect_snapshot() -> Result<StatsSnapshot, CollectError> {
 
 // ============ 状态与视图 ============
 
+fn due_at(last: Option<Duration>, elapsed: Duration, visible: bool) -> bool {
+    let interval = if visible {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(10)
+    };
+    match last {
+        Some(last) => elapsed.saturating_sub(last) >= interval,
+        None => elapsed >= Duration::from_secs(10),
+    }
+}
+
+struct SamplingSchedule {
+    started_at: Instant,
+    last_elapsed: Option<Duration>,
+}
+
+impl SamplingSchedule {
+    fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            last_elapsed: None,
+        }
+    }
+}
+
 thread_local! {
     static STATS: RefCell<DashboardState> = RefCell::new(DashboardState::default());
     static WINDOW: RefCell<Option<view::StatsContent>> = const { RefCell::new(None) };
-    static LAST_REFRESH: Cell<Option<Instant>> = const { Cell::new(None) };
+    static SCHEDULE: RefCell<SamplingSchedule> = RefCell::new(SamplingSchedule::new());
+    static REDRAWS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[doc(hidden)]
+#[allow(dead_code)] // 由不上屏自检使用；主程序无需读取诊断计数。
+pub fn debug_counters() -> (usize, u64) {
+    let samples = STATS.with(|slot| slot.borrow().history.len());
+    let redraws = REDRAWS.with(Cell::get);
+    (samples, redraws)
 }
 
 /// 状态抽屉的内容视图（由 Shell 创建一次）。
@@ -263,38 +298,45 @@ pub(super) fn toggle_process_expansion() {
     });
 }
 
-/// 只刷新数据（不动抽屉显隐）。
-pub fn refresh_data() {
-    refresh();
+/// 由现有 0.3 秒轮询驱动：可见时每秒采样并重绘，不可见时每十秒只采样。
+pub fn tick() {
+    let visible = with_shell(|sh| !sh.stats_drawer.isHidden()).unwrap_or(false);
+    SCHEDULE.with(|schedule| {
+        let mut schedule = schedule.borrow_mut();
+        let elapsed = schedule.started_at.elapsed();
+        if !due_at(schedule.last_elapsed, elapsed, visible) {
+            return;
+        }
+        schedule.last_elapsed = Some(elapsed);
+        drop(schedule);
+        sample_and_maybe_redraw(visible);
+    });
 }
 
-fn refresh() {
+/// 打开抽屉时立即采样并重绘，同时重置统一调度时钟的最近采样点。
+pub fn refresh_data() {
+    SCHEDULE.with(|schedule| {
+        let mut schedule = schedule.borrow_mut();
+        let elapsed = schedule.started_at.elapsed();
+        schedule.last_elapsed = Some(elapsed);
+    });
+    sample_and_maybe_redraw(true);
+}
+
+fn sample_and_maybe_redraw(redraw: bool) {
     match collect_snapshot() {
         Ok(snapshot) => STATS.with(|slot| slot.borrow_mut().accept(snapshot)),
         Err(_) => STATS.with(|slot| slot.borrow_mut().reject_sample()),
     }
-    update_layout();
-    WINDOW.with(|slot| {
-        if let Some(content) = slot.borrow().as_ref() {
-            content.redraw();
-        }
-    });
-    LAST_REFRESH.with(|last| last.set(Some(Instant::now())));
-}
-
-/// 窗口开着时由现有轮询调用；Task 4 继续保持一秒节流。
-pub fn refresh_if_open() {
-    let visible = with_shell(|sh| !sh.stats_drawer.isHidden()).unwrap_or(false);
-    if !visible {
-        return;
+    if redraw {
+        REDRAWS.with(|count| count.set(count.get() + 1));
+        update_layout();
+        WINDOW.with(|slot| {
+            if let Some(content) = slot.borrow().as_ref() {
+                content.redraw();
+            }
+        });
     }
-    if let Some(last) = LAST_REFRESH.with(|last| last.get()) {
-        if last.elapsed() < Duration::from_secs(1) {
-            return;
-        }
-    }
-    LAST_REFRESH.with(|last| last.set(Some(Instant::now())));
-    refresh();
 }
 
 fn fmt(bytes: u64) -> String {
@@ -367,5 +409,22 @@ pub fn report_text() -> String {
             }
             out
         }
+    }
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    #[test]
+    fn visible_and_hidden_have_independent_deadlines() {
+        assert!(!due_at(None, Duration::from_secs(9), false));
+        assert!(due_at(None, Duration::from_secs(10), false));
+        let sampled_at_10 = Some(Duration::from_secs(10));
+        assert!(!due_at(sampled_at_10, Duration::from_millis(10_900), true));
+        assert!(due_at(sampled_at_10, Duration::from_secs(11), true));
+        let sampled_at_11 = Some(Duration::from_secs(11));
+        assert!(!due_at(sampled_at_11, Duration::from_secs(20), false));
+        assert!(due_at(sampled_at_11, Duration::from_secs(21), false));
     }
 }

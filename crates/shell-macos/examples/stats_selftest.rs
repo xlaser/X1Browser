@@ -132,9 +132,8 @@ fn main() {
             }
         }
 
-        let processes_complete = ready
-            && !stats::report_text().contains("[读取失败]")
-            && stats::page_memory_total() > 0;
+        let processes_complete =
+            ready && !stats::report_text().contains("[读取失败]") && stats::page_memory_total() > 0;
         if !processes_complete {
             println!("❌ 进程读取不完整");
             std::process::exit(1);
@@ -150,11 +149,7 @@ fn main() {
             before_samples + 1,
             "进程读取不完整：打开必须立即追加有效样本"
         );
-        assert_eq!(
-            open_redraws,
-            before_redraws + 1,
-            "打开必须重绘一次"
-        );
+        assert_eq!(open_redraws, before_redraws + 1, "打开必须重绘一次");
         println!(
             "打开立即采样: 样本 {} -> {}，重绘 {} -> {}",
             before_samples, open_samples, before_redraws, open_redraws
@@ -186,7 +181,10 @@ fn main() {
             after_samples + 1,
             "进程读取不完整：重开不等待下一秒"
         );
-        println!("重开立即采样: 样本 {} -> {}", after_samples, reopened_samples);
+        println!(
+            "重开立即采样: 样本 {} -> {}",
+            after_samples, reopened_samples
+        );
 
         let files_after = file_fingerprint(&root);
         let files_unchanged = files_after == files_before;

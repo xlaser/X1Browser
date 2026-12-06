@@ -25,7 +25,9 @@ pub struct ChartPoint {
 }
 
 #[derive(Debug)]
-pub struct ChartSegment { pub points: Vec<ChartPoint> }
+pub struct ChartSegment {
+    pub points: Vec<ChartPoint>,
+}
 
 #[derive(Debug)]
 pub struct ChartGeometry {
@@ -36,7 +38,10 @@ pub struct ChartGeometry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Baseline { RecordStart, TenMinutes }
+pub enum Baseline {
+    RecordStart,
+    TenMinutes,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrendSummary {
@@ -53,7 +58,11 @@ pub struct TrendHistory {
 
 impl TrendHistory {
     pub fn push(&mut self, sample: TrendSample) {
-        if self.samples.back().is_some_and(|last| sample.wall_time < last.wall_time) {
+        if self
+            .samples
+            .back()
+            .is_some_and(|last| sample.wall_time < last.wall_time)
+        {
             self.samples.clear();
         }
         self.samples.push_back(sample);
@@ -64,9 +73,15 @@ impl TrendHistory {
         }
     }
 
-    pub fn samples(&self) -> impl Iterator<Item = &TrendSample> { self.samples.iter() }
-    pub fn len(&self) -> usize { self.samples.len() }
-    pub fn is_empty(&self) -> bool { self.samples.is_empty() }
+    pub fn samples(&self) -> impl Iterator<Item = &TrendSample> {
+        self.samples.iter()
+    }
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
 
     pub fn summary(&self) -> Option<TrendSummary> {
         if self.is_empty() {
@@ -75,23 +90,34 @@ impl TrendHistory {
         let first = self.samples.front()?;
         let last = self.samples.back()?;
         let peak = self.samples.iter().map(|s| s.total_bytes).max()?;
-        let span = last.wall_time.duration_since(first.wall_time).unwrap_or(Duration::ZERO);
+        let span = last
+            .wall_time
+            .duration_since(first.wall_time)
+            .unwrap_or(Duration::ZERO);
         Some(TrendSummary {
             current_bytes: last.total_bytes,
             peak_bytes: peak,
             delta_bytes: last.total_bytes as i128 - first.total_bytes as i128,
-            baseline: if span >= WINDOW { Baseline::TenMinutes } else { Baseline::RecordStart },
+            baseline: if span >= WINDOW {
+                Baseline::TenMinutes
+            } else {
+                Baseline::RecordStart
+            },
         })
     }
 }
 
 fn nice_step_at_least(value: u64) -> u64 {
-    if value <= 1 { return 1; }
+    if value <= 1 {
+        return 1;
+    }
     let exponent = (value as f64).log10().floor().max(0.0) as u32;
     let base = 10u64.saturating_pow(exponent);
     for multiplier in [1, 2, 5, 10] {
         if let Some(step) = base.checked_mul(multiplier) {
-            if step >= value { return step.max(1); }
+            if step >= value {
+                return step.max(1);
+            }
         }
     }
     u64::MAX / 2
@@ -109,17 +135,24 @@ fn scale_from_range(min_bytes: u64, max_bytes: u64) -> Scale {
     let mut step = nice_step_at_least((span / 2) as u64);
     loop {
         let low = (raw_low / step).saturating_mul(step);
-        let high = (u128::from(low) + u128::from(step) * 2)
-            .min(u128::from(u64::MAX)) as u64;
+        let high = (u128::from(low) + u128::from(step) * 2).min(u128::from(u64::MAX)) as u64;
         if high >= raw_high || step >= u64::MAX / 4 {
             let mid = u128::from(low) + u128::from(step);
             if low <= min_bytes && high >= max_bytes && mid < u128::from(high) {
-                return Scale { min_bytes: low, max_bytes: high, ticks: [low, mid as u64, high] };
+                return Scale {
+                    min_bytes: low,
+                    max_bytes: high,
+                    ticks: [low, mid as u64, high],
+                };
             }
             let low = low.min(u64::MAX - 2);
             let high = u64::MAX;
             let mid = low + (high - low) / 2;
-            return Scale { min_bytes: low, max_bytes: high, ticks: [low, mid, high] };
+            return Scale {
+                min_bytes: low,
+                max_bytes: high,
+                ticks: [low, mid, high],
+            };
         }
         step = nice_step_at_least(step.saturating_add(1));
     }
@@ -128,14 +161,23 @@ fn scale_from_range(min_bytes: u64, max_bytes: u64) -> Scale {
 pub fn geometry(history: &TrendHistory, width: f64, height: f64) -> Option<ChartGeometry> {
     let first = *history.samples.front()?;
     let last = *history.samples.back()?;
-    let span = last.wall_time.duration_since(first.wall_time).unwrap_or(Duration::ZERO);
+    let span = last
+        .wall_time
+        .duration_since(first.wall_time)
+        .unwrap_or(Duration::ZERO);
     let start = if span >= WINDOW {
-        last.wall_time.checked_sub(WINDOW).unwrap_or(first.wall_time)
+        last.wall_time
+            .checked_sub(WINDOW)
+            .unwrap_or(first.wall_time)
     } else {
         first.wall_time
     };
-    let seconds = last.wall_time.duration_since(start).unwrap_or(Duration::ZERO).as_secs_f64();
-    let (min, max) = history.samples.iter().fold((u64::MAX, 0), |(lo, hi), s| {
+    let seconds = last
+        .wall_time
+        .duration_since(start)
+        .unwrap_or(Duration::ZERO)
+        .as_secs_f64();
+    let (min, max) = history.samples().fold((u64::MAX, 0), |(lo, hi), s| {
         (lo.min(s.total_bytes), hi.max(s.total_bytes))
     });
     let scale = scale_from_range(min, max);
@@ -143,45 +185,86 @@ pub fn geometry(history: &TrendHistory, width: f64, height: f64) -> Option<Chart
     let mut segments: Vec<ChartSegment> = Vec::new();
     let mut previous: Option<TrendSample> = None;
 
-    for &sample in &history.samples {
-        if previous.is_some_and(|p| sample.wall_time.duration_since(p.wall_time)
-            .map(|d| d > GAP).unwrap_or(true))
-        {
+    for &sample in history.samples() {
+        if previous.is_some_and(|p| {
+            sample
+                .wall_time
+                .duration_since(p.wall_time)
+                .map(|d| d > GAP)
+                .unwrap_or(true)
+        }) {
             if segments.last().is_some_and(|s| !s.points.is_empty()) {
                 segments.push(ChartSegment { points: Vec::new() });
             }
         }
-        if segments.is_empty() { segments.push(ChartSegment { points: Vec::new() }); }
-        let elapsed = sample.wall_time.duration_since(start).unwrap_or(Duration::ZERO).as_secs_f64();
-        let x = if seconds == 0.0 { width } else { elapsed / seconds * width };
-        let y = height - (sample.total_bytes.saturating_sub(scale.min_bytes)) as f64 / y_range * height;
-        segments.last_mut().unwrap().points.push(ChartPoint { x, y, sample });
+        if segments.is_empty() {
+            segments.push(ChartSegment { points: Vec::new() });
+        }
+        let elapsed = sample
+            .wall_time
+            .duration_since(start)
+            .unwrap_or(Duration::ZERO)
+            .as_secs_f64();
+        let x = if seconds == 0.0 {
+            width
+        } else {
+            elapsed / seconds * width
+        };
+        let y =
+            height - (sample.total_bytes.saturating_sub(scale.min_bytes)) as f64 / y_range * height;
+        segments
+            .last_mut()
+            .unwrap()
+            .points
+            .push(ChartPoint { x, y, sample });
         previous = Some(sample);
     }
-    Some(ChartGeometry { scale, start, end: last.wall_time, segments })
+    Some(ChartGeometry {
+        scale,
+        start,
+        end: last.wall_time,
+        segments,
+    })
 }
 
 pub fn nearest(geometry: &ChartGeometry, x: f64) -> Option<ChartPoint> {
-    geometry.segments.iter().flat_map(|s| &s.points)
-        .min_by(|a, b| (a.x - x).abs().total_cmp(&(b.x - x).abs())).copied()
+    geometry
+        .segments
+        .iter()
+        .flat_map(|s| &s.points)
+        .min_by(|a, b| (a.x - x).abs().total_cmp(&(b.x - x).abs()))
+        .copied()
 }
 
 pub fn composition_parts(kernel: u64, pages: u64) -> [f64; 2] {
     let total = kernel as f64 + pages as f64;
-    if total == 0.0 { [0.0, 0.0] } else { [kernel as f64 / total, pages as f64 / total] }
+    if total == 0.0 {
+        [0.0, 0.0]
+    } else {
+        [kernel as f64 / total, pages as f64 / total]
+    }
 }
 
 pub fn bar_fraction(bytes: u64, max_bytes: u64) -> f64 {
-    if max_bytes == 0 { 0.0 } else { (bytes as f64 / max_bytes as f64).clamp(0.0, 1.0) }
+    if max_bytes == 0 {
+        0.0
+    } else {
+        (bytes as f64 / max_bytes as f64).clamp(0.0, 1.0)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn at(seconds: u64) -> SystemTime { UNIX_EPOCH + Duration::from_secs(seconds) }
+    fn at(seconds: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(seconds)
+    }
     fn sample(seconds: u64, mb: u64) -> TrendSample {
-        TrendSample { wall_time: at(seconds), total_bytes: mb * 1024 * 1024 }
+        TrendSample {
+            wall_time: at(seconds),
+            total_bytes: mb * 1024 * 1024,
+        }
     }
 
     #[test]
@@ -192,8 +275,10 @@ mod tests {
         h.push(sample(600, 120));
         assert_eq!(h.len(), 3, "恰好 600 秒前的样本仍保留");
         h.push(sample(601, 130));
-        assert_eq!(h.samples().map(|s| s.total_bytes).collect::<Vec<_>>(),
-                   vec![110 * 1024 * 1024, 120 * 1024 * 1024, 130 * 1024 * 1024]);
+        assert_eq!(
+            h.samples().map(|s| s.total_bytes).collect::<Vec<_>>(),
+            vec![110 * 1024 * 1024, 120 * 1024 * 1024, 130 * 1024 * 1024]
+        );
     }
 
     #[test]
@@ -284,7 +369,11 @@ mod tests {
         assert_eq!(g.segments[0].points.len(), 2);
         assert_eq!(g.segments[1].points.len(), 1);
         assert!(g.segments[0].points[1].x > g.segments[0].points[0].x);
-        assert!(g.segments.iter().flat_map(|s| &s.points).all(|p| p.x.is_finite() && p.y.is_finite()));
+        assert!(g
+            .segments
+            .iter()
+            .flat_map(|s| &s.points)
+            .all(|p| p.x.is_finite() && p.y.is_finite()));
     }
 
     #[test]
@@ -297,7 +386,10 @@ mod tests {
         let first_x = g.segments[0].points[0].x;
         let hit = nearest(&g, first_x + 0.1).unwrap();
         assert_eq!(hit.sample.total_bytes, 100 * 1024 * 1024);
-        assert!(nearest(&g, -10_000.0).is_some(), "只要图中有样本就返回最近点，由视图限制鼠标范围");
+        assert!(
+            nearest(&g, -10_000.0).is_some(),
+            "只要图中有样本就返回最近点，由视图限制鼠标范围"
+        );
     }
 
     #[test]

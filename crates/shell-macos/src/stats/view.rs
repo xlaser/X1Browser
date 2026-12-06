@@ -48,12 +48,8 @@ pub struct Columns {
 }
 
 pub fn columns(width: f64, measured_value_width: f64) -> Columns {
-    columns_with_mode(LayoutMode::for_width(width), width, measured_value_width)
-}
-
-fn columns_with_mode(mode: LayoutMode, width: f64, measured_value_width: f64) -> Columns {
     let value_width = measured_value_width.max(52.0);
-    let label_width = if mode.is_wide() {
+    let label_width = if LayoutMode::for_width(width).is_wide() {
         160.0
     } else {
         (width * 0.27).clamp(88.0, 108.0)
@@ -195,8 +191,6 @@ fn section_frames(width: f64, row_count: usize, can_expand: bool) -> [NSRect; 4]
 struct TrendStatsGeometry {
     left: f64,
     right: f64,
-    width: f64,
-    top: f64,
     baselines: [f64; 3],
 }
 
@@ -205,8 +199,6 @@ fn trend_stats_geometry(width: f64) -> TrendStatsGeometry {
     TrendStatsGeometry {
         left: right - TREND_WIDE_STAT_WIDTH,
         right,
-        width: TREND_WIDE_STAT_WIDTH,
-        top: SECTION_CONTENT_TOP,
         baselines: [
             TREND_WIDE_STAT_FIRST_BASELINE,
             TREND_WIDE_STAT_FIRST_BASELINE + TREND_WIDE_STAT_ROW_GAP,
@@ -340,11 +332,8 @@ fn composition_labels(parts: [f64; 2]) -> [String; 2] {
 
 #[derive(Clone, Copy, Debug)]
 struct ProcessRowGeometry {
-    top: f64,
     dot_center_y: f64,
     name_center_y: f64,
-    bar_center_y: f64,
-    value_center_y: f64,
     bar_y: f64,
 }
 
@@ -352,11 +341,8 @@ fn process_row_geometry(index: usize) -> ProcessRowGeometry {
     let top = PROCESS_ROWS_TOP + index as f64 * PROCESS_ROW_H;
     let center = top + PROCESS_ROW_H / 2.0;
     ProcessRowGeometry {
-        top,
         dot_center_y: center,
         name_center_y: center,
-        bar_center_y: center,
-        value_center_y: center,
         bar_y: center - PROCESS_BAR_H / 2.0,
     }
 }
@@ -364,6 +350,7 @@ fn process_row_geometry(index: usize) -> ProcessRowGeometry {
 #[derive(Clone, Debug)]
 struct SharedLabelLayout {
     title_width: f64,
+    #[allow(dead_code)] // 回归断言需核对真实字体测量值是否完整预留共享后缀。
     suffix_width: f64,
     suffix_x: f64,
     suffix: String,
@@ -1301,7 +1288,7 @@ fn render_processes(bounds: NSRect) {
                 .iter()
                 .map(|value| text_size(value, &value_font).width)
                 .fold(52.0_f64, f64::max);
-            let columns = columns_with_mode(mode, width, measured);
+            let columns = columns(width, measured);
             for (index, process) in shown.iter().enumerate() {
                 let row = process_row_geometry(index);
                 let color = process_color(process.flavor);
@@ -1958,8 +1945,12 @@ mod layout_tests {
             let trend = trend_layout(width);
             let stats = trend_stats_geometry(width);
             assert_eq!(stats.right, content_grid(width).right);
-            assert_eq!(stats.width, 180.0);
-            assert_eq!(stats.top, trend.chart.origin.y);
+            assert_eq!(stats.right - stats.left, TREND_WIDE_STAT_WIDTH);
+            let first_baseline_offset = TREND_WIDE_STAT_FIRST_BASELINE - SECTION_CONTENT_TOP;
+            assert_eq!(
+                stats.baselines[0],
+                trend.chart.origin.y + first_baseline_offset
+            );
             let first_gap = stats.baselines[1] - stats.baselines[0];
             let second_gap = stats.baselines[2] - stats.baselines[1];
             assert!(first_gap > 0.0);
@@ -1998,14 +1989,18 @@ mod layout_tests {
 
     #[test]
     fn process_row_dot_name_bar_and_value_share_one_centerline() {
+        let name_font = NSFont::systemFontOfSize(11.0);
+        let value_font = unsafe { number_font() };
         for index in 0..4 {
             let row = process_row_geometry(index);
-            assert_eq!(row.top, PROCESS_ROWS_TOP + index as f64 * PROCESS_ROW_H);
-            assert_eq!(row.dot_center_y, row.top + PROCESS_ROW_H / 2.0);
+            let center_y = PROCESS_ROWS_TOP + index as f64 * PROCESS_ROW_H + PROCESS_ROW_H / 2.0;
+            assert_eq!(row.dot_center_y, center_y);
             assert_eq!(row.name_center_y, row.dot_center_y);
-            assert_eq!(row.bar_center_y, row.dot_center_y);
-            assert_eq!(row.value_center_y, row.dot_center_y);
-            assert_eq!(row.bar_y + 2.0, row.bar_center_y);
+            let bar_center_y = row.bar_y + PROCESS_BAR_H / 2.0;
+            assert_eq!(bar_center_y, row.dot_center_y);
+            let baseline = baseline_for_visual_center(&name_font, row.name_center_y);
+            let value_center_y = visual_center_for_baseline(&value_font, baseline);
+            assert!((value_center_y - row.dot_center_y).abs() < 0.001);
         }
     }
 

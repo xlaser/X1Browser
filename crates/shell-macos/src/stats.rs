@@ -5,6 +5,8 @@
 //! 的 WebContent 进程 pid，再从 `proc_pidinfo` 读 RSS；网络/GPU 等进程按可执行路径
 //! 过滤列出。缓存大小没有公开接口，这里统计的是各进程的常驻内存。
 
+mod chart;
+
 use crate::shell::with_shell;
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, MessageReceiver, NSObjectProtocol};

@@ -1377,6 +1377,11 @@ pub enum SectionKind {
     Processes,
 }
 
+fn tracking_area_mtm(kind: SectionKind) -> Option<MainThreadMarker> {
+    let mtm = MainThreadMarker::new()?;
+    matches!(kind, SectionKind::Trend | SectionKind::Processes).then_some(mtm)
+}
+
 pub struct SectionIvars {
     kind: SectionKind,
 }
@@ -1409,12 +1414,9 @@ define_class! {
             for area in self.trackingAreas().iter() {
                 self.removeTrackingArea(&area);
             }
-            if !matches!(self.ivars().kind, SectionKind::Trend | SectionKind::Processes) {
+            let Some(mtm) = tracking_area_mtm(self.ivars().kind) else {
                 return;
-            }
-            // 离屏预览会在 libtest 工作线程创建视图；真实窗口回调始终位于主线程。
-            let mtm = MainThreadMarker::new()
-                .unwrap_or_else(|| MainThreadMarker::new_unchecked());
+            };
             let owner: &AnyObject = &*(self as *const Self as *const AnyObject);
             let options = NSTrackingAreaOptions::MouseEnteredAndExited
                 | NSTrackingAreaOptions::MouseMoved
@@ -1613,6 +1615,20 @@ fn process_layout_counts() -> (usize, bool) {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn tracking_area_installation_skips_non_main_threads() {
+        std::thread::spawn(|| {
+            assert!(
+                MainThreadMarker::new().is_none(),
+                "回归测试必须运行在真实的非主线程"
+            );
+            assert!(tracking_area_mtm(SectionKind::Trend).is_none());
+            assert!(tracking_area_mtm(SectionKind::Processes).is_none());
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn process_hit_matches_filter_rows_and_expander() {

@@ -105,12 +105,21 @@ fn scale_from_range(min_bytes: u64, max_bytes: u64) -> Scale {
     };
     let raw_low = min_bytes.saturating_sub(pad);
     let raw_high = max_bytes.saturating_add(pad);
-    let mut step = nice_step_at_least(((raw_high - raw_low) + 1) / 2);
+    let span = u128::from(raw_high) - u128::from(raw_low) + 1;
+    let mut step = nice_step_at_least((span / 2) as u64);
     loop {
         let low = (raw_low / step).saturating_mul(step);
-        let high = low.saturating_add(step.saturating_mul(2));
+        let high = (u128::from(low) + u128::from(step) * 2)
+            .min(u128::from(u64::MAX)) as u64;
         if high >= raw_high || step >= u64::MAX / 4 {
-            return Scale { min_bytes: low, max_bytes: high, ticks: [low, low + step, high] };
+            let mid = u128::from(low) + u128::from(step);
+            if low <= min_bytes && high >= max_bytes && mid < u128::from(high) {
+                return Scale { min_bytes: low, max_bytes: high, ticks: [low, mid as u64, high] };
+            }
+            let low = low.min(u64::MAX - 2);
+            let high = u64::MAX;
+            let mid = low + (high - low) / 2;
+            return Scale { min_bytes: low, max_bytes: high, ticks: [low, mid, high] };
         }
         step = nice_step_at_least(step.saturating_add(1));
     }
@@ -243,6 +252,25 @@ mod tests {
             assert!(s.ticks[0] == s.min_bytes && s.ticks[2] == s.max_bytes);
             assert!(s.ticks[1] > s.ticks[0] && s.ticks[1] < s.ticks[2]);
         }
+    }
+
+    #[test]
+    fn full_u64_range_scale_is_ordered_and_overflow_free() {
+        let s = scale_from_range(0, u64::MAX);
+        assert_eq!(s.min_bytes, 0);
+        assert_eq!(s.max_bytes, u64::MAX);
+        assert_eq!(s.ticks[0], s.min_bytes);
+        assert_eq!(s.ticks[2], s.max_bytes);
+        assert!(s.ticks[0] < s.ticks[1] && s.ticks[1] < s.ticks[2]);
+    }
+
+    #[test]
+    fn flat_u64_max_scale_is_ordered_and_overflow_free() {
+        let s = scale_from_range(u64::MAX, u64::MAX);
+        assert_eq!(s.max_bytes, u64::MAX);
+        assert_eq!(s.ticks[0], s.min_bytes);
+        assert_eq!(s.ticks[2], s.max_bytes);
+        assert!(s.ticks[0] < s.ticks[1] && s.ticks[1] < s.ticks[2]);
     }
 
     #[test]

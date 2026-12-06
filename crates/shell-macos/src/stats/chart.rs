@@ -2,14 +2,37 @@ use std::collections::VecDeque;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const WINDOW: Duration = Duration::from_secs(600);
-// Task 2 的几何计算将使用该采样间隔，并移除此临时属性。
-#[allow(dead_code)]
 pub const GAP: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrendSample {
     pub wall_time: SystemTime,
     pub total_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scale {
+    pub min_bytes: u64,
+    pub max_bytes: u64,
+    pub ticks: [u64; 3],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ChartPoint {
+    pub x: f64,
+    pub y: f64,
+    pub sample: TrendSample,
+}
+
+#[derive(Debug)]
+pub struct ChartSegment { pub points: Vec<ChartPoint> }
+
+#[derive(Debug)]
+pub struct ChartGeometry {
+    pub scale: Scale,
+    pub start: SystemTime,
+    pub end: SystemTime,
+    pub segments: Vec<ChartSegment>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +83,87 @@ impl TrendHistory {
             baseline: if span >= WINDOW { Baseline::TenMinutes } else { Baseline::RecordStart },
         })
     }
+}
+
+fn nice_step_at_least(value: u64) -> u64 {
+    if value <= 1 { return 1; }
+    let exponent = (value as f64).log10().floor().max(0.0) as u32;
+    let base = 10u64.saturating_pow(exponent);
+    for multiplier in [1, 2, 5, 10] {
+        if let Some(step) = base.checked_mul(multiplier) {
+            if step >= value { return step.max(1); }
+        }
+    }
+    u64::MAX / 2
+}
+
+fn scale_from_range(min_bytes: u64, max_bytes: u64) -> Scale {
+    let pad = if min_bytes == max_bytes {
+        (max_bytes / 50).max(1024 * 1024)
+    } else {
+        ((max_bytes - min_bytes) / 10).max(1)
+    };
+    let raw_low = min_bytes.saturating_sub(pad);
+    let raw_high = max_bytes.saturating_add(pad);
+    let mut step = nice_step_at_least(((raw_high - raw_low) + 1) / 2);
+    loop {
+        let low = (raw_low / step).saturating_mul(step);
+        let high = low.saturating_add(step.saturating_mul(2));
+        if high >= raw_high || step >= u64::MAX / 4 {
+            return Scale { min_bytes: low, max_bytes: high, ticks: [low, low + step, high] };
+        }
+        step = nice_step_at_least(step.saturating_add(1));
+    }
+}
+
+pub fn geometry(history: &TrendHistory, width: f64, height: f64) -> Option<ChartGeometry> {
+    let first = *history.samples.front()?;
+    let last = *history.samples.back()?;
+    let span = last.wall_time.duration_since(first.wall_time).unwrap_or(Duration::ZERO);
+    let start = if span >= WINDOW {
+        last.wall_time.checked_sub(WINDOW).unwrap_or(first.wall_time)
+    } else {
+        first.wall_time
+    };
+    let seconds = last.wall_time.duration_since(start).unwrap_or(Duration::ZERO).as_secs_f64();
+    let (min, max) = history.samples.iter().fold((u64::MAX, 0), |(lo, hi), s| {
+        (lo.min(s.total_bytes), hi.max(s.total_bytes))
+    });
+    let scale = scale_from_range(min, max);
+    let y_range = (scale.max_bytes - scale.min_bytes) as f64;
+    let mut segments: Vec<ChartSegment> = Vec::new();
+    let mut previous: Option<TrendSample> = None;
+
+    for &sample in &history.samples {
+        if previous.is_some_and(|p| sample.wall_time.duration_since(p.wall_time)
+            .map(|d| d > GAP).unwrap_or(true))
+        {
+            if segments.last().is_some_and(|s| !s.points.is_empty()) {
+                segments.push(ChartSegment { points: Vec::new() });
+            }
+        }
+        if segments.is_empty() { segments.push(ChartSegment { points: Vec::new() }); }
+        let elapsed = sample.wall_time.duration_since(start).unwrap_or(Duration::ZERO).as_secs_f64();
+        let x = if seconds == 0.0 { width } else { elapsed / seconds * width };
+        let y = height - (sample.total_bytes.saturating_sub(scale.min_bytes)) as f64 / y_range * height;
+        segments.last_mut().unwrap().points.push(ChartPoint { x, y, sample });
+        previous = Some(sample);
+    }
+    Some(ChartGeometry { scale, start, end: last.wall_time, segments })
+}
+
+pub fn nearest(geometry: &ChartGeometry, x: f64) -> Option<ChartPoint> {
+    geometry.segments.iter().flat_map(|s| &s.points)
+        .min_by(|a, b| (a.x - x).abs().total_cmp(&(b.x - x).abs())).copied()
+}
+
+pub fn composition_parts(kernel: u64, pages: u64) -> [f64; 2] {
+    let total = kernel as f64 + pages as f64;
+    if total == 0.0 { [0.0, 0.0] } else { [kernel as f64 / total, pages as f64 / total] }
+}
+
+pub fn bar_fraction(bytes: u64, max_bytes: u64) -> f64 {
+    if max_bytes == 0 { 0.0 } else { (bytes as f64 / max_bytes as f64).clamp(0.0, 1.0) }
 }
 
 #[cfg(test)]
@@ -125,5 +229,82 @@ mod tests {
         assert_eq!(s.current_bytes, s.peak_bytes);
         assert_eq!(s.delta_bytes, 0);
         assert_eq!(s.baseline, Baseline::RecordStart);
+    }
+
+    #[test]
+    fn flat_and_zero_scales_are_finite() {
+        for bytes in [0, 42 * 1024 * 1024] {
+            let mut h = TrendHistory::default();
+            h.push(sample(0, 0));
+            h.push(sample(1, 0));
+            // 直接测试私有刻度函数，避免为了构造非零平坦值重复 MB 换算。
+            let s = scale_from_range(bytes, bytes);
+            assert!(s.max_bytes > s.min_bytes);
+            assert!(s.ticks[0] == s.min_bytes && s.ticks[2] == s.max_bytes);
+            assert!(s.ticks[1] > s.ticks[0] && s.ticks[1] < s.ticks[2]);
+        }
+    }
+
+    #[test]
+    fn geometry_preserves_real_time_and_sleep_gaps() {
+        let mut h = TrendHistory::default();
+        h.push(sample(0, 100));
+        h.push(sample(10, 110)); // 正常后台间隔，不断线
+        h.push(sample(100, 120)); // 超过 30 秒，必须断线
+        let g = geometry(&h, 100.0, 50.0).unwrap();
+        assert_eq!(g.segments.len(), 2);
+        assert_eq!(g.segments[0].points.len(), 2);
+        assert_eq!(g.segments[1].points.len(), 1);
+        assert!(g.segments[0].points[1].x > g.segments[0].points[0].x);
+        assert!(g.segments.iter().flat_map(|s| &s.points).all(|p| p.x.is_finite() && p.y.is_finite()));
+    }
+
+    #[test]
+    fn nearest_uses_closest_rendered_sample() {
+        let mut h = TrendHistory::default();
+        h.push(sample(0, 100));
+        h.push(sample(10, 110));
+        h.push(sample(20, 120));
+        let g = geometry(&h, 100.0, 50.0).unwrap();
+        let first_x = g.segments[0].points[0].x;
+        let hit = nearest(&g, first_x + 0.1).unwrap();
+        assert_eq!(hit.sample.total_bytes, 100 * 1024 * 1024);
+        assert!(nearest(&g, -10_000.0).is_some(), "只要图中有样本就返回最近点，由视图限制鼠标范围");
+    }
+
+    #[test]
+    fn composition_and_bar_ratios_handle_zero() {
+        assert_eq!(composition_parts(75, 25), [0.75, 0.25]);
+        assert_eq!(composition_parts(0, 0), [0.0, 0.0]);
+        assert_eq!(bar_fraction(50, 100), 0.5);
+        assert_eq!(bar_fraction(10, 0), 0.0);
+        assert_eq!(bar_fraction(200, 100), 1.0);
+    }
+
+    #[test]
+    fn geometry_handles_empty_and_single_sample_histories() {
+        let mut h = TrendHistory::default();
+        assert!(geometry(&h, 100.0, 50.0).is_none());
+        h.push(sample(7, 42));
+        let g = geometry(&h, 100.0, 50.0).unwrap();
+        assert_eq!(g.start, at(7));
+        assert_eq!(g.end, at(7));
+        assert!(g.scale.max_bytes > g.scale.min_bytes);
+        assert_eq!(g.segments.len(), 1);
+        assert_eq!(g.segments[0].points.len(), 1);
+        assert_eq!(g.segments[0].points[0].x, 100.0);
+        assert!(g.segments[0].points[0].y.is_finite());
+    }
+
+    #[test]
+    fn geometry_x_positions_use_wall_time_not_sample_index() {
+        let mut h = TrendHistory::default();
+        h.push(sample(0, 100));
+        h.push(sample(10, 110));
+        h.push(sample(100, 120));
+        let g = geometry(&h, 100.0, 50.0).unwrap();
+        assert_eq!(g.segments[0].points[0].x, 0.0);
+        assert_eq!(g.segments[0].points[1].x, 10.0);
+        assert_eq!(g.segments[1].points[0].x, 100.0);
     }
 }

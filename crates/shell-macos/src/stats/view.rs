@@ -159,7 +159,7 @@ fn composition_height(mode: LayoutMode) -> f64 {
 
 fn process_height(row_count: usize, can_expand: bool) -> f64 {
     PROCESS_ROWS_TOP
-        + row_count as f64 * PROCESS_ROW_H
+        + row_count.max(1) as f64 * PROCESS_ROW_H
         + if can_expand { PROCESS_EXPAND_H } else { 0.0 }
         + SECTION_BOTTOM_GAP
         + SEPARATOR_HEIGHT
@@ -1418,10 +1418,71 @@ mod layout_tests {
 
     #[test]
     fn process_height_only_reserves_an_expander_when_needed() {
-        assert_eq!(process_height(0, false), 55.0);
+        assert_eq!(process_height(0, false), 83.0);
         assert_eq!(process_height(3, false), 139.0);
         assert_eq!(process_height(3, true), 163.0);
         assert_eq!(process_height(8, true), 303.0);
+    }
+
+    #[test]
+    fn zero_row_states_reserve_state_text_without_fake_process_rows() {
+        use super::super::model::{
+            DashboardState, MemorySource, MemorySourceSummary, ProcessCategory, ProcessMetric,
+            StatsSnapshot,
+        };
+
+        fn assert_state_text_fits(state: DashboardState) {
+            let (row_count, can_expand) = super::super::STATS.with(|slot| {
+                *slot.borrow_mut() = state;
+                process_layout_counts()
+            });
+            assert_eq!(row_count, 0, "状态文案不能制造虚假进程行");
+            assert!(!can_expand);
+            let height = process_height(row_count, can_expand);
+            assert_eq!(
+                height,
+                process_height(1, false),
+                "零行状态也应预留一条状态行"
+            );
+            let font = NSFont::systemFontOfSize(11.0);
+            let row = process_row_geometry(0);
+            let baseline = baseline_for_visual_center(&font, row.name_center_y);
+            let text_top = baseline_top(&font, baseline);
+            let text_bottom = baseline - font.descender();
+            let content_bottom = height - SECTION_BOTTOM_GAP - SEPARATOR_HEIGHT;
+            assert!(text_top >= PROCESS_ROWS_TOP);
+            assert!(
+                text_bottom <= content_bottom,
+                "状态文本底部 {text_bottom} 超过内容底缘 {content_bottom}"
+            );
+        }
+
+        assert_state_text_fits(DashboardState::default());
+        let mut filtered_empty = DashboardState::default();
+        filtered_empty.filter = ProcessFilter::Web;
+        filtered_empty.snapshot = Some(StatsSnapshot {
+            sampled_at: std::time::Instant::now(),
+            wall_time: SystemTime::now(),
+            kernel_total: 42,
+            pages_total: 0,
+            processes: vec![ProcessMetric {
+                pid: 1,
+                display_name: "X1Browser（本体）".into(),
+                category: ProcessCategory::Kernel,
+                flavor: ProcessFlavor::Browser,
+                bytes: 42,
+                related_tabs: Vec::new(),
+                source: MemorySource::PhysFootprint,
+            }],
+            pressure: Some(1),
+            memory_source: MemorySourceSummary::Actual,
+        });
+        assert!(visible_processes(
+            filtered_empty.snapshot.as_ref().unwrap(),
+            ProcessFilter::Web
+        )
+        .is_empty());
+        assert_state_text_fits(filtered_empty);
     }
 
     #[test]
@@ -1765,6 +1826,20 @@ mod preview {
         state
     }
 
+    fn filter_empty_state() -> DashboardState {
+        let mut snapshot = fixture_snapshot(600, 80, Some(1));
+        snapshot
+            .processes
+            .retain(|process| process.category == ProcessCategory::Kernel);
+        snapshot.pages_total = 0;
+        snapshot.memory_source = MemorySourceSummary::Actual;
+        let mut state = DashboardState::default();
+        state.filter = ProcessFilter::Web;
+        state.accept(snapshot);
+        assert!(visible_processes(state.snapshot.as_ref().unwrap(), ProcessFilter::Web).is_empty());
+        state
+    }
+
     fn stale_state() -> DashboardState {
         let mut state = full_state(Some(1));
         let history_len = state.history.len();
@@ -1891,6 +1966,7 @@ mod preview {
             }
             for (suffix, state) in [
                 ("empty", DashboardState::default()),
+                ("filter-empty", filter_empty_state()),
                 ("single", single_state()),
                 ("gap", gap_state()),
                 ("stale", stale_state()),

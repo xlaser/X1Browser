@@ -1,5 +1,5 @@
 use super::chart::{bar_fraction, composition_parts, geometry, Baseline, ChartPoint, TrendSummary};
-use super::model::{visible_processes, MemorySourceSummary, ProcessFlavor};
+use super::model::{visible_processes, MemorySourceSummary, ProcessFilter, ProcessFlavor};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
@@ -50,7 +50,7 @@ fn columns_with_mode(mode: LayoutMode, width: f64, measured_value_width: f64) ->
     let label_width = if mode.is_wide() {
         160.0
     } else {
-        (width * 0.27).clamp(70.0, 108.0)
+        (width * 0.27).clamp(88.0, 108.0)
     };
     let gap = 8.0;
     let label_x = 18.0;
@@ -67,22 +67,109 @@ fn columns_with_mode(mode: LayoutMode, width: f64, measured_value_width: f64) ->
     }
 }
 
-const PROCESS_ROWS_TOP: f64 = 36.0;
+const PAGE_INSET: f64 = 18.0;
+const TITLE_BASELINE: f64 = 22.0;
+const SECTION_CONTENT_TOP: f64 = 40.0;
+const SECTION_BOTTOM_GAP: f64 = 14.0;
+const BASELINE_BOTTOM_PAD: f64 = 4.0;
+const SEPARATOR_HEIGHT: f64 = 1.0;
+const COLUMN_GAP: f64 = 24.0;
+
+const SUMMARY_AUX_BASELINE: f64 = TITLE_BASELINE + 14.0;
+const SUMMARY_PRIMARY_BASELINE: f64 = SECTION_CONTENT_TOP + 24.0;
+const SUMMARY_SECONDARY_BASELINE: f64 = SUMMARY_PRIMARY_BASELINE + 20.0;
+const SUMMARY_NARROW_META_BASELINE: f64 = SUMMARY_SECONDARY_BASELINE + 18.0;
+
+const TREND_CHART_X: f64 = 66.0;
+const TREND_CHART_HEIGHT: f64 = 96.0;
+const TREND_AXIS_BASELINE: f64 = SECTION_CONTENT_TOP + TREND_CHART_HEIGHT + 16.0;
+const TREND_WIDE_STAT_WIDTH: f64 = 180.0;
+const TREND_WIDE_STAT_FIRST_BASELINE: f64 = SECTION_CONTENT_TOP + 12.0;
+const TREND_WIDE_STAT_ROW_GAP: f64 = 34.0;
+const TREND_NARROW_LABEL_BASELINE: f64 = TREND_AXIS_BASELINE + 16.0;
+const TREND_NARROW_VALUE_BASELINE: f64 = TREND_NARROW_LABEL_BASELINE + 18.0;
+
+const COMPOSITION_WIDE_FIRST_BASELINE: f64 = SECTION_CONTENT_TOP + 12.0;
+const COMPOSITION_WIDE_ROW_GAP: f64 = 28.0;
+const COMPOSITION_NARROW_LABEL_BASELINE: f64 = SECTION_CONTENT_TOP + 28.0;
+const COMPOSITION_NARROW_VALUE_BASELINE: f64 = COMPOSITION_NARROW_LABEL_BASELINE + 18.0;
+
+const PROCESS_ROWS_TOP: f64 = SECTION_CONTENT_TOP;
 const PROCESS_ROW_H: f64 = 28.0;
 const PROCESS_EXPAND_H: f64 = 24.0;
+const PROCESS_BAR_H: f64 = 4.0;
+const PROCESS_FILTER_WIDTH: f64 = 150.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ContentGrid {
+    left: f64,
+    right: f64,
+}
+
+fn content_grid(width: f64) -> ContentGrid {
+    ContentGrid {
+        left: PAGE_INSET,
+        right: width - PAGE_INSET,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TitleGeometry {
+    left: f64,
+    right: f64,
+    baseline: f64,
+}
+
+fn section_title_geometry(width: f64) -> TitleGeometry {
+    let content = content_grid(width);
+    TitleGeometry {
+        left: content.left,
+        right: content.right,
+        baseline: TITLE_BASELINE,
+    }
+}
+
+fn section_height_for_baseline(last_baseline: f64) -> f64 {
+    last_baseline + BASELINE_BOTTOM_PAD + SECTION_BOTTOM_GAP + SEPARATOR_HEIGHT
+}
+
+fn summary_height(mode: LayoutMode) -> f64 {
+    section_height_for_baseline(if mode.is_wide() {
+        SUMMARY_SECONDARY_BASELINE
+    } else {
+        SUMMARY_NARROW_META_BASELINE
+    })
+}
+
+fn trend_height(mode: LayoutMode) -> f64 {
+    section_height_for_baseline(if mode.is_wide() {
+        TREND_AXIS_BASELINE
+    } else {
+        TREND_NARROW_VALUE_BASELINE
+    })
+}
+
+fn composition_height(mode: LayoutMode) -> f64 {
+    section_height_for_baseline(if mode.is_wide() {
+        COMPOSITION_WIDE_FIRST_BASELINE + COMPOSITION_WIDE_ROW_GAP
+    } else {
+        COMPOSITION_NARROW_VALUE_BASELINE
+    })
+}
 
 fn process_height(row_count: usize, can_expand: bool) -> f64 {
     PROCESS_ROWS_TOP
         + row_count as f64 * PROCESS_ROW_H
         + if can_expand { PROCESS_EXPAND_H } else { 0.0 }
-        + 14.0
+        + SECTION_BOTTOM_GAP
+        + SEPARATOR_HEIGHT
 }
 
 fn section_frames(width: f64, row_count: usize, can_expand: bool) -> [NSRect; 4] {
     let mode = LayoutMode::for_width(width);
-    let summary_h = 94.0;
-    let trend_h = if mode.is_wide() { 180.0 } else { 194.0 };
-    let composition_h = if mode.is_wide() { 92.0 } else { 108.0 };
+    let summary_h = summary_height(mode);
+    let trend_h = trend_height(mode);
+    let composition_h = composition_height(mode);
     let process_h = process_height(row_count, can_expand);
     [
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, summary_h)),
@@ -98,19 +185,194 @@ fn section_frames(width: f64, row_count: usize, can_expand: bool) -> [NSRect; 4]
     ]
 }
 
-fn trend_chart_rect(bounds: NSRect) -> NSRect {
-    let width = bounds.size.width;
-    if LayoutMode::for_width(width).is_wide() {
-        let chart_group = (width - 36.0 - 24.0 - 150.0).max(120.0);
-        NSRect::new(
-            NSPoint::new(47.0, 44.0),
-            NSSize::new(chart_group - 29.0, 110.0),
-        )
+#[derive(Clone, Copy, Debug)]
+struct TrendStatsGeometry {
+    left: f64,
+    right: f64,
+    width: f64,
+    top: f64,
+    baselines: [f64; 3],
+}
+
+fn trend_stats_geometry(width: f64) -> TrendStatsGeometry {
+    let right = content_grid(width).right;
+    TrendStatsGeometry {
+        left: right - TREND_WIDE_STAT_WIDTH,
+        right,
+        width: TREND_WIDE_STAT_WIDTH,
+        top: SECTION_CONTENT_TOP,
+        baselines: [
+            TREND_WIDE_STAT_FIRST_BASELINE,
+            TREND_WIDE_STAT_FIRST_BASELINE + TREND_WIDE_STAT_ROW_GAP,
+            TREND_WIDE_STAT_FIRST_BASELINE + TREND_WIDE_STAT_ROW_GAP * 2.0,
+        ],
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TrendLayout {
+    chart: NSRect,
+    axis_tick_right: f64,
+    axis_baseline: f64,
+}
+
+fn trend_layout(width: f64) -> TrendLayout {
+    let chart_right = if LayoutMode::for_width(width).is_wide() {
+        trend_stats_geometry(width).left - COLUMN_GAP
     } else {
-        NSRect::new(
-            NSPoint::new(47.0, 42.0),
-            NSSize::new((width - 65.0).max(1.0), 96.0),
-        )
+        content_grid(width).right
+    };
+    TrendLayout {
+        chart: NSRect::new(
+            NSPoint::new(TREND_CHART_X, SECTION_CONTENT_TOP),
+            NSSize::new(chart_right - TREND_CHART_X, TREND_CHART_HEIGHT),
+        ),
+        axis_tick_right: TREND_CHART_X - 8.0,
+        axis_baseline: TREND_AXIS_BASELINE,
+    }
+}
+
+fn trend_chart_rect(bounds: NSRect) -> NSRect {
+    trend_layout(bounds.size.width).chart
+}
+
+fn narrow_trend_stat_columns(width: f64) -> [(f64, f64); 3] {
+    let content = content_grid(width);
+    let column_width = (content.right - content.left) / 3.0;
+    std::array::from_fn(|index| {
+        let left = content.left + index as f64 * column_width;
+        (left, left + column_width)
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LegendGeometry {
+    left: f64,
+    right: f64,
+    label_baseline: f64,
+    value_baseline: f64,
+    center_y: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CompositionLayout {
+    bar: NSRect,
+    legend: [LegendGeometry; 2],
+}
+
+fn visual_center_for_baseline(font: &NSFont, baseline: f64) -> f64 {
+    baseline - (font.ascender() + font.descender()) / 2.0
+}
+
+fn composition_layout(width: f64) -> CompositionLayout {
+    let content = content_grid(width);
+    let mode = LayoutMode::for_width(width);
+    let label_font = NSFont::systemFontOfSize(11.0);
+    if mode.is_wide() {
+        let midpoint = content.left + (content.right - content.left) / 2.0;
+        let legend_left = midpoint + COLUMN_GAP / 2.0;
+        let legend = std::array::from_fn(|index| {
+            let baseline =
+                COMPOSITION_WIDE_FIRST_BASELINE + index as f64 * COMPOSITION_WIDE_ROW_GAP;
+            LegendGeometry {
+                left: legend_left,
+                right: content.right,
+                label_baseline: baseline,
+                value_baseline: baseline,
+                center_y: visual_center_for_baseline(&label_font, baseline),
+            }
+        });
+        let legend_center = (legend[0].center_y + legend[1].center_y) / 2.0;
+        CompositionLayout {
+            bar: NSRect::new(
+                NSPoint::new(content.left, legend_center - 5.0),
+                NSSize::new(midpoint - COLUMN_GAP / 2.0 - content.left, 10.0),
+            ),
+            legend,
+        }
+    } else {
+        let column_width = (content.right - content.left - 16.0) / 2.0;
+        let legend = std::array::from_fn(|index| {
+            let left = content.left + index as f64 * (column_width + 16.0);
+            LegendGeometry {
+                left,
+                right: left + column_width,
+                label_baseline: COMPOSITION_NARROW_LABEL_BASELINE,
+                value_baseline: COMPOSITION_NARROW_VALUE_BASELINE,
+                center_y: visual_center_for_baseline(
+                    &label_font,
+                    COMPOSITION_NARROW_LABEL_BASELINE,
+                ),
+            }
+        });
+        CompositionLayout {
+            bar: NSRect::new(
+                NSPoint::new(content.left, SECTION_CONTENT_TOP + 2.0),
+                NSSize::new(content.right - content.left, 10.0),
+            ),
+            legend,
+        }
+    }
+}
+
+fn composition_labels(parts: [f64; 2]) -> [String; 2] {
+    [
+        format!("内核共享  {:.0}%", parts[0] * 100.0),
+        format!("网页  {:.0}%", parts[1] * 100.0),
+    ]
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ProcessRowGeometry {
+    top: f64,
+    dot_center_y: f64,
+    name_center_y: f64,
+    bar_center_y: f64,
+    value_center_y: f64,
+    bar_y: f64,
+}
+
+fn process_row_geometry(index: usize) -> ProcessRowGeometry {
+    let top = PROCESS_ROWS_TOP + index as f64 * PROCESS_ROW_H;
+    let center = top + PROCESS_ROW_H / 2.0;
+    ProcessRowGeometry {
+        top,
+        dot_center_y: center,
+        name_center_y: center,
+        bar_center_y: center,
+        value_center_y: center,
+        bar_y: center - PROCESS_BAR_H / 2.0,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SharedLabelLayout {
+    title_width: f64,
+    suffix_width: f64,
+    suffix_x: f64,
+    suffix: String,
+}
+
+unsafe fn shared_label_layout(
+    related_tabs: usize,
+    available: f64,
+    suffix_font: &NSFont,
+) -> SharedLabelLayout {
+    let suffix = if related_tabs > 1 {
+        format!(" · {related_tabs} 个标签共享")
+    } else {
+        String::new()
+    };
+    let suffix_width = if suffix.is_empty() {
+        0.0
+    } else {
+        text_size(&suffix, suffix_font).width
+    };
+    SharedLabelLayout {
+        title_width: (available - suffix_width).max(0.0),
+        suffix_width,
+        suffix_x: available - suffix_width,
+        suffix,
     }
 }
 
@@ -139,9 +401,9 @@ fn fmt_delta(delta: i128) -> String {
 
 fn fmt_axis(bytes: u64, use_gb: bool) -> String {
     if use_gb {
-        format!("{:.1}", bytes as f64 / (1u64 << 30) as f64)
+        format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
     } else {
-        format!("{:.0}", bytes as f64 / (1u64 << 20) as f64)
+        format!("{:.0} MB", bytes as f64 / (1u64 << 20) as f64)
     }
 }
 
@@ -219,21 +481,94 @@ unsafe fn draw_text_with_font(text: &str, point: NSPoint, font: &NSFont, color: 
     NSString::from_str(text).drawAtPoint_withAttributes(point, Some(&attrs));
 }
 
-unsafe fn draw_text(text: &str, x: f64, y: f64, size: f64, bold: bool, color: &NSColor) {
-    let font = if bold {
-        NSFont::boldSystemFontOfSize(size)
-    } else {
-        NSFont::systemFontOfSize(size)
-    };
-    draw_text_with_font(text, NSPoint::new(x, y), &font, color);
+fn baseline_top(font: &NSFont, baseline: f64) -> f64 {
+    baseline - font.ascender()
 }
 
-unsafe fn draw_text_rect(text: &str, rect: NSRect, size: f64, bold: bool, color: &NSColor) {
+fn baseline_for_visual_center(font: &NSFont, center: f64) -> f64 {
+    center + (font.ascender() + font.descender()) / 2.0
+}
+
+unsafe fn draw_baseline_with_font(
+    text: &str,
+    x: f64,
+    baseline: f64,
+    font: &NSFont,
+    color: &NSColor,
+) {
+    draw_text_with_font(
+        text,
+        NSPoint::new(x, baseline_top(font, baseline)),
+        font,
+        color,
+    );
+}
+
+unsafe fn draw_baseline(text: &str, x: f64, baseline: f64, size: f64, bold: bool, color: &NSColor) {
     let font = if bold {
         NSFont::boldSystemFontOfSize(size)
     } else {
         NSFont::systemFontOfSize(size)
     };
+    draw_baseline_with_font(text, x, baseline, &font, color);
+}
+
+unsafe fn draw_baseline_right_with_font(
+    text: &str,
+    right: f64,
+    baseline: f64,
+    font: &NSFont,
+    color: &NSColor,
+) {
+    let width = text_size(text, font).width;
+    draw_baseline_with_font(text, right - width, baseline, font, color);
+}
+
+unsafe fn draw_baseline_right(
+    text: &str,
+    right: f64,
+    baseline: f64,
+    size: f64,
+    bold: bool,
+    color: &NSColor,
+) {
+    let font = if bold {
+        NSFont::boldSystemFontOfSize(size)
+    } else {
+        NSFont::systemFontOfSize(size)
+    };
+    draw_baseline_right_with_font(text, right, baseline, &font, color);
+}
+
+unsafe fn draw_number_right_baseline(text: &str, right: f64, baseline: f64, color: &NSColor) {
+    let font = number_font();
+    draw_baseline_right_with_font(text, right, baseline, &font, color);
+}
+
+unsafe fn draw_baseline_center_with_font(
+    text: &str,
+    center: f64,
+    baseline: f64,
+    font: &NSFont,
+    color: &NSColor,
+) {
+    let width = text_size(text, font).width;
+    draw_baseline_with_font(text, center - width / 2.0, baseline, font, color);
+}
+
+unsafe fn draw_baseline_center(text: &str, center: f64, baseline: f64, size: f64, color: &NSColor) {
+    let font = NSFont::systemFontOfSize(size);
+    draw_baseline_center_with_font(text, center, baseline, &font, color);
+}
+
+unsafe fn draw_text_rect_baseline_with_font(
+    text: &str,
+    x: f64,
+    baseline: f64,
+    width: f64,
+    font: &NSFont,
+    color: &NSColor,
+) {
     let paragraph = NSMutableParagraphStyle::new();
     paragraph.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     let values: [&AnyObject; 3] = [font.as_ref(), color.as_ref(), paragraph.as_ref()];
@@ -245,29 +580,31 @@ unsafe fn draw_text_rect(text: &str, rect: NSRect, size: f64, bold: bool, color:
         ],
         &values,
     );
-    NSString::from_str(text).drawInRect_withAttributes(rect, Some(&attrs));
+    let height = (font.ascender() - font.descender()).ceil() + 2.0;
+    NSString::from_str(text).drawInRect_withAttributes(
+        NSRect::new(
+            NSPoint::new(x, baseline_top(font, baseline)),
+            NSSize::new(width.max(0.0), height),
+        ),
+        Some(&attrs),
+    );
 }
 
-unsafe fn draw_right(text: &str, right: f64, y: f64, size: f64, bold: bool, color: &NSColor) {
+unsafe fn draw_text_rect_baseline(
+    text: &str,
+    x: f64,
+    baseline: f64,
+    width: f64,
+    size: f64,
+    bold: bool,
+    color: &NSColor,
+) {
     let font = if bold {
         NSFont::boldSystemFontOfSize(size)
     } else {
         NSFont::systemFontOfSize(size)
     };
-    let width = text_size(text, &font).width;
-    draw_text_with_font(text, NSPoint::new(right - width, y), &font, color);
-}
-
-unsafe fn draw_number_right(text: &str, right: f64, y: f64, color: &NSColor) {
-    let font = number_font();
-    let width = text_size(text, &font).width;
-    draw_text_with_font(text, NSPoint::new(right - width, y), &font, color);
-}
-
-unsafe fn draw_centered(text: &str, center: f64, y: f64, size: f64, color: &NSColor) {
-    let font = NSFont::systemFontOfSize(size);
-    let width = text_size(text, &font).width;
-    draw_text_with_font(text, NSPoint::new(center - width / 2.0, y), &font, color);
+    draw_text_rect_baseline_with_font(text, x, baseline, width, &font, color);
 }
 
 fn fill_dot(x: f64, y: f64, radius: f64, color: &NSColor) {
@@ -300,105 +637,109 @@ fn render_summary(bounds: NSRect) {
             let state = slot.borrow();
             let width = bounds.size.width;
             let mode = LayoutMode::for_width(width);
+            let content = content_grid(width);
+            let title = section_title_geometry(width);
             let dark = gray(0.12);
             let secondary = gray(0.42);
-            draw_text("内存总览", 18.0, 6.0, 13.0, true, &dark);
-            let Some(snapshot) = state.snapshot.as_ref() else {
-                draw_text("正在读取进程数据", 18.0, 42.0, 14.0, false, &secondary);
-                return;
-            };
+            draw_baseline(
+                "浏览器总占用",
+                title.left,
+                title.baseline,
+                12.0,
+                true,
+                &dark,
+            );
             if state.stale {
-                draw_text_rect(
+                draw_text_rect_baseline(
                     "部分数据暂不可用 · 显示上一有效快照",
-                    NSRect::new(
-                        NSPoint::new(18.0, 21.0),
-                        NSSize::new((width - 36.0).max(1.0), 11.0),
-                    ),
+                    content.left,
+                    SUMMARY_AUX_BASELINE,
+                    content.right - content.left,
                     9.0,
                     false,
                     &NSColor::systemOrangeColor(),
                 );
             }
+            let Some(snapshot) = state.snapshot.as_ref() else {
+                draw_baseline(
+                    "正在读取进程数据",
+                    content.left,
+                    SUMMARY_PRIMARY_BASELINE,
+                    14.0,
+                    false,
+                    &secondary,
+                );
+                return;
+            };
             let total = fmt_bytes(snapshot.total_bytes());
             let summary = state.history.summary();
             let delta = summary
                 .map(|s| format!("{}  {}", delta_label(s.baseline), fmt_delta(s.delta_bytes)))
                 .unwrap_or_else(|| "净变化  —".to_string());
+            let source = source_text(snapshot.memory_source);
+            let pressure = format!("系统压力  {}", pressure_text(snapshot.pressure));
             if mode.is_wide() {
-                let right_x = width - 18.0 - (width * 0.40).min(250.0);
-                draw_text_rect(
+                draw_baseline(
                     &total,
-                    NSRect::new(
-                        NSPoint::new(18.0, 27.0),
-                        NSSize::new((right_x - 30.0).max(80.0), 34.0),
-                    ),
+                    content.left,
+                    SUMMARY_PRIMARY_BASELINE,
                     27.0,
                     true,
                     &dark,
                 );
-                draw_text_rect(
+                draw_baseline_right(
+                    source,
+                    content.right,
+                    SUMMARY_PRIMARY_BASELINE,
+                    11.0,
+                    false,
+                    &secondary,
+                );
+                draw_baseline(
                     &delta,
-                    NSRect::new(
-                        NSPoint::new(18.0, 63.0),
-                        NSSize::new((right_x - 30.0).max(80.0), 15.0),
-                    ),
+                    content.left,
+                    SUMMARY_SECONDARY_BASELINE,
                     11.0,
                     false,
                     &secondary,
                 );
-                draw_text_rect(
-                    source_text(snapshot.memory_source),
-                    NSRect::new(
-                        NSPoint::new(right_x, 35.0),
-                        NSSize::new(width - right_x - 18.0, 16.0),
-                    ),
-                    11.0,
-                    false,
-                    &secondary,
-                );
-                draw_text(
-                    &format!("内存压力  {}", pressure_text(snapshot.pressure)),
-                    right_x,
-                    57.0,
+                draw_baseline_right(
+                    &pressure,
+                    content.right,
+                    SUMMARY_SECONDARY_BASELINE,
                     11.0,
                     false,
                     &secondary,
                 );
             } else {
-                draw_text_rect(
+                draw_baseline(
                     &total,
-                    NSRect::new(
-                        NSPoint::new(18.0, 27.0),
-                        NSSize::new((width - 36.0).max(1.0), 32.0),
-                    ),
+                    content.left,
+                    SUMMARY_PRIMARY_BASELINE,
                     26.0,
                     true,
                     &dark,
                 );
-                draw_text_rect(
+                draw_baseline(
                     &delta,
-                    NSRect::new(
-                        NSPoint::new(18.0, 59.0),
-                        NSSize::new((width - 36.0).max(1.0), 14.0),
-                    ),
+                    content.left,
+                    SUMMARY_SECONDARY_BASELINE,
                     11.0,
                     false,
                     &secondary,
                 );
-                draw_text_rect(
-                    source_text(snapshot.memory_source),
-                    NSRect::new(
-                        NSPoint::new(18.0, 77.0),
-                        NSSize::new((width - 126.0).max(60.0), 12.0),
-                    ),
+                draw_baseline(
+                    source,
+                    content.left,
+                    SUMMARY_NARROW_META_BASELINE,
                     10.0,
                     false,
                     &secondary,
                 );
-                draw_right(
-                    &format!("压力  {}", pressure_text(snapshot.pressure)),
-                    width - 18.0,
-                    77.0,
+                draw_baseline_right(
+                    &pressure,
+                    content.right,
+                    SUMMARY_NARROW_META_BASELINE,
                     10.0,
                     false,
                     &secondary,
@@ -408,10 +749,10 @@ fn render_summary(bounds: NSRect) {
     }
 }
 
-fn render_trend_stat(x: f64, y: f64, label: &str, value: &str) {
-    unsafe {
-        draw_text(label, x, y, 10.0, false, &gray(0.46));
-        draw_text(value, x, y + 15.0, 12.0, true, &gray(0.16));
+fn delta_short_label(baseline: Baseline) -> &'static str {
+    match baseline {
+        Baseline::RecordStart => "较记录开始",
+        Baseline::TenMinutes => "10 分钟净变化",
     }
 }
 
@@ -422,20 +763,38 @@ fn render_trend(bounds: NSRect) {
             let state = slot.borrow();
             let width = bounds.size.width;
             let mode = LayoutMode::for_width(width);
-            let chart = trend_chart_rect(bounds);
+            let layout = trend_layout(width);
+            let chart = layout.chart;
+            let title = section_title_geometry(width);
             let dark = gray(0.12);
             let secondary = gray(0.46);
-            draw_text("内存趋势", 18.0, 9.0, 13.0, true, &dark);
-            if let Some(g) = geometry(&state.history, chart.size.width, chart.size.height) {
+            let chart_geometry = geometry(&state.history, chart.size.width, chart.size.height);
+            let full_window = state
+                .history
+                .summary()
+                .is_some_and(|s| s.baseline == Baseline::TenMinutes);
+            let range_text = if let Some(g) = chart_geometry.as_ref() {
+                if full_window {
+                    "最近 10 分钟".to_string()
+                } else {
+                    let span = g.end.duration_since(g.start).unwrap_or(Duration::ZERO);
+                    format!("已记录 {} 秒", span.as_secs())
+                }
+            } else {
+                "暂无记录".to_string()
+            };
+            draw_baseline("内存趋势", title.left, title.baseline, 12.0, true, &dark);
+            draw_baseline_right(
+                &range_text,
+                title.right,
+                title.baseline,
+                10.0,
+                false,
+                &secondary,
+            );
+            if let Some(g) = chart_geometry.as_ref() {
                 let use_gb = g.scale.max_bytes >= 1 << 30;
-                draw_text(
-                    if use_gb { "GB" } else { "MB" },
-                    18.0,
-                    28.0,
-                    9.0,
-                    false,
-                    &secondary,
-                );
+                let tick_font = NSFont::systemFontOfSize(9.0);
                 let range = (g.scale.max_bytes - g.scale.min_bytes) as f64;
                 for tick in g.scale.ticks {
                     let fraction = tick.saturating_sub(g.scale.min_bytes) as f64 / range;
@@ -446,12 +805,11 @@ fn render_trend(bounds: NSRect) {
                     path.lineToPoint(NSPoint::new(chart.origin.x + chart.size.width, y));
                     path.setLineWidth(0.6);
                     path.stroke();
-                    draw_right(
+                    draw_baseline_right_with_font(
                         &fmt_axis(tick, use_gb),
-                        chart.origin.x - 7.0,
-                        y - 5.0,
-                        9.0,
-                        false,
+                        layout.axis_tick_right,
+                        baseline_for_visual_center(&tick_font, y),
+                        &tick_font,
                         &secondary,
                     );
                 }
@@ -486,11 +844,6 @@ fn render_trend(bounds: NSRect) {
                     path.stroke();
                 }
 
-                let axis_y = chart.origin.y + chart.size.height + 6.0;
-                let full_window = state
-                    .history
-                    .summary()
-                    .is_some_and(|s| s.baseline == Baseline::TenMinutes);
                 let (left, middle, right) = if full_window {
                     (
                         "10 分钟前".to_string(),
@@ -506,29 +859,35 @@ fn render_trend(bounds: NSRect) {
                         clock_text(g.end),
                     )
                 };
-                draw_text(&left, chart.origin.x, axis_y, 9.0, false, &secondary);
-                draw_centered(
+                draw_baseline(
+                    &left,
+                    chart.origin.x,
+                    layout.axis_baseline,
+                    9.0,
+                    false,
+                    &secondary,
+                );
+                draw_baseline_center(
                     &middle,
                     chart.origin.x + chart.size.width / 2.0,
-                    axis_y,
+                    layout.axis_baseline,
                     9.0,
                     &secondary,
                 );
-                draw_right(
+                draw_baseline_right(
                     &right,
                     chart.origin.x + chart.size.width,
-                    axis_y,
+                    layout.axis_baseline,
                     9.0,
                     false,
                     &secondary,
                 );
             } else {
-                draw_text_rect(
+                draw_text_rect_baseline(
                     "积累样本后显示 10 分钟趋势",
-                    NSRect::new(
-                        NSPoint::new(chart.origin.x, chart.origin.y + 38.0),
-                        NSSize::new(chart.size.width, 18.0),
-                    ),
+                    chart.origin.x,
+                    SECTION_CONTENT_TOP + 48.0,
+                    chart.size.width,
                     11.0,
                     false,
                     &secondary,
@@ -543,30 +902,73 @@ fn render_trend(bounds: NSRect) {
 }
 
 fn render_trend_stats(bounds: NSRect, mode: LayoutMode, summary: TrendSummary) {
-    let width = bounds.size.width;
-    let delta = fmt_delta(summary.delta_bytes);
-    if mode.is_wide() {
-        let x = width - 18.0 - 150.0;
-        render_trend_stat(x, 40.0, "当前", &fmt_bytes(summary.current_bytes));
-        render_trend_stat(x, 84.0, "峰值", &fmt_bytes(summary.peak_bytes));
-        render_trend_stat(x, 128.0, delta_label(summary.baseline), &delta);
-    } else {
-        let column_width = (width - 36.0) / 3.0;
-        let y = 161.0;
-        render_trend_stat(18.0, y, "当前", &fmt_bytes(summary.current_bytes));
-        render_trend_stat(
-            18.0 + column_width,
-            y,
+    unsafe {
+        let width = bounds.size.width;
+        let labels = [
+            "当前",
             "峰值",
-            &fmt_bytes(summary.peak_bytes),
-        );
-        render_trend_stat(
-            18.0 + column_width * 2.0,
-            y,
-            delta_label(summary.baseline),
-            &delta,
-        );
+            if mode.is_wide() {
+                delta_label(summary.baseline)
+            } else {
+                delta_short_label(summary.baseline)
+            },
+        ];
+        let values = [
+            fmt_bytes(summary.current_bytes),
+            fmt_bytes(summary.peak_bytes),
+            fmt_delta(summary.delta_bytes),
+        ];
+        if mode.is_wide() {
+            let stats = trend_stats_geometry(width);
+            for index in 0..3 {
+                let baseline = stats.baselines[index];
+                draw_baseline(
+                    labels[index],
+                    stats.left,
+                    baseline,
+                    10.0,
+                    false,
+                    &gray(0.46),
+                );
+                draw_number_right_baseline(&values[index], stats.right, baseline, &gray(0.16));
+            }
+        } else {
+            for (index, (left, right)) in narrow_trend_stat_columns(width).into_iter().enumerate() {
+                draw_text_rect_baseline(
+                    labels[index],
+                    left,
+                    TREND_NARROW_LABEL_BASELINE,
+                    right - left - 8.0,
+                    10.0,
+                    false,
+                    &gray(0.46),
+                );
+                draw_baseline(
+                    &values[index],
+                    left,
+                    TREND_NARROW_VALUE_BASELINE,
+                    12.0,
+                    true,
+                    &gray(0.16),
+                );
+            }
+        }
     }
+}
+
+unsafe fn draw_composition_bar(rect: NSRect, parts: [f64; 2], kernel: &NSColor, pages: &NSColor) {
+    gray(0.93).setFill();
+    NSBezierPath::fillRect(rect);
+    kernel.setFill();
+    NSBezierPath::fillRect(NSRect::new(
+        rect.origin,
+        NSSize::new(rect.size.width * parts[0], rect.size.height),
+    ));
+    pages.setFill();
+    NSBezierPath::fillRect(NSRect::new(
+        NSPoint::new(rect.origin.x + rect.size.width * parts[0], rect.origin.y),
+        NSSize::new(rect.size.width * parts[1], rect.size.height),
+    ));
 }
 
 fn render_composition(bounds: NSRect) {
@@ -576,120 +978,75 @@ fn render_composition(bounds: NSRect) {
             let state = slot.borrow();
             let width = bounds.size.width;
             let mode = LayoutMode::for_width(width);
+            let content = content_grid(width);
+            let title = section_title_geometry(width);
             let dark = gray(0.12);
             let secondary = gray(0.42);
-            draw_text("内存构成", 18.0, 9.0, 13.0, true, &dark);
+            draw_baseline("当前构成", title.left, title.baseline, 12.0, true, &dark);
             let Some(snapshot) = state.snapshot.as_ref() else {
-                draw_text("正在读取进程数据", 18.0, 40.0, 11.0, false, &secondary);
-                return;
-            };
-            let parts = composition_parts(snapshot.kernel_total, snapshot.pages_total);
-            let kernel = NSColor::systemBlueColor();
-            let pages = web_color();
-            let kernel_label = format!("内核  {:.0}%", parts[0] * 100.0);
-            let pages_label = format!("网页  {:.0}%", parts[1] * 100.0);
-            if mode.is_wide() {
-                let bar_width = ((width - 36.0) / 2.0 - 12.0).max(40.0);
-                let bar = NSRect::new(NSPoint::new(18.0, 42.0), NSSize::new(bar_width, 12.0));
-                gray(0.93).setFill();
-                NSBezierPath::fillRect(bar);
-                kernel.setFill();
-                NSBezierPath::fillRect(NSRect::new(
-                    bar.origin,
-                    NSSize::new(bar.size.width * parts[0], bar.size.height),
-                ));
-                pages.setFill();
-                NSBezierPath::fillRect(NSRect::new(
-                    NSPoint::new(bar.origin.x + bar.size.width * parts[0], bar.origin.y),
-                    NSSize::new(bar.size.width * parts[1], bar.size.height),
-                ));
-                draw_text(
-                    &format!("{}", fmt_bytes(snapshot.total_bytes())),
-                    18.0,
-                    61.0,
+                draw_baseline_right(
+                    "合计  —",
+                    title.right,
+                    title.baseline,
                     10.0,
                     false,
                     &secondary,
                 );
-                let legend_x = width / 2.0 + 12.0;
-                draw_legend_item(
-                    legend_x,
-                    31.0,
-                    width - legend_x - 18.0,
-                    &kernel,
-                    &kernel_label,
-                    &fmt_bytes(snapshot.kernel_total),
+                draw_baseline(
+                    "正在读取进程数据",
+                    content.left,
+                    SUMMARY_PRIMARY_BASELINE,
+                    11.0,
+                    false,
+                    &secondary,
                 );
-                draw_legend_item(
-                    legend_x,
-                    61.0,
-                    width - legend_x - 18.0,
-                    &pages,
-                    &pages_label,
-                    &fmt_bytes(snapshot.pages_total),
+                return;
+            };
+            draw_baseline_right(
+                &format!("合计  {}", fmt_bytes(snapshot.total_bytes())),
+                title.right,
+                title.baseline,
+                10.0,
+                false,
+                &secondary,
+            );
+            let parts = composition_parts(snapshot.kernel_total, snapshot.pages_total);
+            let labels = composition_labels(parts);
+            let values = [
+                fmt_bytes(snapshot.kernel_total),
+                fmt_bytes(snapshot.pages_total),
+            ];
+            let colors = [NSColor::systemBlueColor(), web_color()];
+            let layout = composition_layout(width);
+            draw_composition_bar(layout.bar, parts, &colors[0], &colors[1]);
+            let label_font = NSFont::systemFontOfSize(11.0);
+            let value_font = number_font();
+            for index in 0..2 {
+                let legend = layout.legend[index];
+                fill_dot(legend.left + 4.0, legend.center_y, 4.0, &colors[index]);
+                let value_width = text_size(&values[index], &value_font).width;
+                let label_x = legend.left + 13.0;
+                let reserved_value = if mode.is_wide() {
+                    value_width + 8.0
+                } else {
+                    0.0
+                };
+                draw_text_rect_baseline_with_font(
+                    &labels[index],
+                    label_x,
+                    legend.label_baseline,
+                    legend.right - label_x - reserved_value,
+                    &label_font,
+                    &gray(0.25),
                 );
-            } else {
-                let bar = NSRect::new(
-                    NSPoint::new(18.0, 34.0),
-                    NSSize::new((width - 36.0).max(1.0), 10.0),
-                );
-                gray(0.93).setFill();
-                NSBezierPath::fillRect(bar);
-                kernel.setFill();
-                NSBezierPath::fillRect(NSRect::new(
-                    bar.origin,
-                    NSSize::new(bar.size.width * parts[0], bar.size.height),
-                ));
-                pages.setFill();
-                NSBezierPath::fillRect(NSRect::new(
-                    NSPoint::new(bar.origin.x + bar.size.width * parts[0], bar.origin.y),
-                    NSSize::new(bar.size.width * parts[1], bar.size.height),
-                ));
-                let column_width = (width - 36.0) / 2.0;
-                draw_legend_item(
-                    18.0,
-                    55.0,
-                    column_width - 8.0,
-                    &kernel,
-                    &kernel_label,
-                    &fmt_bytes(snapshot.kernel_total),
-                );
-                draw_legend_item(
-                    18.0 + column_width,
-                    55.0,
-                    column_width,
-                    &pages,
-                    &pages_label,
-                    &fmt_bytes(snapshot.pages_total),
+                draw_number_right_baseline(
+                    &values[index],
+                    legend.right,
+                    legend.value_baseline,
+                    &gray(0.25),
                 );
             }
         });
-    }
-}
-
-fn draw_legend_item(x: f64, y: f64, width: f64, color: &NSColor, label: &str, value: &str) {
-    unsafe {
-        fill_dot(x + 4.0, y + 7.0, 4.0, color);
-        draw_text_rect(
-            label,
-            NSRect::new(
-                NSPoint::new(x + 13.0, y),
-                NSSize::new((width - 13.0).max(1.0), 15.0),
-            ),
-            11.0,
-            false,
-            &gray(0.25),
-        );
-        draw_text_rect(
-            value,
-            NSRect::new(
-                NSPoint::new(x + 13.0, y + 18.0),
-                NSSize::new((width - 13.0).max(1.0), 14.0),
-            ),
-            10.0,
-            false,
-            &gray(0.48),
-        );
     }
 }
 
@@ -704,6 +1061,47 @@ fn process_color(flavor: ProcessFlavor) -> Retained<NSColor> {
     }
 }
 
+fn draw_process_filters(width: f64, current: ProcessFilter) {
+    unsafe {
+        let content = content_grid(width);
+        let left = content.right - PROCESS_FILTER_WIDTH;
+        let items = [
+            ("全部", ProcessFilter::All),
+            ("内核", ProcessFilter::Kernel),
+            ("网页", ProcessFilter::Web),
+        ];
+        for (index, (label, filter)) in items.into_iter().enumerate() {
+            let selected = current == filter;
+            let font = if selected {
+                NSFont::boldSystemFontOfSize(10.0)
+            } else {
+                NSFont::systemFontOfSize(10.0)
+            };
+            let color = if selected {
+                NSColor::systemBlueColor()
+            } else {
+                gray(0.46)
+            };
+            draw_baseline_center_with_font(
+                label,
+                left + index as f64 * 50.0 + 25.0,
+                TITLE_BASELINE,
+                &font,
+                &color,
+            );
+            if index < 2 {
+                draw_baseline_center(
+                    "/",
+                    left + (index + 1) as f64 * 50.0,
+                    TITLE_BASELINE,
+                    9.0,
+                    &gray(0.72),
+                );
+            }
+        }
+    }
+}
+
 fn render_processes(bounds: NSRect) {
     unsafe {
         render_background(bounds);
@@ -711,23 +1109,34 @@ fn render_processes(bounds: NSRect) {
             let state = slot.borrow();
             let width = bounds.size.width;
             let mode = LayoutMode::for_width(width);
+            let content = content_grid(width);
+            let title = section_title_geometry(width);
             let dark = gray(0.12);
             let secondary = gray(0.44);
-            draw_text("进程排行", 18.0, 8.0, 13.0, true, &dark);
-            draw_right(
+            draw_baseline(
                 if state.expanded {
-                    "全部进程"
+                    "进程明细"
                 } else {
-                    "Top 3"
+                    "高占用进程"
                 },
-                width - 18.0,
-                10.0,
-                10.0,
-                false,
-                &secondary,
+                title.left,
+                title.baseline,
+                12.0,
+                true,
+                &dark,
             );
+            draw_process_filters(width, state.filter);
+            let name_font = NSFont::systemFontOfSize(11.0);
+            let suffix_font = NSFont::systemFontOfSize(if mode.is_wide() { 9.0 } else { 8.0 });
             let Some(snapshot) = state.snapshot.as_ref() else {
-                draw_text("正在读取进程数据", 18.0, 36.0, 11.0, false, &secondary);
+                let row = process_row_geometry(0);
+                draw_baseline_with_font(
+                    "正在读取进程数据",
+                    content.left,
+                    baseline_for_visual_center(&name_font, row.name_center_y),
+                    &name_font,
+                    &secondary,
+                );
                 return;
             };
             let rows = visible_processes(snapshot, state.filter);
@@ -739,7 +1148,14 @@ fn render_processes(bounds: NSRect) {
                 rows.iter().copied().take(3).collect()
             };
             if shown.is_empty() {
-                draw_text("暂无可显示进程", 18.0, 36.0, 11.0, false, &secondary);
+                let row = process_row_geometry(0);
+                draw_baseline_with_font(
+                    "暂无可显示进程",
+                    content.left,
+                    baseline_for_visual_center(&name_font, row.name_center_y),
+                    &name_font,
+                    &secondary,
+                );
                 return;
             }
             let value_font = number_font();
@@ -759,43 +1175,50 @@ fn render_processes(bounds: NSRect) {
                 .map(|value| text_size(value, &value_font).width)
                 .fold(52.0_f64, f64::max);
             let columns = columns_with_mode(mode, width, measured);
-            for (index, row) in shown.iter().enumerate() {
-                let y = PROCESS_ROWS_TOP + index as f64 * PROCESS_ROW_H;
-                let color = process_color(row.flavor);
-                fill_dot(columns.label_x + 3.0, y + 9.0, 3.0, &color);
-                let name = if row.related_tabs.len() > 1 {
-                    format!(
-                        "{} · {} 个标签共享",
-                        row.display_name,
-                        row.related_tabs.len()
-                    )
-                } else {
-                    row.display_name.clone()
-                };
-                draw_text_rect(
-                    &name,
-                    NSRect::new(
-                        NSPoint::new(columns.label_x + 12.0, y + 1.0),
-                        NSSize::new((columns.label_width - 12.0).max(1.0), 16.0),
-                    ),
-                    11.0,
-                    false,
+            for (index, process) in shown.iter().enumerate() {
+                let row = process_row_geometry(index);
+                let color = process_color(process.flavor);
+                let baseline = baseline_for_visual_center(&name_font, row.name_center_y);
+                fill_dot(columns.label_x + 3.0, row.dot_center_y, 3.0, &color);
+                let name_x = columns.label_x + 10.0;
+                let name_width = columns.label_width - 10.0;
+                let label =
+                    shared_label_layout(process.related_tabs.len(), name_width, &suffix_font);
+                draw_text_rect_baseline_with_font(
+                    &process.display_name,
+                    name_x,
+                    baseline,
+                    label.title_width,
+                    &name_font,
                     &gray(0.22),
                 );
+                if !label.suffix.is_empty() {
+                    draw_baseline_with_font(
+                        &label.suffix,
+                        name_x + label.suffix_x,
+                        baseline,
+                        &suffix_font,
+                        &gray(0.48),
+                    );
+                }
                 gray(0.93).setFill();
                 NSBezierPath::fillRect(NSRect::new(
-                    NSPoint::new(columns.bar_x, y + 18.0),
-                    NSSize::new(columns.bar_width, 4.0),
+                    NSPoint::new(columns.bar_x, row.bar_y),
+                    NSSize::new(columns.bar_width, PROCESS_BAR_H),
                 ));
                 color.setFill();
                 NSBezierPath::fillRect(NSRect::new(
-                    NSPoint::new(columns.bar_x, y + 18.0),
-                    NSSize::new(columns.bar_width * bar_fraction(row.bytes, max_bytes), 4.0),
+                    NSPoint::new(columns.bar_x, row.bar_y),
+                    NSSize::new(
+                        columns.bar_width * bar_fraction(process.bytes, max_bytes),
+                        PROCESS_BAR_H,
+                    ),
                 ));
-                draw_number_right(
+                draw_baseline_right_with_font(
                     &values[index],
                     columns.value_x + columns.value_width,
-                    y + 2.0,
+                    baseline,
+                    &value_font,
                     &gray(0.14),
                 );
             }
@@ -805,12 +1228,13 @@ fn render_processes(bounds: NSRect) {
                 } else {
                     format!("查看全部 {total} 个进程 →")
                 };
-                draw_text(
+                let center =
+                    PROCESS_ROWS_TOP + shown.len() as f64 * PROCESS_ROW_H + PROCESS_EXPAND_H / 2.0;
+                draw_baseline_with_font(
                     &label,
-                    18.0,
-                    PROCESS_ROWS_TOP + shown.len() as f64 * PROCESS_ROW_H + 3.0,
-                    11.0,
-                    false,
+                    content.left,
+                    baseline_for_visual_center(&name_font, center),
+                    &name_font,
                     &NSColor::systemBlueColor(),
                 );
             }
@@ -974,7 +1398,7 @@ mod layout_tests {
 
     #[test]
     fn process_columns_never_overlap_at_supported_widths() {
-        for visible_width in [263.0, 280.0, 440.0, 519.0, 520.0, 640.0, 1200.0] {
+        for visible_width in [263.0, 280.0, 440.0, 519.0, 520.0, 526.0, 640.0, 1200.0] {
             let c = columns(visible_width, 66.0);
             assert!(c.label_x >= 0.0);
             assert!(c.label_width > 20.0);
@@ -989,14 +1413,15 @@ mod layout_tests {
     fn wide_layout_starts_at_520_points() {
         assert!(!LayoutMode::for_width(519.0).is_wide());
         assert!(LayoutMode::for_width(520.0).is_wide());
+        assert!(LayoutMode::for_width(526.0).is_wide());
     }
 
     #[test]
     fn process_height_only_reserves_an_expander_when_needed() {
-        assert_eq!(process_height(0, false), 50.0);
-        assert_eq!(process_height(3, false), 134.0);
-        assert_eq!(process_height(3, true), 158.0);
-        assert_eq!(process_height(8, true), 298.0);
+        assert_eq!(process_height(0, false), 55.0);
+        assert_eq!(process_height(3, false), 139.0);
+        assert_eq!(process_height(3, true), 163.0);
+        assert_eq!(process_height(8, true), 303.0);
     }
 
     #[test]
@@ -1006,8 +1431,8 @@ mod layout_tests {
         assert_eq!(fmt_delta(512 * 1024 * 1024), "+512.0 MB");
         assert_eq!(fmt_delta(-(3 << 30)), "−3.00 GB");
         assert_eq!(fmt_delta(0), "0.0 MB");
-        assert_eq!(fmt_axis(2 << 30, true), "2.0");
-        assert_eq!(fmt_axis(512 * 1024 * 1024, false), "512");
+        assert_eq!(fmt_axis(2 << 30, true), "2.0 GB");
+        assert_eq!(fmt_axis(512 * 1024 * 1024, false), "512 MB");
     }
 
     #[test]
@@ -1032,22 +1457,127 @@ mod layout_tests {
     }
 
     #[test]
+    fn shared_suffix_is_fully_reserved_even_at_263_points() {
+        unsafe {
+            let name_font = NSFont::systemFontOfSize(11.0);
+            for (width, suffix_size) in [(263.0, 8.0), (526.0, 9.0), (1200.0, 9.0)] {
+                let suffix_font = NSFont::systemFontOfSize(suffix_size);
+                let available = columns(width, 96.0).label_width - 10.0;
+                let layout = shared_label_layout(3, available, &suffix_font);
+                assert_eq!(layout.suffix, " · 3 个标签共享");
+                assert!(layout.suffix_width > 0.0);
+                assert!(
+                    layout.title_width >= text_size("中…", &name_font).width,
+                    "width={width} available={available} minimum_title={} layout={layout:?}",
+                    text_size("中…", &name_font).width
+                );
+                assert!(layout.title_width + layout.suffix_width <= available + 0.01);
+                assert!((layout.suffix_x + layout.suffix_width - available).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn all_sections_share_content_edges_and_title_baseline() {
+        for width in [263.0, 280.0, 440.0, 519.0, 520.0, 526.0, 640.0, 1200.0] {
+            let content = content_grid(width);
+            let title = section_title_geometry(width);
+            assert_eq!(content.left, 18.0);
+            assert_eq!(content.right, width - 18.0);
+            assert_eq!(title.left, content.left);
+            assert_eq!(title.right, content.right);
+            assert_eq!(title.baseline, 22.0);
+        }
+    }
+
+    #[test]
+    fn baseline_helpers_use_ascender_and_visual_font_center() {
+        let font = NSFont::systemFontOfSize(12.0);
+        let baseline = 22.0;
+        assert!((baseline_top(&font, baseline) + font.ascender() - baseline).abs() < 0.001);
+        let center = 54.0;
+        let centered = baseline_for_visual_center(&font, center);
+        let top = centered - font.ascender();
+        let bottom = centered - font.descender();
+        assert!(((top + bottom) / 2.0 - center).abs() < 0.001);
+    }
+
+    #[test]
+    fn wide_trend_stats_share_chart_top_align_right_and_space_evenly() {
+        for width in [520.0, 526.0, 640.0, 1200.0] {
+            let trend = trend_layout(width);
+            let stats = trend_stats_geometry(width);
+            assert_eq!(stats.right, content_grid(width).right);
+            assert_eq!(stats.width, 180.0);
+            assert_eq!(stats.top, trend.chart.origin.y);
+            let first_gap = stats.baselines[1] - stats.baselines[0];
+            let second_gap = stats.baselines[2] - stats.baselines[1];
+            assert!(first_gap > 0.0);
+            assert!((first_gap - second_gap).abs() < 0.001);
+            assert_eq!(trend.axis_tick_right, trend.chart.origin.x - 8.0);
+        }
+    }
+
+    #[test]
+    fn composition_uses_the_whole_right_column_and_centers_the_bar() {
+        let wide = composition_layout(1200.0);
+        assert_eq!(wide.legend[0].right, 1182.0);
+        assert_eq!(wide.legend[1].right, 1182.0);
+        assert_eq!(wide.legend[0].left, wide.legend[1].left);
+        assert_eq!(wide.legend[0].label_baseline, wide.legend[0].value_baseline);
+        assert_eq!(
+            wide.legend[1].label_baseline - wide.legend[0].label_baseline,
+            28.0
+        );
+        let legend_center = (wide.legend[0].center_y + wide.legend[1].center_y) / 2.0;
+        assert!((wide.bar.origin.y + wide.bar.size.height / 2.0 - legend_center).abs() < 0.001);
+        let narrow = composition_layout(280.0);
+        assert_eq!(
+            narrow.legend[0].label_baseline,
+            narrow.legend[1].label_baseline
+        );
+        assert_eq!(
+            narrow.legend[0].value_baseline,
+            narrow.legend[1].value_baseline
+        );
+        assert_eq!(
+            composition_labels([0.32, 0.68]),
+            ["内核共享  32%", "网页  68%"]
+        );
+    }
+
+    #[test]
+    fn process_row_dot_name_bar_and_value_share_one_centerline() {
+        for index in 0..4 {
+            let row = process_row_geometry(index);
+            assert_eq!(row.top, PROCESS_ROWS_TOP + index as f64 * PROCESS_ROW_H);
+            assert_eq!(row.dot_center_y, row.top + PROCESS_ROW_H / 2.0);
+            assert_eq!(row.name_center_y, row.dot_center_y);
+            assert_eq!(row.bar_center_y, row.dot_center_y);
+            assert_eq!(row.value_center_y, row.dot_center_y);
+            assert_eq!(row.bar_y + 2.0, row.bar_center_y);
+        }
+    }
+
+    #[test]
     fn section_frames_stack_in_reading_order_at_both_breakpoints() {
         let narrow = section_frames(440.0, 3, true);
         assert_eq!(narrow[0].origin.y, 0.0);
-        assert_eq!(narrow[0].size.height, 94.0);
-        assert_eq!(narrow[1].origin.y, 94.0);
-        assert_eq!(narrow[1].size.height, 194.0);
-        assert_eq!(narrow[2].origin.y, 288.0);
-        assert_eq!(narrow[2].size.height, 108.0);
-        assert_eq!(narrow[3].origin.y, 396.0);
-        assert_eq!(narrow[3].size.height, 158.0);
+        assert_eq!(narrow[0].size.height, 121.0);
+        assert_eq!(narrow[1].origin.y, 121.0);
+        assert_eq!(narrow[1].size.height, 205.0);
+        assert_eq!(narrow[2].origin.y, 326.0);
+        assert_eq!(narrow[2].size.height, 105.0);
+        assert_eq!(narrow[3].origin.y, 431.0);
+        assert_eq!(narrow[3].size.height, 163.0);
         assert!(narrow.iter().all(|frame| frame.size.width == 440.0));
         let wide = section_frames(520.0, 3, true);
-        assert_eq!(wide[1].size.height, 180.0);
+        assert_eq!(wide[0].size.height, 103.0);
+        assert_eq!(wide[1].size.height, 171.0);
         assert_eq!(wide[2].origin.y, 274.0);
-        assert_eq!(wide[2].size.height, 92.0);
-        assert_eq!(wide[3].origin.y, 366.0);
+        assert_eq!(wide[2].size.height, 99.0);
+        assert_eq!(wide[3].origin.y, 373.0);
+        assert_eq!(wide[3].size.height, 163.0);
         for frames in [narrow, wide] {
             for pair in frames.windows(2) {
                 assert!((pair[0].origin.y + pair[0].size.height - pair[1].origin.y).abs() < 0.01);
@@ -1059,18 +1589,18 @@ mod layout_tests {
     fn trend_rect_uses_section_width_at_the_breakpoint() {
         let narrow = trend_chart_rect(objc2_foundation::NSRect::new(
             objc2_foundation::NSPoint::new(0.0, 0.0),
-            objc2_foundation::NSSize::new(440.0, 194.0),
+            objc2_foundation::NSSize::new(440.0, 205.0),
         ));
-        assert_eq!(narrow.origin.x, 47.0);
-        assert_eq!(narrow.origin.y, 42.0);
-        assert_eq!(narrow.size.width, 375.0);
+        assert_eq!(narrow.origin.x, 66.0);
+        assert_eq!(narrow.origin.y, 40.0);
+        assert_eq!(narrow.size.width, 356.0);
         assert_eq!(narrow.size.height, 96.0);
         let wide = trend_chart_rect(objc2_foundation::NSRect::new(
             objc2_foundation::NSPoint::new(0.0, 0.0),
-            objc2_foundation::NSSize::new(520.0, 180.0),
+            objc2_foundation::NSSize::new(520.0, 171.0),
         ));
-        assert_eq!(wide.size.width, 281.0);
-        assert_eq!(wide.size.height, 110.0);
+        assert_eq!(wide.size.width, 232.0);
+        assert_eq!(wide.size.height, 96.0);
     }
 }
 
@@ -1355,7 +1885,7 @@ mod preview {
             // 该 ignored 测试单独筛选运行，只创建离屏 NSView/NSImage，不创建窗口。
             // libtest 使用工作线程；这里的 marker 仅用于这组无窗口、串行的离屏绘制。
             let mtm = MainThreadMarker::new().unwrap_or_else(|| MainThreadMarker::new_unchecked());
-            for width in [280.0, 440.0, 519.0, 520.0, 640.0, 1200.0] {
+            for width in [280.0, 440.0, 519.0, 520.0, 526.0, 640.0, 1200.0] {
                 let path = format!("/tmp/lite-stats-{width:.0}.png");
                 render_fixture(mtm, width, full_state(Some(1)), &path, width == 280.0);
             }

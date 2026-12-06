@@ -1741,6 +1741,14 @@ impl Shell {
         self.tabbar.setNeedsDisplay(true);
     }
 
+    /// 不上屏自检用：通过既有安全休眠路径制造当前标签无 WebView 的轮询状态。
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[allow(dead_code)] // 仅由不上屏 stats_selftest 调用，主程序不提供此测试入口。
+    pub fn debug_suspend_current_tab(&self) {
+        self.suspend_tab(self.current.get());
+    }
+
     /// 恢复休眠标签：重建 web view 并按原地址重载
     fn restore_tab(&self, idx: usize) {
         let tab = {
@@ -1789,6 +1797,7 @@ impl Shell {
     pub fn poll_current(&self) {
         // 后台标签的图标也可能已完成下载，不能等切到那个标签才处理结果
         crate::favicon::poll();
+        crate::stats::tick();
         let Some(t) = self.current_tab() else { return };
         let Some(w) = t.webview() else { return };
         unsafe {
@@ -1849,7 +1858,6 @@ impl Shell {
         // 广告过滤：后台转换/下载完成后在这里编译并挂载
         crate::adblock::poll();
         crate::settings::refresh_adblock_status();
-        crate::stats::tick();
         // 标题晚于 didFinish 到达时，补写历史标题（History 去重）。
         // 只补当前这条记录，不因为切换标签就把旧页面重新记一遍。
         if !t.loading.get() {

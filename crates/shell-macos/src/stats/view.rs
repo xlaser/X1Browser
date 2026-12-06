@@ -1,5 +1,6 @@
 use super::chart::{
-    bar_fraction, composition_parts, geometry, nearest, Baseline, ChartPoint, TrendSummary,
+    bar_fraction, composition_parts, geometry, nearest, Baseline, ChartGeometry, ChartPoint,
+    TrendSummary,
 };
 use super::model::{
     visible_processes, DashboardState, MemorySource, MemorySourceSummary, ProcessFilter,
@@ -101,6 +102,8 @@ const PROCESS_ROW_H: f64 = 28.0;
 const PROCESS_EXPAND_H: f64 = 24.0;
 const PROCESS_BAR_H: f64 = 4.0;
 const PROCESS_FILTER_WIDTH: f64 = 150.0;
+const PROCESS_FOOTER_BASELINE_GAP: f64 = 16.0;
+const PROCESS_FOOTER_TEXT: &str = "口径：实际内存优先，RSS 兜底估算；共享 PID 只计一次";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ContentGrid {
@@ -159,12 +162,24 @@ fn composition_height(mode: LayoutMode) -> f64 {
     })
 }
 
-fn process_height(row_count: usize, can_expand: bool) -> f64 {
+fn process_footer_baseline(row_count: usize, can_expand: bool) -> f64 {
     PROCESS_ROWS_TOP
         + row_count.max(1) as f64 * PROCESS_ROW_H
         + if can_expand { PROCESS_EXPAND_H } else { 0.0 }
-        + SECTION_BOTTOM_GAP
-        + SEPARATOR_HEIGHT
+        + PROCESS_FOOTER_BASELINE_GAP
+}
+
+fn process_footer_layout(width: f64, row_count: usize, can_expand: bool) -> (f64, f64, f64) {
+    let content = content_grid(width);
+    (
+        content.left,
+        process_footer_baseline(row_count, can_expand),
+        content.right - content.left,
+    )
+}
+
+fn process_height(row_count: usize, can_expand: bool) -> f64 {
+    section_height_for_baseline(process_footer_baseline(row_count, can_expand))
 }
 
 fn section_frames(width: f64, row_count: usize, can_expand: bool) -> [NSRect; 4] {
@@ -251,6 +266,10 @@ fn narrow_trend_stat_columns(width: f64) -> [(f64, f64); 3] {
         let left = content.left + index as f64 * column_width;
         (left, left + column_width)
     })
+}
+
+fn narrow_trend_stat_value_width(left: f64, right: f64) -> f64 {
+    (right - left - 8.0).max(0.0)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -402,12 +421,27 @@ fn fmt_delta(delta: i128) -> String {
     )
 }
 
-fn fmt_axis(bytes: u64, use_gb: bool) -> String {
-    if use_gb {
-        format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
-    } else {
-        format!("{:.0} MB", bytes as f64 / (1u64 << 20) as f64)
+fn format_axis_ticks(ticks: [u64; 3], use_gb: bool) -> [String; 3] {
+    let unit = if use_gb { 1u64 << 30 } else { 1u64 << 20 };
+    let step = ticks
+        .windows(2)
+        .map(|pair| pair[1].saturating_sub(pair[0]))
+        .filter(|step| *step > 0)
+        .min()
+        .unwrap_or(unit);
+    let mut precision = if use_gb { 1 } else { 0 };
+    while precision < 10 && u128::from(step) * 10u128.pow(precision) < u128::from(unit) {
+        precision += 1;
     }
+    let precision = precision as usize;
+    ticks.map(|bytes| {
+        let value = bytes as f64 / unit as f64;
+        if use_gb {
+            format!("{value:.precision$} GB")
+        } else {
+            format!("{value:.precision$} MB")
+        }
+    })
 }
 
 fn source_text(source: MemorySourceSummary) -> &'static str {
@@ -631,6 +665,14 @@ fn fill_circle(point: ChartPoint, radius: f64, color: &NSColor) {
     fill_dot(point.x, point.y, radius, color);
 }
 
+fn emphasized_trend_endpoint(geometry: &ChartGeometry) -> Option<ChartPoint> {
+    let last_segment = geometry.segments.last()?;
+    if last_segment.points.len() < 2 {
+        return None;
+    }
+    last_segment.points.last().copied()
+}
+
 unsafe fn render_background(bounds: NSRect) {
     NSColor::whiteColor().setFill();
     NSBezierPath::fillRect(bounds);
@@ -639,6 +681,42 @@ unsafe fn render_background(bounds: NSRect) {
         NSPoint::new(0.0, bounds.size.height - 1.0),
         NSSize::new(bounds.size.width, 1.0),
     ));
+}
+
+fn summary_delta_text(summary: Option<TrendSummary>) -> String {
+    summary
+        .map(|summary| {
+            let arrow = if summary.delta_bytes > 0 {
+                "↑"
+            } else if summary.delta_bytes < 0 {
+                "↓"
+            } else {
+                "→"
+            };
+            format!(
+                "{}  {} {}",
+                delta_label(summary.baseline),
+                arrow,
+                fmt_delta(summary.delta_bytes)
+            )
+        })
+        .unwrap_or_else(|| "净变化  —".to_string())
+}
+
+fn summary_update_text(state: &DashboardState) -> Option<String> {
+    state
+        .snapshot
+        .as_ref()
+        .map(|snapshot| format!("更新 {}", clock_text(snapshot.wall_time)))
+}
+
+fn summary_notice(state: &DashboardState) -> Option<&'static str> {
+    match (state.stale, state.snapshot.is_some()) {
+        (true, true) => Some("部分数据暂不可用 · 显示上一有效快照"),
+        (true, false) => Some("进程数据暂不可用"),
+        (false, false) => Some("正在读取进程数据"),
+        (false, true) => None,
+    }
 }
 
 fn render_summary(bounds: NSRect) {
@@ -660,20 +738,10 @@ fn render_summary(bounds: NSRect) {
                 true,
                 &dark,
             );
-            if state.stale {
-                draw_text_rect_baseline(
-                    "部分数据暂不可用 · 显示上一有效快照",
-                    content.left,
-                    SUMMARY_AUX_BASELINE,
-                    content.right - content.left,
-                    9.0,
-                    false,
-                    &NSColor::systemOrangeColor(),
-                );
-            }
+            let notice = summary_notice(&state);
             let Some(snapshot) = state.snapshot.as_ref() else {
                 draw_baseline(
-                    "正在读取进程数据",
+                    notice.unwrap_or("正在读取进程数据"),
                     content.left,
                     SUMMARY_PRIMARY_BASELINE,
                     14.0,
@@ -682,11 +750,30 @@ fn render_summary(bounds: NSRect) {
                 );
                 return;
             };
+            let updated = summary_update_text(&state).expect("有快照时必须存在更新时间");
+            let updated_font = NSFont::systemFontOfSize(9.0);
+            let updated_width = text_size(&updated, &updated_font).width;
+            draw_baseline_right_with_font(
+                &updated,
+                content.right,
+                SUMMARY_AUX_BASELINE,
+                &updated_font,
+                &secondary,
+            );
+            if let Some(notice) = notice {
+                draw_text_rect_baseline(
+                    notice,
+                    content.left,
+                    SUMMARY_AUX_BASELINE,
+                    content.right - content.left - updated_width - 8.0,
+                    9.0,
+                    false,
+                    &NSColor::systemOrangeColor(),
+                );
+            }
             let total = fmt_bytes(snapshot.total_bytes());
             let summary = state.history.summary();
-            let delta = summary
-                .map(|s| format!("{}  {}", delta_label(s.baseline), fmt_delta(s.delta_bytes)))
-                .unwrap_or_else(|| "净变化  —".to_string());
+            let delta = summary_delta_text(summary);
             let source = source_text(snapshot.memory_source);
             let pressure = format!("系统压力  {}", pressure_text(snapshot.pressure));
             if mode.is_wide() {
@@ -806,8 +893,9 @@ fn render_trend(bounds: NSRect) {
             if let Some(g) = chart_geometry.as_ref() {
                 let use_gb = g.scale.max_bytes >= 1 << 30;
                 let tick_font = NSFont::systemFontOfSize(9.0);
+                let tick_labels = format_axis_ticks(g.scale.ticks, use_gb);
                 let range = (g.scale.max_bytes - g.scale.min_bytes) as f64;
-                for tick in g.scale.ticks {
+                for (tick, label) in g.scale.ticks.into_iter().zip(tick_labels) {
                     let fraction = tick.saturating_sub(g.scale.min_bytes) as f64 / range;
                     let y = chart.origin.y + chart.size.height - fraction * chart.size.height;
                     gray(0.90).setStroke();
@@ -817,7 +905,7 @@ fn render_trend(bounds: NSRect) {
                     path.setLineWidth(0.6);
                     path.stroke();
                     draw_baseline_right_with_font(
-                        &fmt_axis(tick, use_gb),
+                        &label,
                         layout.axis_tick_right,
                         baseline_for_visual_center(&tick_font, y),
                         &tick_font,
@@ -853,6 +941,17 @@ fn render_trend(bounds: NSRect) {
                     NSColor::systemBlueColor().setStroke();
                     path.setLineWidth(2.0);
                     path.stroke();
+                }
+                if let Some(point) = emphasized_trend_endpoint(g) {
+                    fill_circle(
+                        ChartPoint {
+                            x: chart.origin.x + point.x,
+                            y: chart.origin.y + point.y,
+                            sample: point.sample,
+                        },
+                        4.0,
+                        &NSColor::systemBlueColor(),
+                    );
                 }
 
                 let (left, middle, right) = if full_window {
@@ -971,22 +1070,24 @@ fn render_trend_stats(bounds: NSRect, mode: LayoutMode, summary: TrendSummary) {
                 draw_number_right_baseline(&values[index], stats.right, baseline, &gray(0.16));
             }
         } else {
+            let value_font = number_font();
             for (index, (left, right)) in narrow_trend_stat_columns(width).into_iter().enumerate() {
+                let available = narrow_trend_stat_value_width(left, right);
                 draw_text_rect_baseline(
                     labels[index],
                     left,
                     TREND_NARROW_LABEL_BASELINE,
-                    right - left - 8.0,
+                    available,
                     10.0,
                     false,
                     &gray(0.46),
                 );
-                draw_baseline(
+                draw_text_rect_baseline_with_font(
                     &values[index],
                     left,
                     TREND_NARROW_VALUE_BASELINE,
-                    12.0,
-                    true,
+                    available,
+                    &value_font,
                     &gray(0.16),
                 );
             }
@@ -1216,6 +1317,21 @@ fn draw_process_filters(width: f64, current: ProcessFilter) {
     }
 }
 
+fn render_process_footer(width: f64, row_count: usize, can_expand: bool) {
+    unsafe {
+        let (left, baseline, text_width) = process_footer_layout(width, row_count, can_expand);
+        draw_text_rect_baseline(
+            PROCESS_FOOTER_TEXT,
+            left,
+            baseline,
+            text_width,
+            9.0,
+            false,
+            &gray(0.52),
+        );
+    }
+}
+
 fn render_processes(bounds: NSRect) {
     unsafe {
         render_background(bounds);
@@ -1251,6 +1367,7 @@ fn render_processes(bounds: NSRect) {
                     &name_font,
                     &secondary,
                 );
+                render_process_footer(width, 0, false);
                 return;
             };
             let rows = visible_processes(snapshot, state.filter);
@@ -1270,6 +1387,7 @@ fn render_processes(bounds: NSRect) {
                     &name_font,
                     &secondary,
                 );
+                render_process_footer(width, 0, false);
                 return;
             }
             let value_font = number_font();
@@ -1352,6 +1470,7 @@ fn render_processes(bounds: NSRect) {
                     &NSColor::systemBlueColor(),
                 );
             }
+            render_process_footer(width, shown.len(), total > 3);
         });
     }
 }
@@ -1706,6 +1825,34 @@ mod layout_tests {
         );
     }
 
+    #[test]
+    fn trend_endpoint_emphasis_uses_latest_raw_sample_and_skips_single() {
+        use super::super::chart::{TrendHistory, TrendSample};
+
+        fn history(points: &[(u64, u64)]) -> TrendHistory {
+            let mut history = TrendHistory::default();
+            for (seconds, mb) in points {
+                history.push(TrendSample {
+                    wall_time: UNIX_EPOCH + Duration::from_secs(*seconds),
+                    total_bytes: mb * 1024 * 1024,
+                });
+            }
+            history
+        }
+
+        let single = geometry(&history(&[(10, 100)]), 100.0, 50.0).unwrap();
+        assert!(emphasized_trend_endpoint(&single).is_none());
+
+        let multi = geometry(&history(&[(0, 100), (10, 110), (20, 125)]), 100.0, 50.0).unwrap();
+        let endpoint = emphasized_trend_endpoint(&multi).expect("多点曲线必须强调末点");
+        assert_eq!(
+            endpoint.sample.wall_time,
+            UNIX_EPOCH + Duration::from_secs(20)
+        );
+        assert_eq!(endpoint.sample.total_bytes, 125 * 1024 * 1024);
+        assert_eq!(endpoint.x, 100.0);
+    }
+
     const FIXTURE_EPOCH_FOR_TEST: u64 = 1_760_000_000;
 
     #[test]
@@ -1786,6 +1933,32 @@ mod layout_tests {
     }
 
     #[test]
+    fn narrow_trend_stats_use_monospaced_digits_and_clip_large_values_to_cells() {
+        unsafe {
+            let font = number_font();
+            assert_eq!(
+                text_size("0000", &font).width,
+                text_size("9999", &font).width
+            );
+            for width in [263.0, 280.0, 440.0, 519.0] {
+                for (left, right) in narrow_trend_stat_columns(width) {
+                    let available = narrow_trend_stat_value_width(left, right);
+                    assert!(available > 0.0);
+                    assert!(left + available <= right);
+                    for value in ["123456.78 GB", "+123456.78 GB"] {
+                        let measured = text_size(value, &font).width;
+                        if width == 263.0 {
+                            assert!(measured > available, "fixture 必须覆盖真实截断");
+                        }
+                        let drawn_width = measured.min(available);
+                        assert!(left + drawn_width <= right);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wide_layout_starts_at_520_points() {
         assert!(!LayoutMode::for_width(519.0).is_wide());
         assert!(LayoutMode::for_width(520.0).is_wide());
@@ -1793,11 +1966,24 @@ mod layout_tests {
     }
 
     #[test]
-    fn process_height_only_reserves_an_expander_when_needed() {
-        assert_eq!(process_height(0, false), 83.0);
-        assert_eq!(process_height(3, false), 139.0);
-        assert_eq!(process_height(3, true), 163.0);
-        assert_eq!(process_height(8, true), 303.0);
+    fn process_footer_reserves_one_truncated_line_below_rows_and_expander() {
+        assert_eq!(process_height(0, false), 103.0);
+        assert_eq!(process_height(3, false), 159.0);
+        assert_eq!(process_height(3, true), 183.0);
+        assert_eq!(process_height(8, true), 323.0);
+        let font = NSFont::systemFontOfSize(9.0);
+        for (row_count, can_expand) in [(0, false), (3, true), (8, true)] {
+            let (left, baseline, text_width) = process_footer_layout(263.0, row_count, can_expand);
+            assert_eq!(left, 18.0);
+            assert_eq!(text_width, 227.0);
+            assert!(left + text_width <= 263.0 - PAGE_INSET);
+            let expander = if can_expand { PROCESS_EXPAND_H } else { 0.0 };
+            let rows_bottom = PROCESS_ROWS_TOP + row_count.max(1) as f64 * PROCESS_ROW_H + expander;
+            assert!(baseline_top(&font, baseline) >= rows_bottom);
+            let content_bottom =
+                process_height(row_count, can_expand) - SECTION_BOTTOM_GAP - SEPARATOR_HEIGHT;
+            assert!(baseline - font.descender() <= content_bottom);
+        }
     }
 
     #[test]
@@ -1862,14 +2048,83 @@ mod layout_tests {
     }
 
     #[test]
+    fn first_failure_without_snapshot_does_not_claim_previous_valid_snapshot() {
+        let mut state = DashboardState::default();
+        state.reject_sample();
+        assert!(state.snapshot.is_none());
+        let notice = summary_notice(&state).expect("首次失败必须说明数据暂不可用");
+        assert_eq!(notice, "进程数据暂不可用");
+        assert!(!notice.contains("上一有效快照"));
+    }
+
+    #[test]
+    fn summary_shows_delta_direction_and_previous_snapshot_update_time() {
+        let wall_time = UNIX_EPOCH + Duration::from_secs(FIXTURE_EPOCH_FOR_TEST);
+        let snapshot = super::super::model::StatsSnapshot {
+            sampled_at: std::time::Instant::now(),
+            wall_time,
+            kernel_total: 0,
+            pages_total: 0,
+            processes: Vec::new(),
+            pressure: Some(1),
+            memory_source: MemorySourceSummary::Actual,
+        };
+        let mut state = DashboardState::default();
+        state.accept(snapshot);
+        let expected_time = format!("更新 {}", clock_text(wall_time));
+        assert_eq!(summary_update_text(&state), Some(expected_time.clone()));
+        state.reject_sample();
+        assert!(state.stale);
+        assert_eq!(
+            summary_update_text(&state),
+            Some(expected_time),
+            "stale 时必须继续显示上一有效快照时间"
+        );
+
+        for (delta, expected) in [
+            (1024 * 1024, "较记录开始  ↑ +1.0 MB"),
+            (-(1024 * 1024), "较记录开始  ↓ −1.0 MB"),
+            (0, "较记录开始  → 0.0 MB"),
+        ] {
+            assert_eq!(
+                summary_delta_text(Some(TrendSummary {
+                    current_bytes: 0,
+                    peak_bytes: 0,
+                    delta_bytes: delta,
+                    baseline: Baseline::RecordStart,
+                })),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn small_gb_tick_steps_format_distinct_ordered_labels() {
+        let gib = 1u64 << 30;
+        let step = 50 * (1u64 << 20);
+        let base = 5 * gib / 2;
+        let labels = format_axis_ticks([base, base + step, base + step * 2], true);
+        assert_eq!(labels, ["2.50 GB", "2.55 GB", "2.60 GB"]);
+    }
+
+    #[test]
     fn byte_and_delta_formatting_keep_signs_and_units() {
         assert_eq!(fmt_bytes(512 * 1024 * 1024), "512.0 MB");
         assert_eq!(fmt_bytes(3 << 30), "3.00 GB");
         assert_eq!(fmt_delta(512 * 1024 * 1024), "+512.0 MB");
         assert_eq!(fmt_delta(-(3 << 30)), "−3.00 GB");
         assert_eq!(fmt_delta(0), "0.0 MB");
-        assert_eq!(fmt_axis(2 << 30, true), "2.0 GB");
-        assert_eq!(fmt_axis(512 * 1024 * 1024, false), "512 MB");
+        assert_eq!(
+            format_axis_ticks([2 << 30, 3 << 30, 4 << 30], true)[0],
+            "2.0 GB"
+        );
+        assert_eq!(
+            format_axis_ticks(
+                [512 * 1024 * 1024, 612 * 1024 * 1024, 712 * 1024 * 1024],
+                false
+            )[0],
+            "512 MB"
+        );
     }
 
     #[test]
@@ -2014,7 +2269,7 @@ mod layout_tests {
         assert_eq!(narrow[2].origin.y, 326.0);
         assert_eq!(narrow[2].size.height, 105.0);
         assert_eq!(narrow[3].origin.y, 431.0);
-        assert_eq!(narrow[3].size.height, 163.0);
+        assert_eq!(narrow[3].size.height, 183.0);
         assert!(narrow.iter().all(|frame| frame.size.width == 440.0));
         let wide = section_frames(520.0, 3, true);
         assert_eq!(wide[0].size.height, 103.0);
@@ -2022,7 +2277,7 @@ mod layout_tests {
         assert_eq!(wide[2].origin.y, 274.0);
         assert_eq!(wide[2].size.height, 99.0);
         assert_eq!(wide[3].origin.y, 373.0);
-        assert_eq!(wide[3].size.height, 163.0);
+        assert_eq!(wide[3].size.height, 183.0);
         for frames in [narrow, wide] {
             for pair in frames.windows(2) {
                 assert!((pair[0].origin.y + pair[0].size.height - pair[1].origin.y).abs() < 0.01);
@@ -2049,8 +2304,8 @@ mod layout_tests {
     }
 }
 
-#[cfg(test)]
-mod preview {
+#[cfg(debug_assertions)]
+pub(crate) mod preview {
     use super::super::model::{
         DashboardState, MemorySource, ProcessCategory, ProcessMetric, StatsSnapshot,
     };
@@ -2258,6 +2513,15 @@ mod preview {
         state
     }
 
+    fn first_failure_state() -> DashboardState {
+        let mut state = DashboardState::default();
+        state.reject_sample();
+        assert!(state.stale);
+        assert!(state.snapshot.is_none());
+        assert_eq!(summary_notice(&state), Some("进程数据暂不可用"));
+        state
+    }
+
     fn assert_layout_idempotent(content: &StatsContent) {
         content.relayout();
         let before = [
@@ -2360,19 +2624,17 @@ mod preview {
         );
     }
 
-    #[test]
-    #[ignore]
-    fn render_preview_png() {
+    pub(crate) fn render() {
+        let mtm = MainThreadMarker::new().expect("离屏预览必须在应用主线程运行");
         objc2::rc::autoreleasepool(|_| unsafe {
-            // 该 ignored 测试单独筛选运行，只创建离屏 NSView/NSImage，不创建窗口。
-            // libtest 使用工作线程；这里的 marker 仅用于这组无窗口、串行的离屏绘制。
-            let mtm = MainThreadMarker::new().unwrap_or_else(|| MainThreadMarker::new_unchecked());
+            // 只创建离屏 NSView/NSImage，不创建窗口；由 stats_selftest 主线程模式调用。
             for width in [280.0, 440.0, 519.0, 520.0, 526.0, 640.0, 1200.0] {
                 let path = format!("/tmp/lite-stats-{width:.0}.png");
                 render_fixture(mtm, width, full_state(Some(1)), &path, width == 280.0);
             }
             for (suffix, state) in [
                 ("empty", DashboardState::default()),
+                ("first-failure", first_failure_state()),
                 ("filter-empty", filter_empty_state()),
                 ("web-expanded", web_expanded_state()),
                 ("trend-hover", trend_hover_state()),

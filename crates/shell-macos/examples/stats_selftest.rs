@@ -1,6 +1,7 @@
 //! 状态面板自检——不上屏、不联网：
 //!
 //!   cargo run -p shell-macos --example stats_selftest
+//!   LITE_STATS_PREVIEW=1 cargo run -p shell-macos --example stats_selftest
 //!
 //! 打开两个 about:blank 标签，打印面板统计（phys_footprint），并验证打开立即、
 //! 关闭十秒低频采样且零重绘、重开立即，以及临时 HOME 中无状态历史落盘。
@@ -99,6 +100,11 @@ fn main() {
     objc2::rc::autoreleasepool(|_| unsafe {
         let mtm = MainThreadMarker::new().unwrap();
         objc2_app_kit::NSApp(mtm).setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        #[cfg(debug_assertions)]
+        if std::env::var("LITE_STATS_PREVIEW").ok().as_deref() == Some("1") {
+            stats::render_preview();
+            return;
+        }
 
         let root = std::env::temp_dir().join(format!("lite-stats-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -184,6 +190,37 @@ fn main() {
         println!(
             "重开立即采样: 样本 {} -> {}",
             after_samples, reopened_samples
+        );
+
+        sh.stats_drawer.setHidden(true);
+        sh.debug_suspend_current_tab();
+        assert!(
+            sh.current_tab()
+                .and_then(|tab| tab.webview())
+                .is_none(),
+            "回归必须真实制造当前标签无 WebView"
+        );
+        let (no_webview_samples, no_webview_redraws) = stats::debug_counters();
+        let no_webview_until = Instant::now() + Duration::from_secs(11);
+        while Instant::now() < no_webview_until {
+            sh.poll_current();
+            pump(0.05);
+        }
+        let (after_no_webview_samples, after_no_webview_redraws) = stats::debug_counters();
+        assert!(
+            after_no_webview_samples >= no_webview_samples + 1,
+            "当前标签无 WebView 时，后台十秒仍必须记录总量"
+        );
+        assert_eq!(
+            after_no_webview_redraws, no_webview_redraws,
+            "当前标签无 WebView 时，后台采样不得重绘"
+        );
+        println!(
+            "无 WebView 关闭 11 秒: 样本 {} -> {}，重绘 {} -> {}",
+            no_webview_samples,
+            after_no_webview_samples,
+            no_webview_redraws,
+            after_no_webview_redraws
         );
 
         let files_after = file_fingerprint(&root);

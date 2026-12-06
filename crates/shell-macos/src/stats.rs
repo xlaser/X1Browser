@@ -249,6 +249,14 @@ pub fn debug_counters() -> (usize, u64) {
     (samples, redraws)
 }
 
+/// 不上屏自检的真实主线程离屏预览入口。
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[allow(dead_code)] // 仅由 stats_selftest 的 LITE_STATS_PREVIEW=1 模式调用。
+pub fn render_preview() {
+    view::preview::render();
+}
+
 /// 状态抽屉的内容视图（由 Shell 创建一次）。
 pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
     WINDOW.with(|slot| {

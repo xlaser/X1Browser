@@ -225,6 +225,19 @@ impl Default for DashboardState {
 }
 
 impl DashboardState {
+    pub fn set_filter(&mut self, filter: ProcessFilter) {
+        self.filter = filter;
+        self.expanded = false;
+    }
+
+    pub fn toggle_expanded(&mut self) {
+        self.expanded = !self.expanded;
+    }
+
+    pub fn set_hover_x(&mut self, x: Option<f64>) {
+        self.hover_x = x;
+    }
+
     pub fn accept(&mut self, snapshot: StatsSnapshot) {
         self.history.push(TrendSample {
             wall_time: snapshot.wall_time,
@@ -365,6 +378,49 @@ mod tests {
             state.snapshot.as_ref().unwrap().total_bytes(),
             expected_total
         );
+    }
+
+    #[test]
+    fn interactions_survive_new_snapshots_and_hover_is_transient() {
+        let mut state = DashboardState::default();
+        state.set_filter(ProcessFilter::Web);
+        state.toggle_expanded();
+        state.set_hover_x(Some(42.0));
+        let kernel = vec![KernelProcess {
+            pid: 10,
+            flavor: ProcessFlavor::Browser,
+        }];
+        let readings = HashMap::from([(
+            10,
+            MemoryReading {
+                bytes: 80 * 1024 * 1024,
+                source: MemorySource::PhysFootprint,
+            },
+        )]);
+        let snapshot = aggregate_snapshot(
+            Instant::now(),
+            SystemTime::now(),
+            kernel,
+            vec![],
+            &readings,
+            Some(1),
+        )
+        .unwrap();
+        state.accept(snapshot);
+        assert_eq!(state.filter, ProcessFilter::Web);
+        assert!(state.expanded);
+        state.set_hover_x(None);
+        assert_eq!(state.hover_x, None);
+    }
+
+    #[test]
+    fn changing_process_filter_collapses_expanded_rows() {
+        let mut state = DashboardState::default();
+        state.toggle_expanded();
+        assert!(state.expanded);
+        state.set_filter(ProcessFilter::Web);
+        assert_eq!(state.filter, ProcessFilter::Web);
+        assert!(!state.expanded);
     }
 
     #[test]

@@ -1,12 +1,18 @@
-use super::chart::{bar_fraction, composition_parts, geometry, Baseline, ChartPoint, TrendSummary};
-use super::model::{visible_processes, MemorySourceSummary, ProcessFilter, ProcessFlavor};
+use super::chart::{
+    bar_fraction, composition_parts, geometry, nearest, Baseline, ChartPoint, TrendSummary,
+};
+use super::model::{
+    visible_processes, DashboardState, MemorySource, MemorySourceSummary, ProcessFilter,
+    ProcessFlavor, ProcessMetric,
+};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBezierPath, NSBorderType, NSColor, NSFont, NSFontAttributeName,
-    NSForegroundColorAttributeName, NSLineBreakMode, NSMutableParagraphStyle,
-    NSParagraphStyleAttributeName, NSScrollView, NSStringDrawing, NSView,
+    NSAutoresizingMaskOptions, NSBezierPath, NSBorderType, NSColor, NSEvent, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSLineBreakMode, NSMutableParagraphStyle,
+    NSParagraphStyleAttributeName, NSScrollView, NSStringDrawing, NSTrackingArea,
+    NSTrackingAreaOptions, NSView,
 };
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -236,6 +242,16 @@ fn trend_chart_rect(bounds: NSRect) -> NSRect {
     trend_layout(bounds.size.width).chart
 }
 
+fn trend_hover_x(point: (f64, f64), bounds: NSRect) -> Option<f64> {
+    let chart = trend_chart_rect(bounds);
+    let (x, y) = point;
+    (x >= chart.origin.x
+        && x <= chart.origin.x + chart.size.width
+        && y >= chart.origin.y
+        && y <= chart.origin.y + chart.size.height)
+        .then_some(x - chart.origin.x)
+}
+
 fn narrow_trend_stat_columns(width: f64) -> [(f64, f64); 3] {
     let content = content_grid(width);
     let column_width = (content.right - content.left) / 3.0;
@@ -446,6 +462,14 @@ fn clock_text(time: SystemTime) -> String {
             local.tm_hour, local.tm_min, local.tm_sec
         )
     }
+}
+
+fn trend_hover_readout(point: ChartPoint) -> String {
+    format!(
+        "{}  {}",
+        clock_text(point.sample.wall_time),
+        fmt_bytes(point.sample.total_bytes)
+    )
 }
 
 unsafe fn gray(value: f64) -> Retained<NSColor> {
@@ -764,7 +788,7 @@ fn render_trend(bounds: NSRect) {
             let width = bounds.size.width;
             let mode = LayoutMode::for_width(width);
             let layout = trend_layout(width);
-            let chart = layout.chart;
+            let chart = trend_chart_rect(bounds);
             let title = section_title_geometry(width);
             let dark = gray(0.12);
             let secondary = gray(0.46);
@@ -882,6 +906,33 @@ fn render_trend(bounds: NSRect) {
                     false,
                     &secondary,
                 );
+                if let Some(point) = state.hover_x.and_then(|x| nearest(g, x)) {
+                    let x = chart.origin.x + point.x;
+                    gray(0.35).setStroke();
+                    let hover_line = NSBezierPath::bezierPath();
+                    hover_line.moveToPoint(NSPoint::new(x, chart.origin.y));
+                    hover_line.lineToPoint(NSPoint::new(x, chart.origin.y + chart.size.height));
+                    hover_line.setLineWidth(1.0);
+                    hover_line.stroke();
+
+                    let readout = trend_hover_readout(point);
+                    let font = NSFont::systemFontOfSize(10.0);
+                    let readout_width = text_size(&readout, &font).width;
+                    let right_limit =
+                        (chart.origin.x + chart.size.width - readout_width).max(chart.origin.x);
+                    let readout_x = (x - readout_width / 2.0).clamp(chart.origin.x, right_limit);
+                    let baseline = chart.origin.y + 14.0;
+                    let readout_top = baseline_top(&font, baseline) - 2.0;
+                    NSColor::whiteColor().setFill();
+                    NSBezierPath::fillRect(NSRect::new(
+                        NSPoint::new(readout_x - 4.0, readout_top),
+                        NSSize::new(
+                            readout_width + 8.0,
+                            font.ascender() - font.descender() + 4.0,
+                        ),
+                    ));
+                    draw_baseline_with_font(&readout, readout_x, baseline, &font, &gray(0.16));
+                }
             } else {
                 draw_text_rect_baseline(
                     "积累样本后显示 10 分钟趋势",
@@ -1048,6 +1099,82 @@ fn render_composition(bounds: NSRect) {
             }
         });
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessHit {
+    Filter(ProcessFilter),
+    ToggleExpanded,
+    Row(usize),
+    None,
+}
+
+pub fn process_hit(
+    point: (f64, f64),
+    width: f64,
+    row_count: usize,
+    can_expand: bool,
+) -> ProcessHit {
+    let (x, y) = point;
+    let filter_x = content_grid(width).right - PROCESS_FILTER_WIDTH;
+    if (8.0..30.0).contains(&y) && x >= filter_x && x <= filter_x + PROCESS_FILTER_WIDTH {
+        let index = ((x - filter_x) / 50.0).floor().clamp(0.0, 2.0) as usize;
+        return ProcessHit::Filter(
+            [
+                ProcessFilter::All,
+                ProcessFilter::Kernel,
+                ProcessFilter::Web,
+            ][index],
+        );
+    }
+    let rows_bottom = PROCESS_ROWS_TOP + row_count as f64 * PROCESS_ROW_H;
+    if can_expand && y >= rows_bottom && y <= rows_bottom + PROCESS_EXPAND_H {
+        return ProcessHit::ToggleExpanded;
+    }
+    if y >= PROCESS_ROWS_TOP && y < rows_bottom {
+        return ProcessHit::Row(((y - PROCESS_ROWS_TOP) / PROCESS_ROW_H).floor() as usize);
+    }
+    ProcessHit::None
+}
+
+fn process_memory_source_text(source: MemorySource) -> &'static str {
+    match source {
+        MemorySource::PhysFootprint => "phys_footprint",
+        MemorySource::Rss => "RSS",
+    }
+}
+
+fn process_tooltip(process: &ProcessMetric) -> String {
+    let tabs = if process.related_tabs.is_empty() {
+        "无".to_string()
+    } else {
+        process.related_tabs.join("、")
+    };
+    format!(
+        "PID {}\n{}\n关联标签：{}\n内存来源：{}",
+        process.pid,
+        process.display_name,
+        tabs,
+        process_memory_source_text(process.source)
+    )
+}
+
+fn process_tooltip_at(state: &DashboardState, point: (f64, f64), width: f64) -> Option<String> {
+    let snapshot = state.snapshot.as_ref()?;
+    let rows = visible_processes(snapshot, state.filter);
+    let row_count = if state.expanded {
+        rows.len()
+    } else {
+        rows.len().min(3)
+    };
+    let can_expand = rows.len() > 3;
+    let ProcessHit::Row(index) = process_hit(point, width, row_count, can_expand) else {
+        return None;
+    };
+    rows.into_iter()
+        .take(row_count)
+        .nth(index)
+        .map(process_tooltip)
 }
 
 fn process_color(flavor: ProcessFlavor) -> Retained<NSColor> {
@@ -1275,6 +1402,89 @@ define_class! {
                 SectionKind::Processes => render_processes(self.bounds()),
             }
         }
+
+        #[unsafe(method(updateTrackingAreas))]
+        unsafe fn update_tracking_areas(&self) {
+            let _: () = msg_send![super(self), updateTrackingAreas];
+            for area in self.trackingAreas().iter() {
+                self.removeTrackingArea(&area);
+            }
+            if !matches!(self.ivars().kind, SectionKind::Trend | SectionKind::Processes) {
+                return;
+            }
+            // 离屏预览会在 libtest 工作线程创建视图；真实窗口回调始终位于主线程。
+            let mtm = MainThreadMarker::new()
+                .unwrap_or_else(|| MainThreadMarker::new_unchecked());
+            let owner: &AnyObject = &*(self as *const Self as *const AnyObject);
+            let options = NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::MouseMoved
+                | NSTrackingAreaOptions::ActiveAlways
+                | NSTrackingAreaOptions::InVisibleRect;
+            let area = NSTrackingArea::initWithRect_options_owner_userInfo(
+                mtm.alloc(),
+                self.bounds(),
+                options,
+                Some(owner),
+                None,
+            );
+            self.addTrackingArea(&area);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        unsafe fn mouse_moved(&self, event: &NSEvent) {
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            match self.ivars().kind {
+                SectionKind::Trend => {
+                    let hover = trend_hover_x((point.x, point.y), self.bounds());
+                    super::set_trend_hover(hover);
+                }
+                SectionKind::Processes => {
+                    let tooltip = super::STATS.with(|slot| {
+                        process_tooltip_at(
+                            &slot.borrow(),
+                            (point.x, point.y),
+                            self.bounds().size.width,
+                        )
+                    });
+                    if let Some(tooltip) = tooltip {
+                        let tooltip = NSString::from_str(&tooltip);
+                        self.setToolTip(Some(&tooltip));
+                    } else {
+                        self.setToolTip(None);
+                    }
+                }
+                SectionKind::Summary | SectionKind::Composition => {}
+            }
+        }
+
+        #[unsafe(method(mouseExited:))]
+        unsafe fn mouse_exited(&self, _event: &NSEvent) {
+            match self.ivars().kind {
+                SectionKind::Trend => super::set_trend_hover(None),
+                SectionKind::Processes => self.setToolTip(None),
+                SectionKind::Summary | SectionKind::Composition => {}
+            }
+        }
+
+        #[unsafe(method(mouseDown:))]
+        unsafe fn mouse_down(&self, event: &NSEvent) {
+            if self.ivars().kind != SectionKind::Processes {
+                return;
+            }
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            let (row_count, can_expand) = process_layout_counts();
+            self.setToolTip(None);
+            match process_hit(
+                (point.x, point.y),
+                self.bounds().size.width,
+                row_count,
+                can_expand,
+            ) {
+                ProcessHit::Filter(filter) => super::set_filter(filter),
+                ProcessHit::ToggleExpanded => super::toggle_process_expansion(),
+                ProcessHit::Row(_) | ProcessHit::None => {}
+            }
+        }
     }
 
     unsafe impl NSObjectProtocol for SectionView {}
@@ -1378,6 +1588,14 @@ impl StatsContent {
         self.composition.setNeedsDisplay(true);
         self.processes.setNeedsDisplay(true);
     }
+
+    pub fn redraw_trend(&self) {
+        self.trend.setNeedsDisplay(true);
+    }
+
+    pub fn redraw_processes(&self) {
+        self.processes.setNeedsDisplay(true);
+    }
 }
 
 fn process_layout_counts() -> (usize, bool) {
@@ -1395,6 +1613,161 @@ fn process_layout_counts() -> (usize, bool) {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn process_hit_matches_filter_rows_and_expander() {
+        let width = 440.0;
+        let filter_x = width - PAGE_INSET - PROCESS_FILTER_WIDTH;
+        assert_eq!(
+            process_hit((filter_x + 25.0, 20.0), width, 3, true),
+            ProcessHit::Filter(ProcessFilter::All)
+        );
+        assert_eq!(
+            process_hit((filter_x + 75.0, 20.0), width, 3, true),
+            ProcessHit::Filter(ProcessFilter::Kernel)
+        );
+        assert_eq!(
+            process_hit((filter_x + 125.0, 20.0), width, 3, true),
+            ProcessHit::Filter(ProcessFilter::Web)
+        );
+        assert_eq!(
+            process_hit((30.0, PROCESS_ROWS_TOP + 14.0), width, 3, true),
+            ProcessHit::Row(0)
+        );
+        assert_eq!(
+            process_hit(
+                (30.0, PROCESS_ROWS_TOP + 2.0 * PROCESS_ROW_H + 14.0),
+                width,
+                3,
+                true
+            ),
+            ProcessHit::Row(2)
+        );
+        let expand_y = PROCESS_ROWS_TOP + 3.0 * PROCESS_ROW_H + 12.0;
+        assert_eq!(
+            process_hit((30.0, expand_y), width, 3, true),
+            ProcessHit::ToggleExpanded
+        );
+        assert_eq!(process_hit((5.0, 5.0), width, 3, true), ProcessHit::None);
+        assert_eq!(
+            process_hit((30.0, expand_y), width, 0, false),
+            ProcessHit::None
+        );
+    }
+
+    #[test]
+    fn trend_hover_hit_uses_the_shared_chart_rect() {
+        let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 205.0));
+        let chart = trend_chart_rect(bounds);
+        assert_eq!(
+            trend_hover_x((chart.origin.x, chart.origin.y), bounds),
+            Some(0.0)
+        );
+        assert_eq!(
+            trend_hover_x(
+                (
+                    chart.origin.x + chart.size.width / 2.0,
+                    chart.origin.y + chart.size.height,
+                ),
+                bounds,
+            ),
+            Some(chart.size.width / 2.0)
+        );
+        assert_eq!(
+            trend_hover_x((chart.origin.x - 0.1, chart.origin.y), bounds),
+            None
+        );
+        assert_eq!(
+            trend_hover_x(
+                (chart.origin.x, chart.origin.y + chart.size.height + 0.1),
+                bounds,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn trend_hover_readout_uses_sample_wall_time_and_total() {
+        let wall_time = UNIX_EPOCH + Duration::from_secs(FIXTURE_EPOCH_FOR_TEST);
+        let point = ChartPoint {
+            x: 12.0,
+            y: 34.0,
+            sample: super::super::chart::TrendSample {
+                wall_time,
+                total_bytes: 512 * 1024 * 1024,
+            },
+        };
+        assert_eq!(
+            trend_hover_readout(point),
+            format!("{}  512.0 MB", clock_text(wall_time))
+        );
+    }
+
+    const FIXTURE_EPOCH_FOR_TEST: u64 = 1_760_000_000;
+
+    #[test]
+    fn process_tooltip_contains_identity_all_tabs_and_memory_source() {
+        use super::super::model::{MemorySource, ProcessCategory, ProcessMetric};
+        let process = ProcessMetric {
+            pid: 200,
+            display_name: "未被截断的完整页面标题".into(),
+            category: ProcessCategory::Web,
+            flavor: ProcessFlavor::Web,
+            bytes: 512 * 1024 * 1024,
+            related_tabs: vec!["标签 A".into(), "标签 B".into(), "标签 C".into()],
+            source: MemorySource::Rss,
+        };
+        assert_eq!(
+            process_tooltip(&process),
+            "PID 200\n未被截断的完整页面标题\n关联标签：标签 A、标签 B、标签 C\n内存来源：RSS"
+        );
+    }
+
+    #[test]
+    fn process_hover_lookup_uses_the_filtered_visible_row() {
+        use super::super::model::{
+            DashboardState, MemorySource, MemorySourceSummary, ProcessCategory, ProcessMetric,
+            StatsSnapshot,
+        };
+        let kernel = ProcessMetric {
+            pid: 100,
+            display_name: "X1Browser（本体）".into(),
+            category: ProcessCategory::Kernel,
+            flavor: ProcessFlavor::Browser,
+            bytes: 900 * 1024 * 1024,
+            related_tabs: Vec::new(),
+            source: MemorySource::PhysFootprint,
+        };
+        let web = ProcessMetric {
+            pid: 200,
+            display_name: "网页进程".into(),
+            category: ProcessCategory::Web,
+            flavor: ProcessFlavor::Web,
+            bytes: 100 * 1024 * 1024,
+            related_tabs: vec!["网页进程".into()],
+            source: MemorySource::PhysFootprint,
+        };
+        let mut state = DashboardState::default();
+        state.snapshot = Some(StatsSnapshot {
+            sampled_at: std::time::Instant::now(),
+            wall_time: SystemTime::now(),
+            kernel_total: kernel.bytes,
+            pages_total: web.bytes,
+            processes: vec![kernel, web],
+            pressure: Some(1),
+            memory_source: MemorySourceSummary::Actual,
+        });
+        state.set_filter(ProcessFilter::Web);
+        let tooltip = process_tooltip_at(
+            &state,
+            (30.0, PROCESS_ROWS_TOP + PROCESS_ROW_H / 2.0),
+            440.0,
+        )
+        .expect("网页筛选后的第一行应有提示");
+        assert!(tooltip.starts_with("PID 200\n网页进程\n"));
+        assert!(tooltip.ends_with("内存来源：phys_footprint"));
+        assert_eq!(process_tooltip_at(&state, (5.0, 5.0), 440.0), None);
+    }
 
     #[test]
     fn process_columns_never_overlap_at_supported_widths() {
@@ -1840,6 +2213,29 @@ mod preview {
         state
     }
 
+    fn web_expanded_state() -> DashboardState {
+        let mut state = full_state(Some(1));
+        state.set_filter(ProcessFilter::Web);
+        state.toggle_expanded();
+        assert!(state.expanded);
+        assert_eq!(
+            visible_processes(state.snapshot.as_ref().unwrap(), ProcessFilter::Web).len(),
+            4
+        );
+        state
+    }
+
+    fn trend_hover_state() -> DashboardState {
+        let mut state = full_state(Some(1));
+        let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 205.0));
+        let chart = trend_chart_rect(bounds);
+        let hover_x = chart.size.width * 0.58;
+        let chart_geometry = geometry(&state.history, chart.size.width, chart.size.height).unwrap();
+        assert!(nearest(&chart_geometry, hover_x).is_some());
+        state.set_hover_x(Some(hover_x));
+        state
+    }
+
     fn stale_state() -> DashboardState {
         let mut state = full_state(Some(1));
         let history_len = state.history.len();
@@ -1967,6 +2363,8 @@ mod preview {
             for (suffix, state) in [
                 ("empty", DashboardState::default()),
                 ("filter-empty", filter_empty_state()),
+                ("web-expanded", web_expanded_state()),
+                ("trend-hover", trend_hover_state()),
                 ("single", single_state()),
                 ("gap", gap_state()),
                 ("stale", stale_state()),

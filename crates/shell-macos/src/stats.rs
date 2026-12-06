@@ -16,7 +16,7 @@ mod view;
 use crate::shell::with_shell;
 use model::{
     aggregate_snapshot, CollectError, DashboardState, KernelProcess, MemoryReading, MemorySource,
-    MemorySourceSummary, ProcessCategory, ProcessFlavor, RawTab, StatsSnapshot,
+    MemorySourceSummary, ProcessCategory, ProcessFilter, ProcessFlavor, RawTab, StatsSnapshot,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, MessageReceiver};
@@ -230,6 +230,35 @@ pub fn update_layout() {
     WINDOW.with(|slot| {
         if let Some(content) = slot.borrow().as_ref() {
             content.relayout();
+        }
+    });
+}
+
+pub(super) fn set_trend_hover(x: Option<f64>) {
+    STATS.with(|slot| slot.borrow_mut().set_hover_x(x));
+    WINDOW.with(|slot| {
+        if let Some(content) = slot.borrow().as_ref() {
+            content.redraw_trend();
+        }
+    });
+}
+
+pub(super) fn set_filter(filter: ProcessFilter) {
+    STATS.with(|slot| slot.borrow_mut().set_filter(filter));
+    update_layout();
+    WINDOW.with(|slot| {
+        if let Some(content) = slot.borrow().as_ref() {
+            content.redraw_processes();
+        }
+    });
+}
+
+pub(super) fn toggle_process_expansion() {
+    STATS.with(|slot| slot.borrow_mut().toggle_expanded());
+    update_layout();
+    WINDOW.with(|slot| {
+        if let Some(content) = slot.borrow().as_ref() {
+            content.redraw_processes();
         }
     });
 }

@@ -2,6 +2,8 @@ use std::collections::VecDeque;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const WINDOW: Duration = Duration::from_secs(600);
+// Task 2 的几何计算将使用该采样间隔，并移除此临时属性。
+#[allow(dead_code)]
 pub const GAP: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,22 +26,17 @@ pub struct TrendSummary {
 #[derive(Default, Debug)]
 pub struct TrendHistory {
     samples: VecDeque<TrendSample>,
-    baseline_sample: Option<TrendSample>,
 }
 
 impl TrendHistory {
     pub fn push(&mut self, sample: TrendSample) {
         if self.samples.back().is_some_and(|last| sample.wall_time < last.wall_time) {
             self.samples.clear();
-            self.baseline_sample = None;
-        }
-        if self.baseline_sample.is_none() {
-            self.baseline_sample = Some(sample);
         }
         self.samples.push_back(sample);
         if let Some(cutoff) = sample.wall_time.checked_sub(WINDOW) {
-            while self.samples.front().is_some_and(|s| s.wall_time <= cutoff) {
-                self.baseline_sample = self.samples.pop_front();
+            while self.samples.front().is_some_and(|s| s.wall_time < cutoff) {
+                self.samples.pop_front();
             }
         }
     }
@@ -49,7 +46,10 @@ impl TrendHistory {
     pub fn is_empty(&self) -> bool { self.samples.is_empty() }
 
     pub fn summary(&self) -> Option<TrendSummary> {
-        let first = self.baseline_sample.as_ref().or_else(|| self.samples.front())?;
+        if self.is_empty() {
+            return None;
+        }
+        let first = self.samples.front()?;
         let last = self.samples.back()?;
         let peak = self.samples.iter().map(|s| s.total_bytes).max()?;
         let span = last.wall_time.duration_since(first.wall_time).unwrap_or(Duration::ZERO);
@@ -77,7 +77,7 @@ mod tests {
         h.push(sample(0, 100));
         h.push(sample(599, 110));
         h.push(sample(600, 120));
-        assert_eq!(h.len(), 2, "599 秒样本仍在十分钟边界内");
+        assert_eq!(h.len(), 3, "恰好 600 秒前的样本仍保留");
         h.push(sample(601, 130));
         assert_eq!(h.samples().map(|s| s.total_bytes).collect::<Vec<_>>(),
                    vec![110 * 1024 * 1024, 120 * 1024 * 1024, 130 * 1024 * 1024]);

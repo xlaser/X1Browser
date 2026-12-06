@@ -6,6 +6,7 @@
 //! 过滤列出。缓存大小没有公开接口，这里统计的是各进程的常驻内存。
 
 mod chart;
+mod model;
 
 use crate::shell::with_shell;
 use objc2::rc::Retained;

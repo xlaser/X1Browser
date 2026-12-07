@@ -1,6 +1,6 @@
 use super::chart::{
     bar_fraction, composition_parts, geometry, nearest, Baseline, ChartGeometry, ChartPoint,
-    TrendSummary,
+    TrendRange, TrendSummary,
 };
 use super::model::{
     visible_processes, DashboardState, MemorySource, MemorySourceSummary, ProcessFilter,
@@ -464,7 +464,7 @@ fn pressure_text(pressure: Option<i32>) -> &'static str {
 fn delta_label(baseline: Baseline) -> &'static str {
     match baseline {
         Baseline::RecordStart => "较记录开始",
-        Baseline::TenMinutes => "近 10 分钟净变化",
+        Baseline::FullWindow => "近 1 分钟净变化",
     }
 }
 
@@ -772,7 +772,7 @@ fn render_summary(bounds: NSRect) {
                 );
             }
             let total = fmt_bytes(snapshot.total_bytes());
-            let summary = state.history.summary();
+            let summary = state.history.summary(TrendRange::OneMinute);
             let delta = summary_delta_text(summary);
             let source = source_text(snapshot.memory_source);
             let pressure = format!("系统压力  {}", pressure_text(snapshot.pressure));
@@ -850,7 +850,7 @@ fn render_summary(bounds: NSRect) {
 fn delta_short_label(baseline: Baseline) -> &'static str {
     match baseline {
         Baseline::RecordStart => "较记录开始",
-        Baseline::TenMinutes => "10 分钟净变化",
+        Baseline::FullWindow => "1 分钟净变化",
     }
 }
 
@@ -866,14 +866,14 @@ fn render_trend(bounds: NSRect) {
             let title = section_title_geometry(width);
             let dark = gray(0.12);
             let secondary = gray(0.46);
-            let chart_geometry = geometry(&state.history, chart.size.width, chart.size.height);
+            let chart_geometry = geometry(&state.history, TrendRange::OneMinute, chart.size.width, chart.size.height);
             let full_window = state
                 .history
-                .summary()
-                .is_some_and(|s| s.baseline == Baseline::TenMinutes);
+                .summary(TrendRange::OneMinute)
+                .is_some_and(|s| s.baseline == Baseline::FullWindow);
             let range_text = if let Some(g) = chart_geometry.as_ref() {
                 if full_window {
-                    "最近 10 分钟".to_string()
+                    "最近 1 分钟".to_string()
                 } else {
                     let span = g.end.duration_since(g.start).unwrap_or(Duration::ZERO);
                     format!("已记录 {} 秒", span.as_secs())
@@ -956,8 +956,8 @@ fn render_trend(bounds: NSRect) {
 
                 let (left, middle, right) = if full_window {
                     (
-                        "10 分钟前".to_string(),
-                        "5 分钟前".to_string(),
+                        "1 分钟前".to_string(),
+                        "30 秒前".to_string(),
                         "现在".to_string(),
                     )
                 } else {
@@ -1031,7 +1031,7 @@ fn render_trend(bounds: NSRect) {
                 );
             }
 
-            if let Some(summary) = state.history.summary() {
+            if let Some(summary) = state.history.summary(TrendRange::OneMinute) {
                 render_trend_stats(bounds, mode, summary);
             }
         });
@@ -1840,10 +1840,10 @@ mod layout_tests {
             history
         }
 
-        let single = geometry(&history(&[(10, 100)]), 100.0, 50.0).unwrap();
+        let single = geometry(&history(&[(10, 100)]), TrendRange::OneMinute, 100.0, 50.0).unwrap();
         assert!(emphasized_trend_endpoint(&single).is_none());
 
-        let multi = geometry(&history(&[(0, 100), (10, 110), (20, 125)]), 100.0, 50.0).unwrap();
+        let multi = geometry(&history(&[(0, 100), (10, 110), (20, 125)]), TrendRange::OneMinute, 100.0, 50.0).unwrap();
         let endpoint = emphasized_trend_endpoint(&multi).expect("多点曲线必须强调末点");
         assert_eq!(
             endpoint.sample.wall_time,
@@ -2440,12 +2440,12 @@ pub(crate) mod preview {
         for index in 0..=20u64 {
             state.accept(fixture_snapshot(index * 30, index * 4, pressure));
         }
-        let geometry = geometry(&state.history, 100.0, 50.0).unwrap();
+        let geometry = geometry(&state.history, TrendRange::OneMinute, 100.0, 50.0).unwrap();
         assert_eq!(geometry.segments.len(), 1);
         assert_eq!(geometry.segments[0].points.len(), 21);
         assert_eq!(
-            state.history.summary().unwrap().baseline,
-            Baseline::TenMinutes
+            state.history.summary(TrendRange::OneMinute).unwrap().baseline,
+            Baseline::FullWindow
         );
         state
     }
@@ -2496,7 +2496,7 @@ pub(crate) mod preview {
         let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 205.0));
         let chart = trend_chart_rect(bounds);
         let hover_x = chart.size.width * 0.58;
-        let chart_geometry = geometry(&state.history, chart.size.width, chart.size.height).unwrap();
+        let chart_geometry = geometry(&state.history, TrendRange::OneMinute, chart.size.width, chart.size.height).unwrap();
         assert!(nearest(&chart_geometry, hover_x).is_some());
         state.set_hover_x(Some(hover_x));
         state

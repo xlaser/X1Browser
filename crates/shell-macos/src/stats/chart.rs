@@ -1,7 +1,32 @@
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const WINDOW: Duration = Duration::from_secs(600);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrendRange {
+    #[default]
+    OneMinute,
+    ThreeMinutes,
+    FiveMinutes,
+}
+
+impl TrendRange {
+    #[allow(dead_code)] // 由下一任务的时间分段卡生产使用。
+    pub const ALL: [TrendRange; 3] = [
+        TrendRange::OneMinute,
+        TrendRange::ThreeMinutes,
+        TrendRange::FiveMinutes,
+    ];
+
+    pub fn duration(self) -> Duration {
+        match self {
+            Self::OneMinute => Duration::from_secs(60),
+            Self::ThreeMinutes => Duration::from_secs(180),
+            Self::FiveMinutes => Duration::from_secs(300),
+        }
+    }
+}
+
+pub const MAX_HISTORY: Duration = Duration::from_secs(300);
 pub const GAP: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +65,7 @@ pub struct ChartGeometry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Baseline {
     RecordStart,
-    TenMinutes,
+    FullWindow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +91,7 @@ impl TrendHistory {
             self.samples.clear();
         }
         self.samples.push_back(sample);
-        if let Some(cutoff) = sample.wall_time.checked_sub(WINDOW) {
+        if let Some(cutoff) = sample.wall_time.checked_sub(MAX_HISTORY) {
             while self.samples.front().is_some_and(|s| s.wall_time < cutoff) {
                 self.samples.pop_front();
             }
@@ -83,13 +108,27 @@ impl TrendHistory {
         self.samples.is_empty()
     }
 
-    pub fn summary(&self) -> Option<TrendSummary> {
+    fn samples_for(&self, range: TrendRange) -> impl Iterator<Item = &TrendSample> {
+        let cutoff = self
+            .samples
+            .back()
+            .and_then(|last| last.wall_time.checked_sub(range.duration()));
+        self.samples.iter().filter(move |sample| match cutoff {
+            Some(cutoff) => sample.wall_time >= cutoff,
+            None => true,
+        })
+    }
+
+    pub fn summary(&self, range: TrendRange) -> Option<TrendSummary> {
         if self.is_empty() {
             return None;
         }
-        let first = self.samples.front()?;
         let last = self.samples.back()?;
-        let peak = self.samples.iter().map(|s| s.total_bytes).max()?;
+        let first = *self.samples_for(range).next()?;
+        let peak = self
+            .samples_for(range)
+            .map(|sample| sample.total_bytes)
+            .max()?;
         let span = last
             .wall_time
             .duration_since(first.wall_time)
@@ -98,8 +137,8 @@ impl TrendHistory {
             current_bytes: last.total_bytes,
             peak_bytes: peak,
             delta_bytes: last.total_bytes as i128 - first.total_bytes as i128,
-            baseline: if span >= WINDOW {
-                Baseline::TenMinutes
+            baseline: if span >= range.duration() {
+                Baseline::FullWindow
             } else {
                 Baseline::RecordStart
             },
@@ -158,16 +197,21 @@ fn scale_from_range(min_bytes: u64, max_bytes: u64) -> Scale {
     }
 }
 
-pub fn geometry(history: &TrendHistory, width: f64, height: f64) -> Option<ChartGeometry> {
-    let first = *history.samples.front()?;
+pub fn geometry(
+    history: &TrendHistory,
+    range: TrendRange,
+    width: f64,
+    height: f64,
+) -> Option<ChartGeometry> {
+    let first = *history.samples_for(range).next()?;
     let last = *history.samples.back()?;
     let span = last
         .wall_time
         .duration_since(first.wall_time)
         .unwrap_or(Duration::ZERO);
-    let start = if span >= WINDOW {
+    let start = if span >= range.duration() {
         last.wall_time
-            .checked_sub(WINDOW)
+            .checked_sub(range.duration())
             .unwrap_or(first.wall_time)
     } else {
         first.wall_time
@@ -177,7 +221,7 @@ pub fn geometry(history: &TrendHistory, width: f64, height: f64) -> Option<Chart
         .duration_since(start)
         .unwrap_or(Duration::ZERO)
         .as_secs_f64();
-    let (min, max) = history.samples().fold((u64::MAX, 0), |(lo, hi), s| {
+    let (min, max) = history.samples_for(range).fold((u64::MAX, 0), |(lo, hi), s| {
         (lo.min(s.total_bytes), hi.max(s.total_bytes))
     });
     let scale = scale_from_range(min, max);
@@ -185,7 +229,7 @@ pub fn geometry(history: &TrendHistory, width: f64, height: f64) -> Option<Chart
     let mut segments: Vec<ChartSegment> = Vec::new();
     let mut previous: Option<TrendSample> = None;
 
-    for &sample in history.samples() {
+    for &sample in history.samples_for(range) {
         if previous.is_some_and(|p| {
             sample
                 .wall_time
@@ -268,13 +312,13 @@ mod tests {
     }
 
     #[test]
-    fn history_prunes_ten_minute_window() {
+    fn five_minute_history_is_bounded_and_keeps_boundary() {
         let mut h = TrendHistory::default();
-        h.push(sample(0, 100));
-        h.push(sample(599, 110));
-        h.push(sample(600, 120));
-        assert_eq!(h.len(), 3, "恰好 600 秒前的样本仍保留");
-        h.push(sample(601, 130));
+        for (t, mb) in [(0, 100), (299, 110), (300, 120)] {
+            h.push(sample(t, mb));
+        }
+        assert_eq!(h.len(), 3, "恰好 300 秒前的样本仍保留");
+        h.push(sample(301, 130));
         assert_eq!(
             h.samples().map(|s| s.total_bytes).collect::<Vec<_>>(),
             vec![110 * 1024 * 1024, 120 * 1024 * 1024, 130 * 1024 * 1024]
@@ -288,7 +332,7 @@ mod tests {
         h.push(sample(1001, 101));
         h.push(sample(20, 90));
         assert_eq!(h.len(), 1);
-        assert_eq!(h.summary().unwrap().current_bytes, 90 * 1024 * 1024);
+        assert_eq!(h.summary(TrendRange::OneMinute).unwrap().current_bytes, 90 * 1024 * 1024);
     }
 
     #[test]
@@ -297,7 +341,7 @@ mod tests {
         h.push(sample(0, 100));
         h.push(sample(10, 160));
         h.push(sample(20, 120));
-        let s = h.summary().unwrap();
+        let s = h.summary(TrendRange::OneMinute).unwrap();
         assert_eq!(s.current_bytes, 120 * 1024 * 1024);
         assert_eq!(s.peak_bytes, 160 * 1024 * 1024);
         assert_eq!(s.delta_bytes, 20 * 1024 * 1024);
@@ -308,18 +352,56 @@ mod tests {
     fn full_window_changes_baseline_label() {
         let mut h = TrendHistory::default();
         h.push(sample(0, 100));
-        h.push(sample(600, 90));
-        let s = h.summary().unwrap();
-        assert_eq!(s.baseline, Baseline::TenMinutes);
+        h.push(sample(60, 90));
+        let s = h.summary(TrendRange::OneMinute).unwrap();
+        assert_eq!(s.baseline, Baseline::FullWindow);
         assert_eq!(s.delta_bytes, -(10 * 1024 * 1024));
+    }
+
+    #[test]
+    fn summary_filters_peak_and_delta_to_selected_range() {
+        let mut h = TrendHistory::default();
+        for (t, mb) in [(0, 500), (60, 100), (120, 110), (180, 120), (300, 130)] {
+            h.push(sample(t, mb));
+        }
+        let one = h.summary(TrendRange::OneMinute).unwrap();
+        assert_eq!(one.peak_bytes, 130 * 1024 * 1024);
+        assert_eq!(one.delta_bytes, 0);
+        assert_eq!(one.baseline, Baseline::RecordStart);
+
+        let three = h.summary(TrendRange::ThreeMinutes).unwrap();
+        assert_eq!(three.peak_bytes, 130 * 1024 * 1024);
+        assert_eq!(three.delta_bytes, 20 * 1024 * 1024);
+        assert_eq!(three.baseline, Baseline::FullWindow);
+
+        let five = h.summary(TrendRange::FiveMinutes).unwrap();
+        assert_eq!(five.peak_bytes, 500 * 1024 * 1024);
+        assert_eq!(five.delta_bytes, -370 * 1024 * 1024);
+        assert_eq!(five.baseline, Baseline::FullWindow);
+    }
+
+    #[test]
+    fn geometry_excludes_samples_before_the_selected_cutoff() {
+        let mut h = TrendHistory::default();
+        for (t, mb) in [(0, 500), (240, 100), (300, 130)] {
+            h.push(sample(t, mb));
+        }
+        let g = geometry(&h, TrendRange::OneMinute, 100.0, 50.0).unwrap();
+        assert_eq!(g.segments.iter().map(|s| s.points.len()).sum::<usize>(), 2);
+        assert!(g
+            .segments
+            .iter()
+            .flat_map(|s| &s.points)
+            .all(|p| p.sample.total_bytes != 500 * 1024 * 1024));
+        assert!(g.scale.max_bytes >= 130 * 1024 * 1024);
     }
 
     #[test]
     fn empty_and_single_sample_are_explicit() {
         let mut h = TrendHistory::default();
-        assert!(h.summary().is_none());
+        assert!(h.summary(TrendRange::OneMinute).is_none());
         h.push(sample(1, 42));
-        let s = h.summary().unwrap();
+        let s = h.summary(TrendRange::OneMinute).unwrap();
         assert_eq!(s.current_bytes, s.peak_bytes);
         assert_eq!(s.delta_bytes, 0);
         assert_eq!(s.baseline, Baseline::RecordStart);
@@ -364,7 +446,7 @@ mod tests {
         h.push(sample(0, 100));
         h.push(sample(10, 110)); // 正常后台间隔，不断线
         h.push(sample(100, 120)); // 超过 30 秒，必须断线
-        let g = geometry(&h, 100.0, 50.0).unwrap();
+        let g = geometry(&h, TrendRange::ThreeMinutes, 100.0, 50.0).unwrap();
         assert_eq!(g.segments.len(), 2);
         assert_eq!(g.segments[0].points.len(), 2);
         assert_eq!(g.segments[1].points.len(), 1);
@@ -382,7 +464,7 @@ mod tests {
         h.push(sample(0, 100));
         h.push(sample(10, 110));
         h.push(sample(20, 120));
-        let g = geometry(&h, 100.0, 50.0).unwrap();
+        let g = geometry(&h, TrendRange::OneMinute, 100.0, 50.0).unwrap();
         let first_x = g.segments[0].points[0].x;
         let hit = nearest(&g, first_x + 0.1).unwrap();
         assert_eq!(hit.sample.total_bytes, 100 * 1024 * 1024);
@@ -404,9 +486,9 @@ mod tests {
     #[test]
     fn geometry_handles_empty_and_single_sample_histories() {
         let mut h = TrendHistory::default();
-        assert!(geometry(&h, 100.0, 50.0).is_none());
+        assert!(geometry(&h, TrendRange::OneMinute, 100.0, 50.0).is_none());
         h.push(sample(7, 42));
-        let g = geometry(&h, 100.0, 50.0).unwrap();
+        let g = geometry(&h, TrendRange::OneMinute, 100.0, 50.0).unwrap();
         assert_eq!(g.start, at(7));
         assert_eq!(g.end, at(7));
         assert!(g.scale.max_bytes > g.scale.min_bytes);
@@ -422,7 +504,7 @@ mod tests {
         h.push(sample(0, 100));
         h.push(sample(10, 110));
         h.push(sample(100, 120));
-        let g = geometry(&h, 100.0, 50.0).unwrap();
+        let g = geometry(&h, TrendRange::ThreeMinutes, 100.0, 50.0).unwrap();
         assert_eq!(g.segments[0].points[0].x, 0.0);
         assert_eq!(g.segments[0].points[1].x, 10.0);
         assert_eq!(g.segments[1].points[0].x, 100.0);

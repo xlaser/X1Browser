@@ -704,6 +704,22 @@ impl AddressField {
     }
 }
 
+/// 打开网页全屏（Fullscreen API）。WKWebView 默认是关的（SDK 头文件写明默认 NO），要使用方自己
+/// 打开。不开的话页面里连 requestFullscreen 都没有，YouTube 点全屏提示"你的浏览器不支持全屏模式"。
+/// examples/fullscreen_selftest.rs 守着这条路。
+///
+/// 这是 macOS 12.3 才有的公开接口，更早的系统上没有这个选择器，只能保持关闭
+fn enable_page_fullscreen(config: &WKWebViewConfiguration) {
+    unsafe {
+        let prefs = config.preferences();
+        let responds: Bool =
+            msg_send![&prefs, respondsToSelector: sel!(setElementFullscreenEnabled:)];
+        if responds.as_bool() {
+            prefs.setElementFullscreenEnabled(true);
+        }
+    }
+}
+
 impl Shell {
     /// 建好壳并显示窗口
     pub fn create(initial_url: &str) -> Rc<Shell> {
@@ -1012,6 +1028,7 @@ impl Shell {
         unsafe { config.setWebsiteDataStore(&self.data_store) };
         // 广告过滤规则要在创建 webview 之前挂到配置上（WebKit 创建时会复制配置）
         crate::adblock::apply_to(&config);
+        enable_page_fullscreen(&config);
         let webview = self.make_webview(&config);
         let tab = Rc::new(Tab::new(webview.clone(), url.clone()));
         let idx = self.attach_tab(tab.clone());
@@ -1435,7 +1452,16 @@ impl Shell {
         let b = self.content.bounds();
         for t in self.tabs.borrow().iter() {
             if let Some(w) = t.webview() {
-                w.setFrame(b);
+                // 页面全屏期间 WebKit 把这个 web view 挪进了它自己的容器（原位留一张占位视图），
+                // 那里的尺寸由 WebKit 管，不能再按内容区去摆
+                let in_content = unsafe {
+                    w.superview().is_some_and(|s| {
+                        std::ptr::eq(Retained::as_ptr(&s), Retained::as_ptr(&self.content))
+                    })
+                };
+                if in_content {
+                    w.setFrame(b);
+                }
             }
         }
     }
@@ -1773,6 +1799,7 @@ impl Shell {
         let config = unsafe { WKWebViewConfiguration::new(mtm) };
         unsafe { config.setWebsiteDataStore(&self.data_store) };
         crate::adblock::apply_to(&config);
+        enable_page_fullscreen(&config);
         let webview = self.make_webview(&config);
         webview.setHidden(true);
         *tab.webview.borrow_mut() = Some(webview.clone());

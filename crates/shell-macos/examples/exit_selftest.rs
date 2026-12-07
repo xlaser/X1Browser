@@ -1,19 +1,19 @@
-//! 退出自检——会短暂弹出设置窗口，自检结束自动退出：
+//! 退出自检——不上屏的设置抽屉生命周期与真实退出路径：
 //!
 //!   cargo run -p shell-macos --example exit_selftest
 //!
-//! 起因：2026-12-02 发现"打开过设置窗口、再关掉最后一个标签"退出时段错误
+//! 起因：2026-12-02 发现"打开过设置、再关掉最后一个标签"退出时段错误
 //! （SIGSEGV at 0x20，栈顶 objc_release，调用链 exit → 线程局部变量析构 → 释放 SETTINGS 里的
-//! NSWindow）。对一个 isa 已清零（已销毁）的对象发 release 正是这个现场。设置窗口带红色
-//! 关闭按钮，而 NSWindow 默认"关闭即 release"（releasedWhenClosed）：点红钮时窗口被销毁，
-//! SETTINGS 里从此留着一个悬垂引用——退出时去释放它就崩，再点齿轮打开设置也是在用它。
-//! 只读代码看不出来，所以有了这个自检。
+//! 视图对象）。对一个 isa 已清零（已销毁）的对象发 release 正是这个现场。设置现在不是独立
+//! NSWindow，而是 Shell 持有的 settings_drawer；关闭抽屉同样不能销毁 SETTINGS 里的 root，
+//! 否则退出时释放悬垂引用仍会崩，再点齿轮打开设置也是在用它。
 //!
-//! 做法：父进程起一个子进程。子进程建 Shell、打开设置窗口、像点红钮一样关掉它（performClose）、
-//! 跑一会儿 run loop（等于 AppKit 把这个事件处理完）、再重新打开，最后关掉最后一个标签，
-//! 走真实退出路径（close_tab → NSApp terminate → exit）。父进程看子进程的退出状态和它打印的结果。
-//! 通过标准：红钮关闭后窗口对象还在、重新打开的还是同一个窗口，且子进程正常退出（退出码 0）。
-//! 崩溃（被信号终止）、没退出、任何一项检查不成立都算失败。
+//! 做法：父进程起一个子进程。子进程建 Shell 并 orderOut 主窗口，打开设置抽屉、关闭并跑一会儿
+//! run loop，再重新打开。测试只记录 settings_drawer 与 root 的地址；root 的 Retained 只在短作用域
+//! 存在，自检自身不会延长对象寿命。最后关掉最后一个标签，走真实退出路径
+//! （close_tab → NSApp terminate → exit）。父进程看子进程的退出状态和它打印的结果。
+//! 通过标准：初始抽屉隐藏，关闭后抽屉仍隐藏且两个对象地址不变，重新打开的还是同一组对象，
+//! 子进程正常退出（退出码 0）。崩溃（被信号终止）、没退出、任何一项检查不成立都算失败。
 //!
 //! 不装真实的 AppDelegate：它会在 run loop 上 activate 应用、抢走焦点。退出路径只经过
 //! NSApp terminate，没有 delegate 时默认就是 TerminateNow。
@@ -54,8 +54,9 @@ mod stats;
 #[path = "../src/tabbar.rs"]
 mod tabbar;
 
+use objc2::rc::Retained;
 use objc2::{class, msg_send, MainThreadMarker};
-use objc2_app_kit::{NSApplicationActivationPolicy, NSWindowStyleMask};
+use objc2_app_kit::NSApplicationActivationPolicy;
 use objc2_foundation::NSString;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
@@ -74,13 +75,14 @@ fn pump(seconds: f64) {
     }
 }
 
-/// 标题是"设置"的那个窗口：（地址，是否上屏）。只留地址、不留引用：自检自己不能把窗口留住
-fn settings_window(mtm: MainThreadMarker) -> Option<(usize, bool)> {
-    objc2_app_kit::NSApp(mtm)
-        .windows()
-        .into_iter()
-        .find(|w| w.title().to_string() == "设置")
-        .map(|w| (objc2::rc::Retained::as_ptr(&w) as usize, w.isVisible()))
+/// 设置抽屉与 root 的地址。root 的 Retained 只活在内层作用域，自检不会替生产代码续命。
+fn settings_addresses(mtm: MainThreadMarker, sh: &shell::Shell) -> (usize, usize) {
+    let drawer = Retained::as_ptr(&sh.settings_drawer) as usize;
+    let root = {
+        let root = settings::build_content(mtm);
+        Retained::as_ptr(&root) as usize
+    };
+    (drawer, root)
 }
 
 fn child() -> i32 {
@@ -89,57 +91,65 @@ fn child() -> i32 {
         objc2_app_kit::NSApp(mtm).setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
         let sh = shell::Shell::create("about:blank");
-        // 主窗口不上屏；设置窗口要上屏，红钮那条路才和用户操作一致
+        // 整个自检不上屏；抽屉的 isHidden 只表示它在主窗口内容树里的可见状态。
         sh.window.orderOut(None);
         let mut failed: Vec<String> = Vec::new();
 
-        // 1–2. 打开设置窗口，像点红钮一样关掉它。放在一层 autoreleasepool 里：
-        //      哪怕 AppKit 把 release 丢进池子，出池时也会兑现，下面的存活检查才作数
-        let (opened, closable) = objc2::rc::autoreleasepool(|_| {
-            shell::with_shell(|sh| sh.toggle_drawer(drawer::Drawer::Settings));
-            let w = objc2_app_kit::NSApp(mtm)
-                .windows()
-                .into_iter()
-                .find(|w| w.title().to_string() == "设置");
-            let Some(w) = w else { return (None, false) };
-            let closable = w.styleMask().contains(NSWindowStyleMask::Closable);
-            let addr = objc2::rc::Retained::as_ptr(&w) as usize;
-            w.performClose(None);
-            pump(0.2);
-            (Some(addr), closable)
-        });
-        let Some(first) = opened else {
+        // 1. 初始状态：主窗口 orderOut，设置抽屉尚未打开。
+        if !sh.window.isVisible() && sh.settings_drawer.isHidden() {
+            println!("✓ 主窗口未上屏，设置抽屉初始隐藏");
+        } else {
+            if sh.window.isVisible() {
+                failed.push("主窗口上屏了：自检不能抢焦点".into());
+            }
+            if !sh.settings_drawer.isHidden() {
+                failed.push("设置抽屉初始应当隐藏".into());
+            }
+        }
+
+        // 2. 打开抽屉，只记录两个地址；settings_addresses 内的 root Retained 已释放。
+        let first = settings_addresses(mtm, &sh);
+        shell::with_shell(|sh| sh.toggle_drawer(drawer::Drawer::Settings));
+        if sh.settings_drawer.isHidden() {
             println!("RESULT: FAIL");
-            println!("   - 设置窗口没打开：自检本身有问题");
+            println!("   - 设置抽屉没打开：自检本身有问题");
             let _ = std::io::Write::flush(&mut std::io::stdout());
             return 1;
-        };
-        println!("✓ 设置窗口打开了");
-        if closable {
-            println!("✓ 设置窗口带红色关闭按钮");
-        } else {
-            failed.push("设置窗口没有关闭按钮：这个自检就测不到红钮路径了".into());
         }
+        println!("✓ 设置抽屉已打开");
 
-        // 3. 红钮只是把窗口藏起来：窗口对象必须还在，否则 SETTINGS 里留的就是悬垂引用
-        let alive = settings_window(mtm).map(|(a, _)| a) == Some(first);
+        // 3. 关闭只是隐藏：run loop 完成后抽屉仍隐藏，两个对象都不能被销毁。
+        settings::close();
+        pump(0.2);
+        if sh.settings_drawer.isHidden() {
+            println!("✓ 关闭后设置抽屉仍隐藏");
+        } else {
+            failed.push("关闭后设置抽屉没有隐藏".into());
+        }
+        let alive = settings_addresses(mtm, &sh) == first;
         if alive {
-            println!("✓ 红钮关闭后，设置窗口对象还在");
+            println!("✓ 关闭后设置抽屉与 root 地址不变，对象仍在");
         } else {
-            failed.push("红钮关闭后设置窗口对象没了：被 AppKit 释放了，SETTINGS 里留的是悬垂引用".into());
+            failed.push("关闭后设置抽屉或 root 地址变了：原对象可能已被销毁".into());
         }
 
-        // 4. 再点一次齿轮：重新打开的应当还是同一个窗口（show 的语义：已存在则置前）
-        //    窗口已经没了就跳过——对着悬垂引用调 show 只是把崩溃提前，这一步本身查不出东西
+        // 4. 再点一次齿轮：重新可见的应当还是同一组对象。对象已经没了就跳过，
+        //    避免把悬垂引用继续用于重开；最后的真实退出路径仍会捕获释放崩溃。
         if alive {
             shell::with_shell(|sh| sh.toggle_drawer(drawer::Drawer::Settings));
-            match settings_window(mtm) {
-                Some((a, true)) if a == first => println!("✓ 重新打开的还是同一个窗口，而且上屏了"),
-                Some((a, false)) if a == first => failed.push("重新打开后窗口没有上屏".into()),
-                Some(_) => failed.push("重新打开的是另一个窗口：原来那个被销毁了".into()),
-                None => failed.push("重新打开后找不到设置窗口".into()),
+            let visible = !sh.settings_drawer.isHidden();
+            let same = settings_addresses(mtm, &sh) == first;
+            match (visible, same) {
+                (true, true) => println!("✓ 重新打开的还是同一个设置抽屉与 root"),
+                (false, _) => failed.push("重新打开后设置抽屉不可见".into()),
+                (_, false) => failed.push("重新打开的是另一个设置抽屉或 root".into()),
             }
-            shell::with_shell(|sh| sh.hide_drawer(drawer::Drawer::Settings));
+            settings::close();
+            if sh.settings_drawer.isHidden() {
+                println!("✓ 设置抽屉已再次关闭");
+            } else {
+                failed.push("再次关闭设置抽屉失败".into());
+            }
         }
 
         let _ = std::io::Write::flush(&mut std::io::stdout());

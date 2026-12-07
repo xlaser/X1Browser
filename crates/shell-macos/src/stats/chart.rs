@@ -10,7 +10,6 @@ pub enum TrendRange {
 }
 
 impl TrendRange {
-    #[allow(dead_code)] // 由下一任务的时间分段卡生产使用。
     pub const ALL: [TrendRange; 3] = [
         TrendRange::OneMinute,
         TrendRange::ThreeMinutes,
@@ -221,9 +220,11 @@ pub fn geometry(
         .duration_since(start)
         .unwrap_or(Duration::ZERO)
         .as_secs_f64();
-    let (min, max) = history.samples_for(range).fold((u64::MAX, 0), |(lo, hi), s| {
-        (lo.min(s.total_bytes), hi.max(s.total_bytes))
-    });
+    let (min, max) = history
+        .samples_for(range)
+        .fold((u64::MAX, 0), |(lo, hi), s| {
+            (lo.min(s.total_bytes), hi.max(s.total_bytes))
+        });
     let scale = scale_from_range(min, max);
     let y_range = (scale.max_bytes - scale.min_bytes) as f64;
     let mut segments: Vec<ChartSegment> = Vec::new();
@@ -332,7 +333,10 @@ mod tests {
         h.push(sample(1001, 101));
         h.push(sample(20, 90));
         assert_eq!(h.len(), 1);
-        assert_eq!(h.summary(TrendRange::OneMinute).unwrap().current_bytes, 90 * 1024 * 1024);
+        assert_eq!(
+            h.summary(TrendRange::OneMinute).unwrap().current_bytes,
+            90 * 1024 * 1024
+        );
     }
 
     #[test]

@@ -212,7 +212,7 @@ fn collect_snapshot() -> Result<StatsSnapshot, CollectError> {
 
 fn due_at(last: Option<Duration>, elapsed: Duration, visible: bool) -> bool {
     let interval = if visible {
-        Duration::from_secs(1)
+        Duration::from_secs(2)
     } else {
         Duration::from_secs(10)
     };
@@ -236,19 +236,50 @@ impl SamplingSchedule {
     }
 }
 
+/// 诊断计数：`batches` 是可见采样批次；其余是各区段实际发出的重绘请求数。
+#[derive(Clone, Copy, Default)]
+struct RedrawCounters {
+    batches: u64,
+    summary_trend: u64,
+    composition: u64,
+    processes: u64,
+}
+
 thread_local! {
     static STATS: RefCell<DashboardState> = RefCell::new(DashboardState::default());
     static WINDOW: RefCell<Option<view::StatsContent>> = const { RefCell::new(None) };
     static SCHEDULE: RefCell<SamplingSchedule> = RefCell::new(SamplingSchedule::new());
-    static REDRAWS: Cell<u64> = const { Cell::new(0) };
+    static REDRAW_COUNTERS: Cell<RedrawCounters> = Cell::new(RedrawCounters::default());
+}
+
+fn count_redraw(update: impl FnOnce(&mut RedrawCounters)) {
+    REDRAW_COUNTERS.with(|cell| {
+        let mut counters = cell.get();
+        update(&mut counters);
+        cell.set(counters);
+    });
 }
 
 #[doc(hidden)]
 #[allow(dead_code)] // 由不上屏自检使用；主程序无需读取诊断计数。
 pub fn debug_counters() -> (usize, u64) {
     let samples = STATS.with(|slot| slot.borrow().history.len());
-    let redraws = REDRAWS.with(Cell::get);
-    (samples, redraws)
+    let batches = REDRAW_COUNTERS.with(|cell| cell.get().batches);
+    (samples, batches)
+}
+
+/// 依次是总览+趋势、构成、进程的重绘请求数（不含悬停与点击触发的交互重绘）。
+#[doc(hidden)]
+#[allow(dead_code)] // 由不上屏自检使用。
+pub fn debug_redraw_sections() -> (u64, u64, u64) {
+    REDRAW_COUNTERS.with(|cell| {
+        let counters = cell.get();
+        (
+            counters.summary_trend,
+            counters.composition,
+            counters.processes,
+        )
+    })
 }
 
 /// 不上屏自检的真实主线程离屏预览入口。
@@ -280,19 +311,22 @@ pub fn update_layout() {
 }
 
 pub(super) fn set_trend_range(range: TrendRange) {
+    if STATS.with(|slot| slot.borrow().trend_range) == range {
+        return;
+    }
     STATS.with(|slot| slot.borrow_mut().set_trend_range(range));
     WINDOW.with(|slot| {
         if let Some(content) = slot.borrow().as_ref() {
+            count_redraw(|counters| counters.summary_trend += 1);
             content.redraw_summary_and_trend();
         }
     });
 }
 
 pub(super) fn set_trend_hover(x: Option<f64>) {
-    STATS.with(|slot| slot.borrow_mut().set_hover_x(x));
     WINDOW.with(|slot| {
         if let Some(content) = slot.borrow().as_ref() {
-            content.redraw_trend();
+            content.set_hover(x);
         }
     });
 }
@@ -317,7 +351,7 @@ pub(super) fn toggle_process_expansion() {
     });
 }
 
-/// 由现有 0.3 秒轮询驱动：可见时每秒采样并重绘，不可见时每十秒只采样。
+/// 由现有 0.3 秒轮询驱动：可见时每 2 秒采样并按变化重绘，不可见时每十秒只采样。
 pub fn tick() {
     let visible = with_shell(|sh| !sh.stats_drawer.isHidden()).unwrap_or(false);
     SCHEDULE.with(|schedule| {
@@ -343,19 +377,52 @@ pub fn refresh_data() {
 }
 
 fn sample_and_maybe_redraw(redraw: bool) {
+    // 仅可见采样需要旧快照，用来判断构成与进程区显示的内容是否变了。
+    let previous = redraw
+        .then(|| STATS.with(|slot| slot.borrow().snapshot.clone()))
+        .flatten();
     match collect_snapshot() {
         Ok(snapshot) => STATS.with(|slot| slot.borrow_mut().accept(snapshot)),
         Err(_) => STATS.with(|slot| slot.borrow_mut().reject_sample()),
     }
-    if redraw {
-        REDRAWS.with(|count| count.set(count.get() + 1));
-        update_layout();
-        WINDOW.with(|slot| {
-            if let Some(content) = slot.borrow().as_ref() {
-                content.redraw();
-            }
-        });
+    if !redraw {
+        return;
     }
+
+    let (composition_dirty, process_dirty, layout_dirty) = STATS.with(|slot| {
+        let state = slot.borrow();
+        // 采样失败时快照保持不变：只有总览需要显示旧快照提示。
+        let Some(new) = state.snapshot.as_ref() else {
+            return (false, false, false);
+        };
+        let old = previous.as_ref();
+        (
+            view::composition_changed(old, new),
+            view::process_content_changed(old, new, state.filter, state.expanded),
+            view::process_layout_counts_for(old, state.filter, state.expanded)
+                != view::process_layout_counts_for(Some(new), state.filter, state.expanded),
+        )
+    });
+    if layout_dirty {
+        update_layout();
+    }
+    WINDOW.with(|slot| {
+        if let Some(content) = slot.borrow().as_ref() {
+            count_redraw(|counters| {
+                counters.batches += 1;
+                counters.summary_trend += 1;
+                counters.composition += u64::from(composition_dirty);
+                counters.processes += u64::from(process_dirty);
+            });
+            content.redraw_summary_and_trend();
+            if composition_dirty {
+                content.redraw_composition();
+            }
+            if process_dirty {
+                content.redraw_processes();
+            }
+        }
+    });
 }
 
 fn fmt(bytes: u64) -> String {
@@ -440,10 +507,10 @@ mod schedule_tests {
         assert!(!due_at(None, Duration::from_secs(9), false));
         assert!(due_at(None, Duration::from_secs(10), false));
         let sampled_at_10 = Some(Duration::from_secs(10));
-        assert!(!due_at(sampled_at_10, Duration::from_millis(10_900), true));
-        assert!(due_at(sampled_at_10, Duration::from_secs(11), true));
-        let sampled_at_11 = Some(Duration::from_secs(11));
-        assert!(!due_at(sampled_at_11, Duration::from_secs(20), false));
-        assert!(due_at(sampled_at_11, Duration::from_secs(21), false));
+        assert!(!due_at(sampled_at_10, Duration::from_millis(11_900), true));
+        assert!(due_at(sampled_at_10, Duration::from_secs(12), true));
+        let sampled_at_12 = Some(Duration::from_secs(12));
+        assert!(!due_at(sampled_at_12, Duration::from_secs(21), false));
+        assert!(due_at(sampled_at_12, Duration::from_secs(22), false));
     }
 }

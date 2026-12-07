@@ -3,8 +3,10 @@
 //!   cargo run -p shell-macos --example stats_selftest
 //!   LITE_STATS_PREVIEW=1 cargo run -p shell-macos --example stats_selftest
 //!
-//! 打开两个 about:blank 标签，打印面板统计（phys_footprint），并验证打开立即、
-//! 关闭十秒低频采样且零重绘、重开立即，以及临时 HOME 中无状态历史落盘。
+//! 打开两个 about:blank 标签，打印面板统计（phys_footprint），并验证：
+//! 打开立即采样、可见 2 秒采样、关闭十秒低频采样且任何区段都不重绘、重开立即、
+//! 三档切换只重绘总览与趋势、进程内容变化后重绘进程区，以及临时 HOME 中无状态
+//! 历史落盘（文件指纹覆盖以上全部路径）。
 
 #![allow(dead_code)]
 
@@ -160,13 +162,85 @@ fn main() {
             "进程读取不完整：打开必须立即追加有效样本"
         );
         assert_eq!(open_redraws, before_redraws + 1, "打开必须重绘一次");
+        let sections_at_open = stats::debug_redraw_sections();
         println!(
             "打开立即采样: 样本 {} -> {}，重绘 {} -> {}",
             before_samples, open_samples, before_redraws, open_redraws
         );
+        println!(
+            "  分区重绘（总览+趋势, 构成, 进程）: {:?}",
+            sections_at_open
+        );
+
+        // 三档连续切换：不采样，只重绘总览和趋势。
+        let switched_at = stats::debug_counters();
+        let mut sections = sections_at_open;
+        for range in [
+            stats::TrendRange::ThreeMinutes,
+            stats::TrendRange::FiveMinutes,
+            stats::TrendRange::OneMinute,
+        ] {
+            stats::set_trend_range(range);
+            let next = stats::debug_redraw_sections();
+            assert_eq!(next.1, sections.1, "切换档位不得重绘构成区");
+            assert_eq!(next.2, sections.2, "切换档位不得重绘进程区");
+            assert_eq!(next.0, sections.0 + 1, "切换档位必须重绘总览和趋势");
+            sections = next;
+        }
+        assert_eq!(stats::debug_counters(), switched_at, "切换档位不得触发采样");
+        // 重复点击当前档位不产生任何重绘。
+        stats::set_trend_range(stats::TrendRange::OneMinute);
+        assert_eq!(stats::debug_redraw_sections(), sections);
+        println!(
+            "三档切换 3 次: 总览+趋势 {} -> {}，构成 {}，进程 {}",
+            sections_at_open.0, sections.0, sections.1, sections.2
+        );
+
+        // 可见采样间隔为 2 秒：打开采样后 1.5 秒内不得再采样，之后必须采到。
+        let quiet_until = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < quiet_until {
+            sh.poll_current();
+            pump(0.05);
+        }
+        assert_eq!(
+            stats::debug_counters().0,
+            open_samples,
+            "可见采样不得早于 2 秒"
+        );
+        assert!(
+            wait_until(&sh, 4.0, || stats::debug_counters().0 > open_samples),
+            "可见时 2 秒后必须采样"
+        );
+        let (visible_samples, visible_redraws) = stats::debug_counters();
+        let after_tick = stats::debug_redraw_sections();
+        assert_eq!(visible_redraws, open_redraws + 1);
+        assert_eq!(after_tick.0, sections.0 + 1, "每次可见采样重绘总览和趋势");
+        println!(
+            "可见 2 秒采样: 样本 {} -> {}，重绘 {} -> {}，分区 {:?} -> {:?}",
+            open_samples, visible_samples, open_redraws, visible_redraws, sections, after_tick
+        );
+
+        // 休眠当前标签让进程列表确定发生变化：下一次可见采样必须重绘进程区。
+        sh.debug_suspend_current_tab();
+        let process_changed =
+            wait_until(&sh, 6.0, || stats::debug_redraw_sections().2 > after_tick.2);
+        assert!(process_changed, "进程内容变化后必须重绘进程区");
+        let after_change = stats::debug_redraw_sections();
+        let after_change_counters = stats::debug_counters();
+        println!(
+            "休眠标签后: 样本 {} -> {}，重绘 {} -> {}，分区 {:?} -> {:?}（环境自然波动时构成区也会重绘）",
+            visible_samples,
+            after_change_counters.0,
+            visible_redraws,
+            after_change_counters.1,
+            after_tick,
+            after_change
+        );
+        sh.switch_tab(0);
 
         sh.stats_drawer.setHidden(true);
         let (hidden_samples, hidden_redraws) = stats::debug_counters();
+        let hidden_sections = stats::debug_redraw_sections();
         let hidden_until = Instant::now() + Duration::from_secs(11);
         while Instant::now() < hidden_until {
             sh.poll_current();
@@ -178,6 +252,11 @@ fn main() {
             "进程读取不完整：关闭后十秒仍记录总量"
         );
         assert_eq!(after_redraws, hidden_redraws, "关闭后不得重绘");
+        assert_eq!(
+            stats::debug_redraw_sections(),
+            hidden_sections,
+            "关闭后任何区段都不得重绘"
+        );
         println!(
             "关闭 11 秒: 样本 {} -> {}，重绘 {} -> {}",
             hidden_samples, after_samples, hidden_redraws, after_redraws
@@ -185,15 +264,16 @@ fn main() {
 
         sh.stats_drawer.setHidden(false);
         stats::refresh_data();
-        let (reopened_samples, _) = stats::debug_counters();
+        let (reopened_samples, reopened_redraws) = stats::debug_counters();
         assert_eq!(
             reopened_samples,
             after_samples + 1,
-            "进程读取不完整：重开不等待下一秒"
+            "进程读取不完整：重开不等待下一个 2 秒周期"
         );
+        assert_eq!(reopened_redraws, after_redraws + 1, "重开必须重绘一次");
         println!(
-            "重开立即采样: 样本 {} -> {}",
-            after_samples, reopened_samples
+            "重开立即采样: 样本 {} -> {}，重绘 {} -> {}",
+            after_samples, reopened_samples, after_redraws, reopened_redraws
         );
 
         sh.stats_drawer.setHidden(true);
@@ -205,6 +285,7 @@ fn main() {
             "回归必须真实制造当前标签无 WebView"
         );
         let (no_webview_samples, no_webview_redraws) = stats::debug_counters();
+        let no_webview_sections = stats::debug_redraw_sections();
         let no_webview_until = Instant::now() + Duration::from_secs(11);
         while Instant::now() < no_webview_until {
             sh.poll_current();
@@ -218,6 +299,11 @@ fn main() {
         assert_eq!(
             after_no_webview_redraws, no_webview_redraws,
             "当前标签无 WebView 时，后台采样不得重绘"
+        );
+        assert_eq!(
+            stats::debug_redraw_sections(),
+            no_webview_sections,
+            "当前标签无 WebView 时，后台采样不得重绘任何区段"
         );
         println!(
             "无 WebView 关闭 11 秒: 样本 {} -> {}，重绘 {} -> {}",

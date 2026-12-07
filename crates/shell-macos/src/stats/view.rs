@@ -1,10 +1,10 @@
 use super::chart::{
     bar_fraction, composition_parts, geometry, nearest, Baseline, ChartGeometry, ChartPoint,
-    TrendRange, TrendSummary,
+    TrendHistory, TrendRange, TrendSample, TrendSummary,
 };
 use super::model::{
     visible_processes, DashboardState, MemorySource, MemorySourceSummary, ProcessFilter,
-    ProcessFlavor, ProcessMetric,
+    ProcessFlavor, ProcessMetric, StatsSnapshot,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
@@ -103,6 +103,7 @@ const PROCESS_ROWS_TOP: f64 = SECTION_CONTENT_TOP;
 const PROCESS_ROW_H: f64 = 28.0;
 const PROCESS_EXPAND_H: f64 = 24.0;
 const PROCESS_BAR_H: f64 = 4.0;
+const PROCESS_COLLAPSED_ROWS: usize = 3;
 const PROCESS_FILTER_PITCH: f64 = 50.0;
 const PROCESS_FOOTER_BASELINE_GAP: f64 = 16.0;
 const PROCESS_FOOTER_TEXT: &str = "口径：实际内存优先，RSS 兜底估算；共享 PID 只计一次";
@@ -1287,6 +1288,145 @@ unsafe fn draw_composition_bar(rect: NSRect, parts: [f64; 2], kernel: &NSColor, 
     ));
 }
 
+// ============ 按显示内容判断是否重绘 ============
+//
+// 进程内存几乎每次采样都有字节级波动，按原始字节比较等于每次都重绘。
+// 这里只比较真正画到屏幕上的内容：数值按显示精度，条形按条宽的 1/4096
+// （远小于一个像素）。字节级抖动不触发重绘，任何看得见的变化都一定会重绘。
+
+const BAR_UNITS: f64 = 4096.0;
+
+fn bar_units(fraction: f64) -> u32 {
+    (fraction.clamp(0.0, 1.0) * BAR_UNITS).round() as u32
+}
+
+/// 构成区画出来的内容：合计、两类内存的显示值、整数百分比和分配条分界。
+#[derive(Debug, PartialEq, Eq)]
+struct CompositionDisplay {
+    total: String,
+    values: [String; 2],
+    labels: [String; 2],
+    split: u32,
+}
+
+fn composition_display(snapshot: &StatsSnapshot) -> CompositionDisplay {
+    let parts = composition_parts(snapshot.kernel_total, snapshot.pages_total);
+    CompositionDisplay {
+        total: fmt_bytes(snapshot.total_bytes()),
+        values: [
+            fmt_bytes(snapshot.kernel_total),
+            fmt_bytes(snapshot.pages_total),
+        ],
+        labels: composition_labels(parts),
+        split: bar_units(parts[0]),
+    }
+}
+
+/// 进程区画出来的内容：排序后的行与总行数；每行只含会落笔的字段。
+#[derive(Debug, PartialEq, Eq)]
+struct ProcessDisplayRow {
+    pid: i32,
+    flavor: ProcessFlavor,
+    name: String,
+    shared_tabs: usize,
+    source: MemorySource,
+    value: String,
+    bar: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProcessDisplay {
+    rows: Vec<ProcessDisplayRow>,
+    total: usize,
+}
+
+fn process_display(
+    snapshot: &StatsSnapshot,
+    filter: ProcessFilter,
+    shown: usize,
+) -> ProcessDisplay {
+    let rows = visible_processes(snapshot, filter);
+    let max_bytes = rows.first().map(|row| row.bytes).unwrap_or(0);
+    ProcessDisplay {
+        rows: rows
+            .iter()
+            .take(shown)
+            .map(|row| ProcessDisplayRow {
+                pid: row.pid,
+                flavor: row.flavor,
+                name: row.display_name.clone(),
+                shared_tabs: row.related_tabs.len(),
+                source: row.source,
+                value: fmt_bytes(row.bytes),
+                bar: bar_units(bar_fraction(row.bytes, max_bytes)),
+            })
+            .collect(),
+        total: rows.len(),
+    }
+}
+
+/// 没有旧快照（首次采样）视为变化。
+pub fn composition_changed(old: Option<&StatsSnapshot>, new: &StatsSnapshot) -> bool {
+    old.is_none_or(|old| composition_display(old) != composition_display(new))
+}
+
+pub fn process_content_changed(
+    old: Option<&StatsSnapshot>,
+    new: &StatsSnapshot,
+    filter: ProcessFilter,
+    expanded: bool,
+) -> bool {
+    let shown = if expanded {
+        usize::MAX
+    } else {
+        PROCESS_COLLAPSED_ROWS
+    };
+    old.is_none_or(|old| process_display(old, filter, shown) != process_display(new, filter, shown))
+}
+
+/// 进程区高度只取决于显示行数和能否展开；没有快照时按空状态排版。
+pub fn process_layout_counts_for(
+    snapshot: Option<&StatsSnapshot>,
+    filter: ProcessFilter,
+    expanded: bool,
+) -> (usize, bool) {
+    let Some(snapshot) = snapshot else {
+        return (0, false);
+    };
+    let total = visible_processes(snapshot, filter).len();
+    let visible = if expanded {
+        total
+    } else {
+        total.min(PROCESS_COLLAPSED_ROWS)
+    };
+    (visible, total > PROCESS_COLLAPSED_ROWS)
+}
+
+/// 悬停读数只取决于最近的样本。
+fn hover_target(
+    history: &TrendHistory,
+    range: TrendRange,
+    chart: NSSize,
+    hover_x: Option<f64>,
+) -> Option<TrendSample> {
+    hover_x
+        .and_then(|x| {
+            geometry(history, range, chart.width, chart.height)
+                .and_then(|chart_geometry| nearest(&chart_geometry, x))
+        })
+        .map(|point| point.sample)
+}
+
+impl DashboardState {
+    /// 记录新的悬停位置，返回读数目标是否变化；没变就不必重绘。
+    fn set_hover_target(&mut self, chart: NSSize, hover_x: Option<f64>) -> bool {
+        let target = |x| hover_target(&self.history, self.trend_range, chart, x);
+        let changed = target(self.hover_x) != target(hover_x);
+        self.set_hover_x(hover_x);
+        changed
+    }
+}
+
 fn render_composition(bounds: NSRect) {
     unsafe {
         render_background(bounds);
@@ -1554,7 +1694,7 @@ fn render_processes(bounds: NSRect) {
             let shown: Vec<_> = if state.expanded {
                 rows.iter().copied().collect()
             } else {
-                rows.iter().copied().take(3).collect()
+                rows.iter().copied().take(PROCESS_COLLAPSED_ROWS).collect()
             };
             if shown.is_empty() {
                 let row = process_row_geometry(0);
@@ -1632,7 +1772,7 @@ fn render_processes(bounds: NSRect) {
                     &gray(0.14),
                 );
             }
-            if total > 3 {
+            if total > PROCESS_COLLAPSED_ROWS {
                 let label = if state.expanded {
                     "收起".to_string()
                 } else {
@@ -1878,6 +2018,9 @@ impl StatsContent {
         ));
     }
 
+    /// 仅离屏预览整幅出图时使用；生产路径按区段请求重绘。
+    #[cfg(debug_assertions)]
+    #[allow(dead_code)] // 仅由 stats_selftest 的 LITE_STATS_PREVIEW=1 模式调用。
     pub fn redraw(&self) {
         self.summary.setNeedsDisplay(true);
         self.trend.setNeedsDisplay(true);
@@ -1894,20 +2037,28 @@ impl StatsContent {
         self.trend.setNeedsDisplay(true);
     }
 
+    pub fn redraw_composition(&self) {
+        self.composition.setNeedsDisplay(true);
+    }
+
     pub fn redraw_processes(&self) {
         self.processes.setNeedsDisplay(true);
+    }
+
+    /// 鼠标在同一个样本上移动时不重绘趋势区。
+    pub fn set_hover(&self, hover_x: Option<f64>) {
+        let chart = trend_chart_rect(self.trend.bounds()).size;
+        let changed = super::STATS.with(|slot| slot.borrow_mut().set_hover_target(chart, hover_x));
+        if changed {
+            self.redraw_trend();
+        }
     }
 }
 
 fn process_layout_counts() -> (usize, bool) {
     super::STATS.with(|slot| {
         let state = slot.borrow();
-        let Some(snapshot) = state.snapshot.as_ref() else {
-            return (0, false);
-        };
-        let total = visible_processes(snapshot, state.filter).len();
-        let visible = if state.expanded { total } else { total.min(3) };
-        (visible, total > 3)
+        process_layout_counts_for(state.snapshot.as_ref(), state.filter, state.expanded)
     })
 }
 
@@ -2413,6 +2564,237 @@ mod layout_tests {
         assert_eq!(pressure_style(Some(4)), PressureStyle::Critical);
         assert_eq!(pressure_style(Some(3)), PressureStyle::Unavailable);
         assert_eq!(pressure_style(None), PressureStyle::Unavailable);
+    }
+
+    const MIB_FOR_TEST: u64 = 1024 * 1024;
+
+    /// 测试快照：本体一个进程；web 是网页进程的 (PID, 字节数, 关联标签)。
+    fn snapshot_for_test(
+        seconds: u64,
+        kernel_bytes: u64,
+        web: &[(i32, u64, &[&str])],
+    ) -> StatsSnapshot {
+        use super::super::model::{aggregate_snapshot, KernelProcess, MemoryReading, RawTab};
+        let source = MemorySource::PhysFootprint;
+        let kernel = vec![KernelProcess {
+            pid: 10,
+            flavor: ProcessFlavor::Browser,
+        }];
+        let tabs = web
+            .iter()
+            .flat_map(|(pid, _, titles)| {
+                titles.iter().map(move |title| RawTab {
+                    title: (*title).to_string(),
+                    pid: Some(*pid),
+                })
+            })
+            .collect();
+        let mut readings = std::collections::HashMap::from([(
+            10,
+            MemoryReading {
+                bytes: kernel_bytes,
+                source,
+            },
+        )]);
+        for (pid, bytes, _) in web {
+            readings.insert(
+                *pid,
+                MemoryReading {
+                    bytes: *bytes,
+                    source,
+                },
+            );
+        }
+        aggregate_snapshot(
+            std::time::Instant::now(),
+            UNIX_EPOCH + Duration::from_secs(seconds),
+            kernel,
+            tabs,
+            &readings,
+            Some(1),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn redraw_follows_displayed_content_not_raw_bytes() {
+        let mib = MIB_FOR_TEST;
+        let first = snapshot_for_test(100, 80 * mib, &[(20, 20 * mib, &["标签"])]);
+        let both = |new: &StatsSnapshot| {
+            (
+                composition_changed(Some(&first), new),
+                process_content_changed(Some(&first), new, ProcessFilter::All, false),
+            )
+        };
+
+        // 采样时间不同不算变化。
+        assert_eq!(
+            both(&snapshot_for_test(
+                101,
+                80 * mib,
+                &[(20, 20 * mib, &["标签"])]
+            )),
+            (false, false)
+        );
+        // 字节级抖动：显示值、百分比和条形都没有可见变化。
+        assert_eq!(
+            both(&snapshot_for_test(
+                102,
+                80 * mib + 4 * 1024,
+                &[(20, 20 * mib - 1024, &["标签"])]
+            )),
+            (false, false)
+        );
+        // 显示值跨过精度边界。
+        assert_eq!(
+            both(&snapshot_for_test(
+                103,
+                80 * mib + 60 * 1024,
+                &[(20, 20 * mib, &["标签"])]
+            )),
+            (true, true)
+        );
+        // 条形跨过 1/4096 条宽：显示值没变也要重绘进程区。
+        let bar_only = snapshot_for_test(104, 80 * mib, &[(20, 20 * mib + 12 * 1024, &["标签"])]);
+        assert_eq!(fmt_bytes(20 * mib + 12 * 1024), fmt_bytes(20 * mib));
+        assert!(process_content_changed(
+            Some(&first),
+            &bar_only,
+            ProcessFilter::All,
+            false
+        ));
+        // 只增加关联标签：总量不变，共享数变了。
+        assert_eq!(
+            both(&snapshot_for_test(
+                105,
+                80 * mib,
+                &[(20, 20 * mib, &["标签", "共享标签"])]
+            )),
+            (false, true)
+        );
+        // 筛选后看不到的类别变了，不重绘。
+        let kernel_grew = snapshot_for_test(106, 90 * mib, &[(20, 20 * mib, &["标签"])]);
+        assert!(!process_content_changed(
+            Some(&first),
+            &kernel_grew,
+            ProcessFilter::Web,
+            false
+        ));
+        assert!(process_content_changed(
+            Some(&first),
+            &kernel_grew,
+            ProcessFilter::Kernel,
+            false
+        ));
+        // 首次采样没有旧快照可比，必须重绘。
+        assert!(composition_changed(None, &first));
+        assert!(process_content_changed(
+            None,
+            &first,
+            ProcessFilter::All,
+            false
+        ));
+
+        // 折叠时第四行不显示：它变了不重绘，展开后才重绘；行数变化则都重绘。
+        let rows = |fourth_bytes: Option<u64>| {
+            let mut web: Vec<(i32, u64, &[&str])> = vec![
+                (21, 40 * mib, &["甲"]),
+                (22, 30 * mib, &["乙"]),
+                (23, 20 * mib, &["丙"]),
+            ];
+            if let Some(bytes) = fourth_bytes {
+                web.push((24, bytes, &["丁"]));
+            }
+            snapshot_for_test(110, 80 * mib, &web)
+        };
+        let four = rows(Some(5 * mib));
+        let fourth_grew = rows(Some(5 * mib + 300 * 1024));
+        assert!(!process_content_changed(
+            Some(&four),
+            &fourth_grew,
+            ProcessFilter::Web,
+            false
+        ));
+        assert!(process_content_changed(
+            Some(&four),
+            &fourth_grew,
+            ProcessFilter::Web,
+            true
+        ));
+        assert!(process_content_changed(
+            Some(&four),
+            &rows(None),
+            ProcessFilter::Web,
+            false
+        ));
+    }
+
+    #[test]
+    fn process_layout_counts_follow_rows_filter_and_snapshot_presence() {
+        let mib = MIB_FOR_TEST;
+        let web: Vec<(i32, u64, &[&str])> = vec![
+            (21, 40 * mib, &["甲"]),
+            (22, 30 * mib, &["乙"]),
+            (23, 20 * mib, &["丙"]),
+            (24, 5 * mib, &["丁"]),
+        ];
+        let snapshot = snapshot_for_test(100, 80 * mib, &web);
+        let mut resized = web.clone();
+        resized[0].1 += 300 * 1024;
+        let same_rows = snapshot_for_test(101, 90 * mib, &resized);
+        let three = snapshot_for_test(102, 80 * mib, &web[..3]);
+
+        assert_eq!(
+            process_layout_counts_for(Some(&snapshot), ProcessFilter::Web, false),
+            (3, true)
+        );
+        assert_eq!(
+            process_layout_counts_for(Some(&snapshot), ProcessFilter::Web, true),
+            (4, true)
+        );
+        assert_eq!(
+            process_layout_counts_for(Some(&snapshot), ProcessFilter::All, false),
+            (3, true)
+        );
+        // 数值变了但行数没变：布局不用动。
+        assert_eq!(
+            process_layout_counts_for(Some(&same_rows), ProcessFilter::Web, false),
+            process_layout_counts_for(Some(&snapshot), ProcessFilter::Web, false)
+        );
+        assert_eq!(
+            process_layout_counts_for(Some(&three), ProcessFilter::Web, false),
+            (3, false)
+        );
+        assert_eq!(
+            process_layout_counts_for(None, ProcessFilter::Web, false),
+            (0, false)
+        );
+    }
+
+    #[test]
+    fn hover_redraws_only_when_the_nearest_sample_changes() {
+        let mut state = DashboardState::default();
+        for (seconds, mb) in [(0, 100), (10, 110), (20, 125)] {
+            state.history.push(TrendSample {
+                wall_time: UNIX_EPOCH + Duration::from_secs(seconds),
+                total_bytes: mb * MIB_FOR_TEST,
+            });
+        }
+        // 样本落在横轴 0 / 50 / 100 处。
+        let chart = NSSize::new(100.0, 50.0);
+        assert!(
+            state.set_hover_target(chart, Some(5.0)),
+            "进入图表：出现读数"
+        );
+        assert!(
+            !state.set_hover_target(chart, Some(20.0)),
+            "同一个样本内移动"
+        );
+        assert_eq!(state.hover_x, Some(20.0), "仍记录最新位置供下次比较");
+        assert!(state.set_hover_target(chart, Some(35.0)), "跨到相邻样本");
+        assert!(state.set_hover_target(chart, None), "离开图表：清掉读数");
+        assert!(!state.set_hover_target(chart, None), "仍在图表外");
+        assert_eq!(state.hover_x, None);
     }
 
     #[test]

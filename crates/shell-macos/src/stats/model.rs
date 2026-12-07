@@ -97,7 +97,6 @@ pub enum ProcessSortKey {
 }
 
 impl ProcessSortKey {
-    #[allow(dead_code)] // 标题行内的排序控件按这个顺序排布两项。
     pub const ALL: [ProcessSortKey; 2] = [ProcessSortKey::Memory, ProcessSortKey::Name];
 }
 
@@ -114,7 +113,6 @@ impl Default for ProcessSort {
     }
 }
 
-#[allow(dead_code)] // 点击语义由标题行内的排序控件使用，下一步接入。
 impl ProcessSort {
     pub const BY_MEMORY: Self = Self {
         key: ProcessSortKey::Memory,
@@ -310,7 +308,6 @@ impl DashboardState {
         self.expanded = false;
     }
 
-    #[allow(dead_code)] // 由排序控件的点击动作调用。
     pub fn set_sort(&mut self, sort: ProcessSort) {
         self.sort = sort;
     }

@@ -3,8 +3,8 @@ use super::chart::{
     TrendHistory, TrendRange, TrendSample, TrendSummary,
 };
 use super::model::{
-    visible_processes, DashboardState, MemorySource, MemorySourceSummary, ProcessFilter,
-    ProcessFlavor, ProcessMetric, ProcessSort, StatsSnapshot,
+    visible_processes, DashboardState, MemorySource, MemorySourceSummary, ProcessCategory,
+    ProcessFilter, ProcessFlavor, ProcessMetric, ProcessSort, ProcessSortKey, StatsSnapshot,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
@@ -103,10 +103,14 @@ const COMPOSITION_WIDE_ROW_GAP: f64 = 28.0;
 const COMPOSITION_NARROW_LABEL_BASELINE: f64 = SECTION_CONTENT_TOP + 28.0;
 const COMPOSITION_NARROW_VALUE_BASELINE: f64 = COMPOSITION_NARROW_LABEL_BASELINE + 18.0;
 
-const PROCESS_ROWS_TOP: f64 = SECTION_CONTENT_TOP;
 const PROCESS_ROW_H: f64 = 28.0;
 const PROCESS_EXPAND_H: f64 = 24.0;
 const PROCESS_BAR_H: f64 = 4.0;
+// 标题行内文字控件（排序、筛选）的排布：同组内文字与分隔符的间隔、两组之间的间隔，
+// 以及排序控件放不下时退到第二行所增加的高度。
+const PROCESS_CONTROL_GAP: f64 = 8.0;
+const PROCESS_CONTROL_GROUP_GAP: f64 = 20.0;
+const PROCESS_SORT_LINE_H: f64 = 22.0;
 const PROCESS_COLLAPSED_ROWS: usize = 5;
 const PROCESS_FILTER_PITCH: f64 = 50.0;
 const PROCESS_FOOTER_BASELINE_GAP: f64 = 16.0;
@@ -260,6 +264,118 @@ fn process_filter_geometry(width: f64) -> ProcessFilterGeometry {
     }
 }
 
+fn process_sort_label(key: ProcessSortKey, descending: bool, active: bool) -> String {
+    let name = match key {
+        ProcessSortKey::Memory => "内存",
+        ProcessSortKey::Name => "名称",
+    };
+    if active {
+        let arrow = if descending { "↓" } else { "↑" };
+        format!("{name} {arrow}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// 排序控件用到的几项字体度量。进程内不变，缓存后鼠标命中检测不重复测量。
+struct ProcessSortMetrics {
+    /// 依次是内存、名称的格子宽：取该项所有可能文字（带不带箭头、两种字重）
+    /// 的最大值，切换排序或方向时文字不位移。
+    cells: [f64; 2],
+    separator_width: f64,
+    /// 较宽的那个标题，用来判断标题行放不放得下。
+    title_width: f64,
+}
+
+fn process_sort_metrics() -> &'static ProcessSortMetrics {
+    static METRICS: OnceLock<ProcessSortMetrics> = OnceLock::new();
+    METRICS.get_or_init(|| unsafe {
+        let cells = ProcessSortKey::ALL.map(|key| {
+            [(true, true), (true, false), (false, false)]
+                .map(|(active, descending)| {
+                    widest_text_width(&process_sort_label(key, descending, active))
+                })
+                .into_iter()
+                .fold(0.0, f64::max)
+        });
+        ProcessSortMetrics {
+            cells,
+            separator_width: text_size("/", &NSFont::systemFontOfSize(9.0)).width,
+            title_width: text_size("高占用进程", &NSFont::boldSystemFontOfSize(12.0)).width,
+        }
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ProcessSortCell {
+    key: ProcessSortKey,
+    /// 紧贴文字的格子。
+    cell: NSRect,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ProcessSortGeometry {
+    /// 依次是内存、名称。
+    cells: [ProcessSortCell; 2],
+    separator_x: f64,
+    baseline: f64,
+    /// 标题右侧放不下时退到标题下方的第二行。
+    second_line: bool,
+}
+
+/// 排序控件在标题行、筛选控件左侧；标题行放不下时退到第二行左侧。
+fn process_sort_geometry(width: f64) -> ProcessSortGeometry {
+    let metrics = process_sort_metrics();
+    let content = content_grid(width);
+    let [memory_width, name_width] = metrics.cells;
+    let total = memory_width + PROCESS_CONTROL_GAP * 2.0 + metrics.separator_width + name_width;
+    // 标题按较宽的「高占用进程」判断，排布不随展开状态跳动。
+    let same_line_right = process_filter_geometry(width).hit_left - PROCESS_CONTROL_GROUP_GAP;
+    let second_line =
+        same_line_right - total < content.left + metrics.title_width + PROCESS_CONTROL_GROUP_GAP;
+    let right = if second_line {
+        content.left + total
+    } else {
+        same_line_right
+    };
+    let name_x = right - name_width;
+    let memory_x = name_x - name_width - PROCESS_CONTROL_GAP * 2.0 - metrics.separator_width;
+    let top = if second_line {
+        HEADER_CONTROL_TOP + PROCESS_SORT_LINE_H
+    } else {
+        HEADER_CONTROL_TOP
+    };
+    let cell = |key: ProcessSortKey, x: f64, label_width: f64| ProcessSortCell {
+        key,
+        cell: NSRect::new(
+            NSPoint::new(x, top),
+            NSSize::new(label_width, HEADER_CONTROL_HEIGHT),
+        ),
+    };
+    ProcessSortGeometry {
+        cells: [
+            cell(ProcessSortKey::Memory, memory_x, memory_width),
+            cell(ProcessSortKey::Name, name_x, name_width),
+        ],
+        separator_x: (memory_x + memory_width + name_x) / 2.0,
+        baseline: if second_line {
+            TITLE_BASELINE + PROCESS_SORT_LINE_H
+        } else {
+            TITLE_BASELINE
+        },
+        second_line,
+    }
+}
+
+/// 进程行的起始 y：排序控件退到第二行时整体下移一行。
+fn process_rows_top(width: f64) -> f64 {
+    if process_sort_geometry(width).second_line {
+        SECTION_CONTENT_TOP + PROCESS_SORT_LINE_H
+    } else {
+        SECTION_CONTENT_TOP
+    }
+}
+
 fn section_height_for_baseline(last_baseline: f64) -> f64 {
     last_baseline + BASELINE_BOTTOM_PAD + SECTION_BOTTOM_GAP + SEPARATOR_HEIGHT
 }
@@ -288,8 +404,8 @@ fn composition_height(mode: LayoutMode) -> f64 {
     })
 }
 
-fn process_footer_baseline(row_count: usize, can_expand: bool) -> f64 {
-    PROCESS_ROWS_TOP
+fn process_footer_baseline(width: f64, row_count: usize, can_expand: bool) -> f64 {
+    process_rows_top(width)
         + row_count.max(1) as f64 * PROCESS_ROW_H
         + if can_expand { PROCESS_EXPAND_H } else { 0.0 }
         + PROCESS_FOOTER_BASELINE_GAP
@@ -299,13 +415,13 @@ fn process_footer_layout(width: f64, row_count: usize, can_expand: bool) -> (f64
     let content = content_grid(width);
     (
         content.left,
-        process_footer_baseline(row_count, can_expand),
+        process_footer_baseline(width, row_count, can_expand),
         content.right - content.left,
     )
 }
 
-fn process_height(row_count: usize, can_expand: bool) -> f64 {
-    section_height_for_baseline(process_footer_baseline(row_count, can_expand))
+fn process_height(width: f64, row_count: usize, can_expand: bool) -> f64 {
+    section_height_for_baseline(process_footer_baseline(width, row_count, can_expand))
 }
 
 fn section_frames(width: f64, row_count: usize, can_expand: bool) -> [NSRect; 4] {
@@ -313,7 +429,7 @@ fn section_frames(width: f64, row_count: usize, can_expand: bool) -> [NSRect; 4]
     let summary_h = summary_height(mode);
     let trend_h = trend_height(mode);
     let composition_h = composition_height(mode);
-    let process_h = process_height(row_count, can_expand);
+    let process_h = process_height(width, row_count, can_expand);
     [
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, summary_h)),
         NSRect::new(NSPoint::new(0.0, summary_h), NSSize::new(width, trend_h)),
@@ -482,8 +598,8 @@ struct ProcessRowGeometry {
     bar_y: f64,
 }
 
-fn process_row_geometry(index: usize) -> ProcessRowGeometry {
-    let top = PROCESS_ROWS_TOP + index as f64 * PROCESS_ROW_H;
+fn process_row_geometry(width: f64, index: usize) -> ProcessRowGeometry {
+    let top = process_rows_top(width) + index as f64 * PROCESS_ROW_H;
     let center = top + PROCESS_ROW_H / 2.0;
     ProcessRowGeometry {
         dot_center_y: center,
@@ -1524,6 +1640,7 @@ fn render_composition(bounds: NSRect) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessHit {
     Filter(ProcessFilter),
+    Sort(ProcessSortKey),
     ToggleExpanded,
     Row(usize),
     None,
@@ -1549,14 +1666,37 @@ pub fn process_hit(
             ][index],
         );
     }
-    let rows_bottom = PROCESS_ROWS_TOP + row_count as f64 * PROCESS_ROW_H;
+    if let Some(key) = process_sort_hit(point, process_sort_geometry(width)) {
+        return ProcessHit::Sort(key);
+    }
+    let rows_top = process_rows_top(width);
+    let rows_bottom = rows_top + row_count as f64 * PROCESS_ROW_H;
     if can_expand && y >= rows_bottom && y <= rows_bottom + PROCESS_EXPAND_H {
         return ProcessHit::ToggleExpanded;
     }
-    if y >= PROCESS_ROWS_TOP && y < rows_bottom {
-        return ProcessHit::Row(((y - PROCESS_ROWS_TOP) / PROCESS_ROW_H).floor() as usize);
+    if y >= rows_top && y < rows_bottom {
+        return ProcessHit::Row(((y - rows_top) / PROCESS_ROW_H).floor() as usize);
     }
     ProcessHit::None
+}
+
+/// 两个格子各认领分隔符的一半，离哪个中心近就选哪个，不留点击死角。
+fn process_sort_hit(point: (f64, f64), geometry: ProcessSortGeometry) -> Option<ProcessSortKey> {
+    let (x, y) = point;
+    let first = geometry.cells[0].cell;
+    let last = geometry.cells[1].cell;
+    if !(first.origin.y..=first.origin.y + first.size.height).contains(&y)
+        || x < first.origin.x - PROCESS_CONTROL_GAP / 2.0
+        || x > last.origin.x + last.size.width
+    {
+        return None;
+    }
+    let center = |cell: ProcessSortCell| cell.cell.origin.x + cell.cell.size.width / 2.0;
+    geometry
+        .cells
+        .into_iter()
+        .min_by(|a, b| (x - center(*a)).abs().total_cmp(&(x - center(*b)).abs()))
+        .map(|cell| cell.key)
 }
 
 fn process_memory_source_text(source: MemorySource) -> &'static str {
@@ -1583,18 +1723,28 @@ fn process_tooltip(process: &ProcessMetric) -> String {
 
 fn process_tooltip_at(state: &DashboardState, point: (f64, f64), width: f64) -> Option<String> {
     let snapshot = state.snapshot.as_ref()?;
-    let rows = visible_processes(snapshot, state.filter, state.sort);
+    // 先判断指针是否落在行上，再排序：鼠标移动时只有停在行上才需要排序。
+    let total = snapshot
+        .processes
+        .iter()
+        .filter(|process| match state.filter {
+            ProcessFilter::All => true,
+            ProcessFilter::Kernel => process.category == ProcessCategory::Kernel,
+            ProcessFilter::Web => process.category == ProcessCategory::Web,
+        })
+        .count();
     let row_count = if state.expanded {
-        rows.len()
+        total
     } else {
-        rows.len().min(3)
+        total.min(PROCESS_COLLAPSED_ROWS)
     };
-    let can_expand = rows.len() > 3;
-    let ProcessHit::Row(index) = process_hit(point, width, row_count, can_expand) else {
+    let ProcessHit::Row(index) =
+        process_hit(point, width, row_count, total > PROCESS_COLLAPSED_ROWS)
+    else {
         return None;
     };
-    rows.into_iter()
-        .take(row_count)
+    visible_processes(snapshot, state.filter, state.sort)
+        .into_iter()
         .nth(index)
         .map(process_tooltip)
 }
@@ -1650,6 +1800,49 @@ fn draw_process_filters(width: f64, current: ProcessFilter) {
     }
 }
 
+fn draw_process_sort_control(geometry: ProcessSortGeometry, current: ProcessSort) {
+    unsafe {
+        for cell in geometry.cells {
+            let active = current.key == cell.key;
+            let font = if active {
+                NSFont::boldSystemFontOfSize(HEADER_CONTROL_FONT_SIZE)
+            } else {
+                NSFont::systemFontOfSize(HEADER_CONTROL_FONT_SIZE)
+            };
+            let color = if active {
+                NSColor::systemBlueColor()
+            } else {
+                gray(0.46)
+            };
+            // 文字在固定格子内居中：不带箭头的项两侧留白对称，
+            // 切换排序时三项文字和分隔符的位置都不动。
+            draw_baseline_center_with_font(
+                &process_sort_label(cell.key, current.descending, active),
+                cell.cell.origin.x + cell.cell.size.width / 2.0,
+                geometry.baseline,
+                &font,
+                &color,
+            );
+        }
+        draw_baseline_center(
+            "/",
+            geometry.separator_x,
+            geometry.baseline,
+            9.0,
+            &gray(0.72),
+        );
+    }
+}
+
+/// 折叠且按内存降序时才是「高占用进程」。
+fn process_title(state: &DashboardState) -> &'static str {
+    if !state.expanded && state.sort == ProcessSort::BY_MEMORY {
+        "高占用进程"
+    } else {
+        "进程明细"
+    }
+}
+
 fn render_process_footer(width: f64, row_count: usize, can_expand: bool) {
     unsafe {
         let (left, baseline, text_width) = process_footer_layout(width, row_count, can_expand);
@@ -1677,11 +1870,7 @@ fn render_processes(bounds: NSRect) {
             let dark = gray(0.12);
             let secondary = gray(0.44);
             draw_baseline(
-                if state.expanded {
-                    "进程明细"
-                } else {
-                    "高占用进程"
-                },
+                process_title(&state),
                 title.left,
                 title.baseline,
                 12.0,
@@ -1689,10 +1878,12 @@ fn render_processes(bounds: NSRect) {
                 &dark,
             );
             draw_process_filters(width, state.filter);
+            draw_process_sort_control(process_sort_geometry(width), state.sort);
+            let rows_top = process_rows_top(width);
             let name_font = NSFont::systemFontOfSize(11.0);
             let suffix_font = NSFont::systemFontOfSize(if mode.is_wide() { 9.0 } else { 8.0 });
             let Some(snapshot) = state.snapshot.as_ref() else {
-                let row = process_row_geometry(0);
+                let row = process_row_geometry(width, 0);
                 draw_baseline_with_font(
                     "正在读取进程数据",
                     content.left,
@@ -1713,7 +1904,7 @@ fn render_processes(bounds: NSRect) {
                 rows.iter().copied().take(PROCESS_COLLAPSED_ROWS).collect()
             };
             if shown.is_empty() {
-                let row = process_row_geometry(0);
+                let row = process_row_geometry(width, 0);
                 draw_baseline_with_font(
                     "暂无可显示进程",
                     content.left,
@@ -1742,7 +1933,7 @@ fn render_processes(bounds: NSRect) {
                 .fold(52.0_f64, f64::max);
             let columns = columns(width, measured);
             for (index, process) in shown.iter().enumerate() {
-                let row = process_row_geometry(index);
+                let row = process_row_geometry(width, index);
                 let color = process_color(process.flavor);
                 let baseline = baseline_for_visual_center(&name_font, row.name_center_y);
                 fill_dot(columns.label_x + 3.0, row.dot_center_y, 3.0, &color);
@@ -1794,8 +1985,7 @@ fn render_processes(bounds: NSRect) {
                 } else {
                     format!("查看全部 {total} 个进程 →")
                 };
-                let center =
-                    PROCESS_ROWS_TOP + shown.len() as f64 * PROCESS_ROW_H + PROCESS_EXPAND_H / 2.0;
+                let center = rows_top + shown.len() as f64 * PROCESS_ROW_H + PROCESS_EXPAND_H / 2.0;
                 draw_baseline_with_font(
                     &label,
                     content.left,
@@ -1930,6 +2120,9 @@ define_class! {
                         can_expand,
                     ) {
                         ProcessHit::Filter(filter) => super::set_filter(filter),
+                        ProcessHit::Sort(key) => {
+                            super::set_sort(super::STATS.with(|slot| slot.borrow().sort.clicked(key)))
+                        }
                         ProcessHit::ToggleExpanded => super::toggle_process_expansion(),
                         ProcessHit::Row(_) | ProcessHit::None => {}
                     }
@@ -2150,19 +2343,19 @@ mod layout_tests {
             ProcessHit::None
         );
         assert_eq!(
-            process_hit((30.0, PROCESS_ROWS_TOP + 14.0), width, 3, true),
+            process_hit((30.0, process_rows_top(440.0) + 14.0), width, 3, true),
             ProcessHit::Row(0)
         );
         assert_eq!(
             process_hit(
-                (30.0, PROCESS_ROWS_TOP + 2.0 * PROCESS_ROW_H + 14.0),
+                (30.0, process_rows_top(440.0) + 2.0 * PROCESS_ROW_H + 14.0),
                 width,
                 3,
                 true
             ),
             ProcessHit::Row(2)
         );
-        let expand_y = PROCESS_ROWS_TOP + 3.0 * PROCESS_ROW_H + 12.0;
+        let expand_y = process_rows_top(440.0) + 3.0 * PROCESS_ROW_H + 12.0;
         assert_eq!(
             process_hit((30.0, expand_y), width, 3, true),
             ProcessHit::ToggleExpanded
@@ -2312,7 +2505,7 @@ mod layout_tests {
         state.set_filter(ProcessFilter::Web);
         let tooltip = process_tooltip_at(
             &state,
-            (30.0, PROCESS_ROWS_TOP + PROCESS_ROW_H / 2.0),
+            (30.0, process_rows_top(440.0) + PROCESS_ROW_H / 2.0),
             440.0,
         )
         .expect("网页筛选后的第一行应有提示");
@@ -2369,10 +2562,10 @@ mod layout_tests {
 
     #[test]
     fn process_footer_reserves_one_truncated_line_below_rows_and_expander() {
-        assert_eq!(process_height(0, false), 103.0);
-        assert_eq!(process_height(3, false), 159.0);
-        assert_eq!(process_height(3, true), 183.0);
-        assert_eq!(process_height(8, true), 323.0);
+        assert_eq!(process_height(440.0, 0, false), 103.0);
+        assert_eq!(process_height(440.0, 3, false), 159.0);
+        assert_eq!(process_height(440.0, 3, true), 183.0);
+        assert_eq!(process_height(440.0, 8, true), 323.0);
         let font = NSFont::systemFontOfSize(9.0);
         for (row_count, can_expand) in [(0, false), (3, true), (8, true)] {
             let (left, baseline, text_width) = process_footer_layout(263.0, row_count, can_expand);
@@ -2380,10 +2573,12 @@ mod layout_tests {
             assert_eq!(text_width, 227.0);
             assert!(left + text_width <= 263.0 - PAGE_INSET);
             let expander = if can_expand { PROCESS_EXPAND_H } else { 0.0 };
-            let rows_bottom = PROCESS_ROWS_TOP + row_count.max(1) as f64 * PROCESS_ROW_H + expander;
+            let rows_bottom =
+                process_rows_top(263.0) + row_count.max(1) as f64 * PROCESS_ROW_H + expander;
             assert!(baseline_top(&font, baseline) >= rows_bottom);
-            let content_bottom =
-                process_height(row_count, can_expand) - SECTION_BOTTOM_GAP - SEPARATOR_HEIGHT;
+            let content_bottom = process_height(263.0, row_count, can_expand)
+                - SECTION_BOTTOM_GAP
+                - SEPARATOR_HEIGHT;
             assert!(baseline - font.descender() <= content_bottom);
         }
     }
@@ -2402,19 +2597,19 @@ mod layout_tests {
             });
             assert_eq!(row_count, 0, "状态文案不能制造虚假进程行");
             assert!(!can_expand);
-            let height = process_height(row_count, can_expand);
+            let height = process_height(440.0, row_count, can_expand);
             assert_eq!(
                 height,
-                process_height(1, false),
+                process_height(440.0, 1, false),
                 "零行状态也应预留一条状态行"
             );
             let font = NSFont::systemFontOfSize(11.0);
-            let row = process_row_geometry(0);
+            let row = process_row_geometry(440.0, 0);
             let baseline = baseline_for_visual_center(&font, row.name_center_y);
             let text_top = baseline_top(&font, baseline);
             let text_bottom = baseline - font.descender();
             let content_bottom = height - SECTION_BOTTOM_GAP - SEPARATOR_HEIGHT;
-            assert!(text_top >= PROCESS_ROWS_TOP);
+            assert!(text_top >= process_rows_top(440.0));
             assert!(
                 text_bottom <= content_bottom,
                 "状态文本底部 {text_bottom} 超过内容底缘 {content_bottom}"
@@ -2870,6 +3065,98 @@ mod layout_tests {
     }
 
     #[test]
+    fn sort_control_shares_the_title_row_when_it_fits_and_drops_below_otherwise() {
+        // 440pt 及以上与筛选控件同处标题行，且不与标题、筛选重叠。
+        for width in [440.0, 519.0, 520.0, 526.0, 640.0, 1200.0] {
+            let sort = process_sort_geometry(width);
+            let filter = process_filter_geometry(width);
+            assert!(!sort.second_line, "width={width}");
+            let name = sort.cells[1].cell;
+            assert!(
+                name.origin.x + name.size.width
+                    <= filter.hit_left - PROCESS_CONTROL_GROUP_GAP + 0.01,
+                "width={width}"
+            );
+            let title_right = 18.0
+                + unsafe {
+                    text_size("高占用进程", &NSFont::boldSystemFontOfSize(12.0)).width
+                };
+            assert!(
+                sort.cells[0].cell.origin.x >= title_right + PROCESS_CONTROL_GROUP_GAP,
+                "width={width}"
+            );
+            assert_eq!(process_rows_top(width), SECTION_CONTENT_TOP);
+        }
+        // 标题右侧放不下时退到第二行，进程行下移一行。
+        for width in [263.0, 280.0] {
+            let sort = process_sort_geometry(width);
+            assert!(sort.second_line, "width={width}");
+            assert!((sort.cells[0].cell.origin.x - 18.0).abs() < 0.01);
+            assert_eq!(
+                process_rows_top(width),
+                SECTION_CONTENT_TOP + PROCESS_SORT_LINE_H
+            );
+        }
+    }
+
+    #[test]
+    fn sort_hits_follow_the_drawn_cells_and_never_overlap_the_filter() {
+        let width = 440.0;
+        let sort = process_sort_geometry(width);
+        for (index, key) in ProcessSortKey::ALL.into_iter().enumerate() {
+            let cell = sort.cells[index].cell;
+            let center = (
+                cell.origin.x + cell.size.width / 2.0,
+                cell.origin.y + cell.size.height / 2.0,
+            );
+            assert_eq!(process_hit(center, width, 5, true), ProcessHit::Sort(key));
+        }
+        // 排序控件右缘再往右属于筛选控件。
+        let filter_left = process_filter_geometry(width).hit_left;
+        assert_eq!(
+            process_hit((filter_left + 1.0, 18.0), width, 5, true),
+            ProcessHit::Filter(ProcessFilter::All)
+        );
+        // 263pt 时排序控件在第二行：第一行左侧是标题，第二行左侧才是排序。
+        assert_eq!(process_hit((18.0, 18.0), 263.0, 5, true), ProcessHit::None);
+        let narrow = process_sort_geometry(263.0);
+        let cell = narrow.cells[0].cell;
+        assert_eq!(
+            process_hit((cell.origin.x + 2.0, cell.origin.y + 12.0), 263.0, 5, true),
+            ProcessHit::Sort(ProcessSortKey::Memory)
+        );
+    }
+
+    #[test]
+    fn process_title_only_claims_top_consumers_for_memory_descending() {
+        let mut state = DashboardState::default();
+        state.expanded = false;
+        state.sort = ProcessSort::BY_MEMORY;
+        assert_eq!(process_title(&state), "高占用进程");
+        state.sort = ProcessSort::BY_MEMORY.clicked(ProcessSortKey::Memory);
+        assert_eq!(process_title(&state), "进程明细");
+        state.sort = ProcessSort::BY_MEMORY;
+        state.expanded = true;
+        assert_eq!(process_title(&state), "进程明细");
+    }
+
+    #[test]
+    fn process_display_is_sensitive_to_row_order() {
+        let mib = MIB_FOR_TEST;
+        let snapshot = snapshot_for_test(
+            100,
+            80 * mib,
+            &[(20, 400 * mib, &["乙"]), (21, 100 * mib, &["甲"])],
+        );
+        // 同一批进程换了排序就是换了画面。
+        let by_memory = process_display(&snapshot, ProcessFilter::Web, 5, ProcessSort::BY_MEMORY);
+        let by_name = process_display(&snapshot, ProcessFilter::Web, 5, ProcessSort::BY_NAME);
+        assert_eq!(by_memory.rows[0].name, "乙");
+        assert_eq!(by_name.rows[0].name, "甲");
+        assert_ne!(by_memory, by_name);
+    }
+
+    #[test]
     fn hover_redraws_only_when_the_nearest_sample_changes() {
         let mut state = DashboardState::default();
         for (seconds, mb) in [(0, 100), (10, 110), (20, 125)] {
@@ -3038,8 +3325,9 @@ mod layout_tests {
         let name_font = NSFont::systemFontOfSize(11.0);
         let value_font = unsafe { number_font() };
         for index in 0..4 {
-            let row = process_row_geometry(index);
-            let center_y = PROCESS_ROWS_TOP + index as f64 * PROCESS_ROW_H + PROCESS_ROW_H / 2.0;
+            let row = process_row_geometry(440.0, index);
+            let center_y =
+                process_rows_top(440.0) + index as f64 * PROCESS_ROW_H + PROCESS_ROW_H / 2.0;
             assert_eq!(row.dot_center_y, center_y);
             assert_eq!(row.name_center_y, row.dot_center_y);
             let bar_center_y = row.bar_y + PROCESS_BAR_H / 2.0;
@@ -3344,6 +3632,12 @@ pub(crate) mod preview {
         state
     }
 
+    fn sorted_state(sort: ProcessSort) -> DashboardState {
+        let mut state = full_state(Some(1));
+        state.set_sort(sort);
+        state
+    }
+
     fn stale_state() -> DashboardState {
         let mut state = full_state(Some(1));
         let history_len = state.history.len();
@@ -3489,6 +3783,11 @@ pub(crate) mod preview {
                 ("pressure-warning", full_state(Some(2))),
                 ("pressure-critical", full_state(Some(4))),
                 ("pressure-unavailable", full_state(None)),
+                ("sort-name", sorted_state(ProcessSort::BY_NAME)),
+                (
+                    "sort-memory-ascending",
+                    sorted_state(ProcessSort::BY_MEMORY.clicked(ProcessSortKey::Memory)),
+                ),
             ] {
                 let path = format!("/tmp/lite-stats-440-{suffix}.png");
                 render_fixture(mtm, 440.0, state, &path, false);

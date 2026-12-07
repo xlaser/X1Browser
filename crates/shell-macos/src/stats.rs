@@ -12,6 +12,7 @@ mod model;
 mod view;
 
 pub use chart::TrendRange;
+pub use model::ProcessSort;
 
 use crate::shell::with_shell;
 use model::{
@@ -345,6 +346,19 @@ pub(super) fn set_trend_hover(x: Option<f64>) {
 pub(super) fn set_filter(filter: ProcessFilter) {
     STATS.with(|slot| slot.borrow_mut().set_filter(filter));
     update_layout();
+    WINDOW.with(|slot| {
+        if let Some(content) = slot.borrow().as_ref() {
+            content.redraw_processes();
+        }
+    });
+}
+
+pub(super) fn set_sort(sort: ProcessSort) {
+    if STATS.with(|slot| slot.borrow().sort) == sort {
+        return;
+    }
+    STATS.with(|slot| slot.borrow_mut().set_sort(sort));
+    // 行数不变，布局不用动，只重绘进程区。
     WINDOW.with(|slot| {
         if let Some(content) = slot.borrow().as_ref() {
             content.redraw_processes();

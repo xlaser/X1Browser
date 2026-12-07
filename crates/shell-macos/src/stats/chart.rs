@@ -113,7 +113,7 @@ impl TrendHistory {
             .samples
             .back()
             .and_then(|last| last.wall_time.checked_sub(range.duration()));
-        self.samples.iter().filter(move |sample| match cutoff {
+        self.samples().filter(move |sample| match cutoff {
             Some(cutoff) => sample.wall_time >= cutoff,
             None => true,
         })

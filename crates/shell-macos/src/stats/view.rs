@@ -1078,14 +1078,18 @@ fn render_trend(bounds: NSRect) {
                         &secondary,
                     );
                 }
-                for segment in &g.segments {
-                    if segment.points.len() == 1 {
-                        let point = segment.points[0];
+                // 满窗口时第一段折线从横轴左端的接点画起，曲线不留空隙。
+                let to_point = |point: ChartPoint| {
+                    NSPoint::new(chart.origin.x + point.x, chart.origin.y + point.y)
+                };
+                for (index, segment) in g.segments.iter().enumerate() {
+                    let lead = if index == 0 { g.lead_in } else { None };
+                    if segment.points.len() == 1 && lead.is_none() {
                         fill_circle(
                             ChartPoint {
-                                x: chart.origin.x + point.x,
-                                y: chart.origin.y + point.y,
-                                sample: point.sample,
+                                x: chart.origin.x + segment.points[0].x,
+                                y: chart.origin.y + segment.points[0].y,
+                                sample: segment.points[0].sample,
                             },
                             3.0,
                             &NSColor::systemBlueColor(),
@@ -1093,16 +1097,17 @@ fn render_trend(bounds: NSRect) {
                         continue;
                     }
                     let path = NSBezierPath::bezierPath();
-                    let first = segment.points[0];
-                    path.moveToPoint(NSPoint::new(
-                        chart.origin.x + first.x,
-                        chart.origin.y + first.y,
-                    ));
-                    for point in &segment.points[1..] {
-                        path.lineToPoint(NSPoint::new(
-                            chart.origin.x + point.x,
-                            chart.origin.y + point.y,
-                        ));
+                    match lead {
+                        Some(lead) => path.moveToPoint(to_point(lead)),
+                        None => path.moveToPoint(to_point(segment.points[0])),
+                    }
+                    let rest = if lead.is_some() {
+                        &segment.points[..]
+                    } else {
+                        &segment.points[1..]
+                    };
+                    for point in rest {
+                        path.lineToPoint(to_point(*point));
                     }
                     NSColor::systemBlueColor().setStroke();
                     path.setLineWidth(2.0);
@@ -2018,6 +2023,21 @@ impl StatsContent {
         ));
     }
 
+    /// 不上屏自检用：四个区段的实际 frame 是否与按当前状态算出的期望值完全一致。
+    pub fn sections_match_layout(&self) -> bool {
+        let width = self.scroll.contentView().bounds().size.width;
+        let (row_count, can_expand) = process_layout_counts();
+        section_frames(width, row_count, can_expand)
+            .into_iter()
+            .zip([
+                &self.summary,
+                &self.trend,
+                &self.composition,
+                &self.processes,
+            ])
+            .all(|(expected, view)| view.frame() == expected)
+    }
+
     /// 仅离屏预览整幅出图时使用；生产路径按区段请求重绘。
     #[cfg(debug_assertions)]
     #[allow(dead_code)] // 仅由 stats_selftest 的 LITE_STATS_PREVIEW=1 模式调用。
@@ -2271,7 +2291,6 @@ mod layout_tests {
         };
         let mut state = DashboardState::default();
         state.snapshot = Some(StatsSnapshot {
-            sampled_at: std::time::Instant::now(),
             wall_time: SystemTime::now(),
             kernel_total: kernel.bytes,
             pages_total: web.bytes,
@@ -2395,7 +2414,6 @@ mod layout_tests {
         let mut filtered_empty = DashboardState::default();
         filtered_empty.filter = ProcessFilter::Web;
         filtered_empty.snapshot = Some(StatsSnapshot {
-            sampled_at: std::time::Instant::now(),
             wall_time: SystemTime::now(),
             kernel_total: 42,
             pages_total: 0,
@@ -2433,7 +2451,6 @@ mod layout_tests {
     fn summary_shows_delta_direction_and_previous_snapshot_update_time() {
         let wall_time = UNIX_EPOCH + Duration::from_secs(FIXTURE_EPOCH_FOR_TEST);
         let snapshot = super::super::model::StatsSnapshot {
-            sampled_at: std::time::Instant::now(),
             wall_time,
             kernel_total: 0,
             pages_total: 0,
@@ -2606,7 +2623,6 @@ mod layout_tests {
             );
         }
         aggregate_snapshot(
-            std::time::Instant::now(),
             UNIX_EPOCH + Duration::from_secs(seconds),
             kernel,
             tabs,
@@ -2798,6 +2814,29 @@ mod layout_tests {
     }
 
     #[test]
+    fn hover_target_only_offers_samples_inside_the_selected_range() {
+        let mut state = DashboardState::default();
+        // 5 分钟前有一个很高的样本，最近 20 秒内是正常值。
+        for (seconds, mb) in [(0, 900), (240, 100), (250, 110), (260, 120)] {
+            state.history.push(TrendSample {
+                wall_time: UNIX_EPOCH + Duration::from_secs(seconds),
+                total_bytes: mb * MIB_FOR_TEST,
+            });
+        }
+        let chart = NSSize::new(100.0, 50.0);
+        let at_left_edge = |state: &DashboardState| {
+            hover_target(&state.history, state.trend_range, chart, Some(0.0))
+                .map(|sample| sample.total_bytes)
+        };
+        // 1 分钟档：横轴最左端是窗口内最早的样本，不是 5 分钟前的 900 MB。
+        state.set_trend_range(TrendRange::OneMinute);
+        assert_eq!(at_left_edge(&state), Some(100 * MIB_FOR_TEST));
+        // 切到 5 分钟档：同一位置命中旧样本。
+        state.set_trend_range(TrendRange::FiveMinutes);
+        assert_eq!(at_left_edge(&state), Some(900 * MIB_FOR_TEST));
+    }
+
+    #[test]
     fn source_and_pressure_labels_cover_fallbacks() {
         assert_eq!(
             source_text(super::super::model::MemorySourceSummary::Actual),
@@ -2983,7 +3022,6 @@ pub(crate) mod preview {
     use objc2::AnyThread;
     use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSGraphicsContext, NSImage};
     use objc2_foundation::NSAffineTransform;
-    use std::time::Instant;
 
     const MIB: u64 = 1024 * 1024;
     const FIXTURE_EPOCH: u64 = 1_760_000_000;
@@ -3008,7 +3046,7 @@ pub(crate) mod preview {
         }
     }
 
-    fn fixture_snapshot(seconds: u64, growth_mb: u64, pressure: Option<i32>) -> StatsSnapshot {
+    fn fixture_snapshot(seconds: f64, growth_mb: u64, pressure: Option<i32>) -> StatsSnapshot {
         let shared_title = "这是一个用于验证窄抽屉长中文标题截断与共享标签数量的完整页面标题";
         let processes = vec![
             process(
@@ -3095,8 +3133,7 @@ pub(crate) mod preview {
             .map(|process| process.bytes)
             .sum();
         StatsSnapshot {
-            sampled_at: Instant::now(),
-            wall_time: UNIX_EPOCH + Duration::from_secs(FIXTURE_EPOCH + seconds),
+            wall_time: UNIX_EPOCH + Duration::from_secs_f64(FIXTURE_EPOCH as f64 + seconds),
             kernel_total,
             pages_total,
             processes,
@@ -3111,38 +3148,43 @@ pub(crate) mod preview {
         geometry.segments[0].points.len()
     }
 
-    /// 可见采样满密度：2 秒一点铺满 5 分钟，共 151 点。
+    /// 可见采样满密度：按真实轮询节拍每 2.1 秒一点铺到 308.7 秒，
+    /// 其中最早的 5 点已被 5 分钟上限淘汰，留下 143 点，三个档位都已积满。
     /// 叠加 40 秒周期的起伏，让三个档位的曲线明显不同。
     fn full_state(pressure: Option<i32>) -> DashboardState {
         let mut state = DashboardState::default();
-        for index in 0..=150u64 {
-            let seconds = index * 2;
-            let wave = (seconds as f64 * std::f64::consts::TAU / 40.0).sin() * 12.0;
+        for index in 0..=147u64 {
+            let seconds = index as f64 * 2.1;
+            let wave = (seconds * std::f64::consts::TAU / 40.0).sin() * 12.0;
             state.accept(fixture_snapshot(
                 seconds,
                 (index as f64 + wave).round() as u64,
                 pressure,
             ));
         }
-        assert_eq!(state.history.len(), 151);
-        assert_eq!(points_in_range(&state, TrendRange::OneMinute), 31);
+        assert_eq!(state.history.len(), 143);
+        assert_eq!(points_in_range(&state, TrendRange::OneMinute), 29);
         assert_eq!(
             state.history.summary(state.trend_range).unwrap().baseline,
             Baseline::FullWindow
         );
+        // 窗口内最早样本落在起点之后，预览必须覆盖折线左端的接点。
+        let chart = geometry(&state.history, state.trend_range, 100.0, 50.0).unwrap();
+        assert!(chart.segments[0].points[0].x > 0.0);
+        assert!(chart.lead_in.is_some());
         state
     }
 
     fn single_state() -> DashboardState {
         let mut state = DashboardState::default();
-        state.accept(fixture_snapshot(600, 80, Some(1)));
+        state.accept(fixture_snapshot(600.0, 80, Some(1)));
         state
     }
 
     /// 40 秒断线两侧各留两个点，整段落在默认 1 分钟档内。
     fn gap_state() -> DashboardState {
         let mut state = DashboardState::default();
-        for (seconds, growth) in [(0, 0), (10, 20), (50, 50), (60, 40)] {
+        for (seconds, growth) in [(0.0, 0), (10.0, 20), (50.0, 50), (60.0, 40)] {
             state.accept(fixture_snapshot(seconds, growth, Some(1)));
         }
         assert_eq!(state.history.len(), 4);
@@ -3152,7 +3194,7 @@ pub(crate) mod preview {
     }
 
     fn filter_empty_state() -> DashboardState {
-        let mut snapshot = fixture_snapshot(600, 80, Some(1));
+        let mut snapshot = fixture_snapshot(600.0, 80, Some(1));
         snapshot
             .processes
             .retain(|process| process.category == ProcessCategory::Kernel);
@@ -3198,9 +3240,9 @@ pub(crate) mod preview {
         let mut state = full_state(Some(1));
         state.set_trend_range(range);
         let expected = match range {
-            TrendRange::OneMinute => 31,
-            TrendRange::ThreeMinutes => 91,
-            TrendRange::FiveMinutes => 151,
+            TrendRange::OneMinute => 29,
+            TrendRange::ThreeMinutes => 86,
+            TrendRange::FiveMinutes => 143,
         };
         assert_eq!(points_in_range(&state, range), expected);
         assert_eq!(

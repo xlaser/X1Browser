@@ -4,8 +4,6 @@
 //! 标签页的 WebContent PID，优先读取 phys_footprint，失败时退回 RSS。共享的
 //! WebContent 进程只计一次；读取失败不会用零填充，也不会追加趋势样本。
 
-// chart 的 UNIX_EPOCH 仅由其单元测试使用；examples 以非 test 方式加载本模块。
-#[allow(unused_imports)]
 #[path = "stats/chart.rs"]
 mod chart;
 #[path = "stats/model.rs"]
@@ -199,7 +197,6 @@ fn collect_snapshot() -> Result<StatsSnapshot, CollectError> {
         }
     }
     aggregate_snapshot(
-        Instant::now(),
         SystemTime::now(),
         kernel,
         tabs,
@@ -250,6 +247,9 @@ thread_local! {
     static WINDOW: RefCell<Option<view::StatsContent>> = const { RefCell::new(None) };
     static SCHEDULE: RefCell<SamplingSchedule> = RefCell::new(SamplingSchedule::new());
     static REDRAW_COUNTERS: Cell<RedrawCounters> = Cell::new(RedrawCounters::default());
+    /// 屏幕上最后一次呈现所依据的快照。关闭期间的采样不更新它：下次可见时要和
+    /// 「画面上已有的内容」比较，而不是和最后一次采样比较。
+    static PRESENTED: RefCell<Option<StatsSnapshot>> = const { RefCell::new(None) };
 }
 
 fn count_redraw(update: impl FnOnce(&mut RedrawCounters)) {
@@ -279,6 +279,17 @@ pub fn debug_redraw_sections() -> (u64, u64, u64) {
             counters.composition,
             counters.processes,
         )
+    })
+}
+
+/// 不上屏自检用：四个区段的实际 frame 是否与按当前状态算出的期望值一致。
+#[doc(hidden)]
+#[allow(dead_code)] // 由不上屏自检使用。
+pub fn debug_sections_match_layout() -> bool {
+    WINDOW.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|content| content.sections_match_layout())
     })
 }
 
@@ -362,50 +373,59 @@ pub fn tick() {
         }
         schedule.last_elapsed = Some(elapsed);
         drop(schedule);
-        sample_and_maybe_redraw(visible);
+        sample_and_maybe_redraw(visible, false);
     });
 }
 
-/// 打开抽屉时立即采样并重绘，同时重置统一调度时钟的最近采样点。
+/// 打开抽屉时立即采样并整幅重排重绘，同时重置统一调度时钟的最近采样点。
 pub fn refresh_data() {
     SCHEDULE.with(|schedule| {
         let mut schedule = schedule.borrow_mut();
         let elapsed = schedule.started_at.elapsed();
         schedule.last_elapsed = Some(elapsed);
     });
-    sample_and_maybe_redraw(true);
+    sample_and_maybe_redraw(true, true);
 }
 
-fn sample_and_maybe_redraw(redraw: bool) {
-    // 仅可见采样需要旧快照，用来判断构成与进程区显示的内容是否变了。
-    let previous = redraw
-        .then(|| STATS.with(|slot| slot.borrow().snapshot.clone()))
-        .flatten();
+/// `full` 用于打开抽屉：关闭期间画面停在旧内容上，可能与最后一次采样相差多次
+/// 变化，所以打开时无条件重排并重绘四个区段。
+fn sample_and_maybe_redraw(visible: bool, full: bool) {
     match collect_snapshot() {
         Ok(snapshot) => STATS.with(|slot| slot.borrow_mut().accept(snapshot)),
         Err(_) => STATS.with(|slot| slot.borrow_mut().reject_sample()),
     }
-    if !redraw {
+    if !visible {
         return;
     }
 
-    let (composition_dirty, process_dirty, layout_dirty) = STATS.with(|slot| {
-        let state = slot.borrow();
-        // 采样失败时快照保持不变：只有总览需要显示旧快照提示。
-        let Some(new) = state.snapshot.as_ref() else {
-            return (false, false, false);
-        };
-        let old = previous.as_ref();
-        (
-            view::composition_changed(old, new),
-            view::process_content_changed(old, new, state.filter, state.expanded),
-            view::process_layout_counts_for(old, state.filter, state.expanded)
-                != view::process_layout_counts_for(Some(new), state.filter, state.expanded),
-        )
+    let (composition_dirty, process_dirty) = if full {
+        (true, true)
+    } else {
+        // 以屏幕上已呈现的快照为基准：显示内容没变的区段不必重绘。
+        let presented = PRESENTED.with(|slot| slot.borrow().clone());
+        STATS.with(|slot| {
+            let state = slot.borrow();
+            // 采样失败时快照保持不变：只有总览需要显示旧快照提示。
+            let Some(new) = state.snapshot.as_ref() else {
+                return (false, false);
+            };
+            (
+                view::composition_changed(presented.as_ref(), new),
+                view::process_content_changed(
+                    presented.as_ref(),
+                    new,
+                    state.filter,
+                    state.expanded,
+                ),
+            )
+        })
+    };
+    PRESENTED.with(|slot| {
+        *slot.borrow_mut() = STATS.with(|slot| slot.borrow().snapshot.clone());
     });
-    if layout_dirty {
-        update_layout();
-    }
+    // 每次可见采样都同步一次布局：吸收滚动条出现/消失、抽屉改宽等外部尺寸变化，
+    // 也保证首次打开时按真实行数排版。
+    update_layout();
     WINDOW.with(|slot| {
         if let Some(content) = slot.borrow().as_ref() {
             count_redraw(|counters| {

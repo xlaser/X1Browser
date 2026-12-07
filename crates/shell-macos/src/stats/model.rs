@@ -1,6 +1,6 @@
 use super::chart::{TrendHistory, TrendRange, TrendSample};
 use std::collections::{HashMap, HashSet};
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemorySource {
@@ -31,9 +31,7 @@ pub enum ProcessCategory {
 pub enum ProcessFlavor {
     Browser,
     Gpu,
-    #[allow(dead_code)] // Task 4 的进程采集会构造此变体。
     Network,
-    #[allow(dead_code)] // Task 4 的进程采集会构造此变体。
     Model,
     Web,
 }
@@ -41,10 +39,8 @@ pub enum ProcessFlavor {
 #[derive(Clone, Debug)]
 pub struct ProcessMetric {
     pub pid: i32,
-    #[allow(dead_code)] // Task 4/5 的界面会展示此字段。
     pub display_name: String,
     pub category: ProcessCategory,
-    #[allow(dead_code)] // Task 4/5 的界面会按进程类型展示。
     pub flavor: ProcessFlavor,
     pub bytes: u64,
     pub related_tabs: Vec<String>,
@@ -53,13 +49,10 @@ pub struct ProcessMetric {
 
 #[derive(Clone, Debug)]
 pub struct StatsSnapshot {
-    #[allow(dead_code)] // Task 4 的采样调度会读取此时间戳。
-    pub sampled_at: Instant,
     pub wall_time: SystemTime,
     pub kernel_total: u64,
     pub pages_total: u64,
     pub processes: Vec<ProcessMetric>,
-    #[allow(dead_code)] // Task 4/5 的界面会展示内存压力。
     pub pressure: Option<i32>,
     pub memory_source: MemorySourceSummary,
 }
@@ -96,7 +89,6 @@ pub enum ProcessFilter {
 }
 
 pub fn aggregate_snapshot(
-    sampled_at: Instant,
     wall_time: SystemTime,
     kernel: Vec<KernelProcess>,
     tabs: Vec<RawTab>,
@@ -175,7 +167,6 @@ pub fn aggregate_snapshot(
         MemorySourceSummary::Mixed
     };
     Ok(StatsSnapshot {
-        sampled_at,
         wall_time,
         kernel_total,
         pages_total,
@@ -203,11 +194,8 @@ pub struct DashboardState {
     pub snapshot: Option<StatsSnapshot>,
     pub history: TrendHistory,
     pub trend_range: TrendRange,
-    #[allow(dead_code)] // Task 4/5 的筛选交互会读写此字段。
     pub filter: ProcessFilter,
-    #[allow(dead_code)] // Task 4/5 的展开交互会读写此字段。
     pub expanded: bool,
-    #[allow(dead_code)] // Task 5 的趋势图悬停会读写此字段。
     pub hover_x: Option<f64>,
     pub stale: bool,
 }
@@ -262,7 +250,7 @@ impl DashboardState {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::time::{Instant, SystemTime};
+    use std::time::SystemTime;
 
     fn reading(mb: u64) -> MemoryReading {
         MemoryReading {
@@ -292,15 +280,7 @@ mod tests {
             },
         ];
         let readings = HashMap::from([(10, reading(80)), (20, reading(30))]);
-        let s = aggregate_snapshot(
-            Instant::now(),
-            SystemTime::now(),
-            kernel,
-            tabs,
-            &readings,
-            Some(1),
-        )
-        .unwrap();
+        let s = aggregate_snapshot(SystemTime::now(), kernel, tabs, &readings, Some(1)).unwrap();
         assert_eq!(s.kernel_total, 80 * 1024 * 1024);
         assert_eq!(s.pages_total, 30 * 1024 * 1024);
         assert_eq!(s.total_bytes(), 110 * 1024 * 1024);
@@ -320,15 +300,8 @@ mod tests {
             pid: Some(20),
         }];
         let readings = HashMap::from([(10, reading(80))]);
-        let error = aggregate_snapshot(
-            Instant::now(),
-            SystemTime::now(),
-            kernel,
-            tabs,
-            &readings,
-            None,
-        )
-        .unwrap_err();
+        let error =
+            aggregate_snapshot(SystemTime::now(), kernel, tabs, &readings, None).unwrap_err();
         assert_eq!(error, CollectError::MissingReading(20));
     }
 
@@ -345,15 +318,7 @@ mod tests {
                 source: MemorySource::Rss,
             },
         )]);
-        let s = aggregate_snapshot(
-            Instant::now(),
-            SystemTime::now(),
-            kernel,
-            vec![],
-            &readings,
-            None,
-        )
-        .unwrap();
+        let s = aggregate_snapshot(SystemTime::now(), kernel, vec![], &readings, None).unwrap();
         assert_eq!(s.memory_source, MemorySourceSummary::Rss);
     }
 
@@ -364,15 +329,8 @@ mod tests {
             flavor: ProcessFlavor::Browser,
         }];
         let readings = HashMap::from([(10, reading(80))]);
-        let snapshot = aggregate_snapshot(
-            Instant::now(),
-            SystemTime::now(),
-            kernel,
-            vec![],
-            &readings,
-            Some(1),
-        )
-        .unwrap();
+        let snapshot =
+            aggregate_snapshot(SystemTime::now(), kernel, vec![], &readings, Some(1)).unwrap();
         let expected_total = snapshot.total_bytes();
         let mut state = DashboardState::default();
         state.accept(snapshot);
@@ -403,15 +361,8 @@ mod tests {
                 source: MemorySource::PhysFootprint,
             },
         )]);
-        let snapshot = aggregate_snapshot(
-            Instant::now(),
-            SystemTime::now(),
-            kernel,
-            vec![],
-            &readings,
-            Some(1),
-        )
-        .unwrap();
+        let snapshot =
+            aggregate_snapshot(SystemTime::now(), kernel, vec![], &readings, Some(1)).unwrap();
         state.accept(snapshot);
         assert_eq!(state.filter, ProcessFilter::Web);
         assert!(state.expanded);
@@ -442,15 +393,8 @@ mod tests {
             flavor: ProcessFlavor::Browser,
         }];
         let readings = HashMap::from([(10, reading(80))]);
-        let snapshot = aggregate_snapshot(
-            Instant::now(),
-            SystemTime::now(),
-            kernel,
-            vec![],
-            &readings,
-            Some(1),
-        )
-        .unwrap();
+        let snapshot =
+            aggregate_snapshot(SystemTime::now(), kernel, vec![], &readings, Some(1)).unwrap();
         state.accept(snapshot);
         assert_eq!(
             state.trend_range,
@@ -475,15 +419,7 @@ mod tests {
             pid: Some(20),
         }];
         let readings = HashMap::from([(10, reading(100)), (11, reading(20)), (20, reading(300))]);
-        let s = aggregate_snapshot(
-            Instant::now(),
-            SystemTime::now(),
-            kernel,
-            tabs,
-            &readings,
-            None,
-        )
-        .unwrap();
+        let s = aggregate_snapshot(SystemTime::now(), kernel, tabs, &readings, None).unwrap();
         let all = visible_processes(&s, ProcessFilter::All);
         assert_eq!(
             all.iter().map(|p| p.pid).collect::<Vec<_>>(),

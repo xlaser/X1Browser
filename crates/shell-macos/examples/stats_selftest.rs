@@ -151,8 +151,15 @@ fn main() {
             std::process::exit(1);
         }
 
+        // 真实启动路径：用户不会在启动十秒内打开状态抽屉，首次打开前后台已有样本。
+        // 此前内容视图是按「没有快照」排的版，打开时必须按真实行数重排。
+        let sampled_while_hidden = wait_until(&sh, 15.0, || stats::debug_counters().0 >= 1);
+        assert!(sampled_while_hidden, "关闭状态下十秒内必须完成首次后台采样");
+        println!("打开前后台采样: 样本数 {}", stats::debug_counters().0);
+
         let files_before = file_fingerprint(&root);
         let (before_samples, before_redraws) = stats::debug_counters();
+        let sections_closed = stats::debug_redraw_sections();
         sh.stats_drawer.setHidden(false);
         stats::refresh_data();
         let (open_samples, open_redraws) = stats::debug_counters();
@@ -163,6 +170,21 @@ fn main() {
         );
         assert_eq!(open_redraws, before_redraws + 1, "打开必须重绘一次");
         let sections_at_open = stats::debug_redraw_sections();
+        assert!(
+            stats::debug_sections_match_layout(),
+            "首次打开后各区段必须按最新快照排版"
+        );
+        // 打开是整幅重绘：关闭期间画面可能落后于最后一次采样。
+        assert_eq!(
+            sections_at_open.1,
+            sections_closed.1 + 1,
+            "打开必须重绘构成区"
+        );
+        assert_eq!(
+            sections_at_open.2,
+            sections_closed.2 + 1,
+            "打开必须重绘进程区"
+        );
         println!(
             "打开立即采样: 样本 {} -> {}，重绘 {} -> {}",
             before_samples, open_samples, before_redraws, open_redraws
@@ -271,6 +293,21 @@ fn main() {
             "进程读取不完整：重开不等待下一个 2 秒周期"
         );
         assert_eq!(reopened_redraws, after_redraws + 1, "重开必须重绘一次");
+        assert!(
+            stats::debug_sections_match_layout(),
+            "重开后各区段必须按最新快照排版"
+        );
+        let sections_at_reopen = stats::debug_redraw_sections();
+        assert_eq!(
+            sections_at_reopen.1,
+            hidden_sections.1 + 1,
+            "重开必须重绘构成区"
+        );
+        assert_eq!(
+            sections_at_reopen.2,
+            hidden_sections.2 + 1,
+            "重开必须重绘进程区"
+        );
         println!(
             "重开立即采样: 样本 {} -> {}，重绘 {} -> {}",
             after_samples, reopened_samples, after_redraws, reopened_redraws

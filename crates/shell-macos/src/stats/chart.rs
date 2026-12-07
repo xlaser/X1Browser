@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TrendRange {
@@ -59,6 +59,9 @@ pub struct ChartGeometry {
     pub start: SystemTime,
     pub end: SystemTime,
     pub segments: Vec<ChartSegment>,
+    /// 满窗口时折线在横轴左端（窗口起点）处的接点；只用于绘制，
+    /// 不参与刻度、摘要和悬停。
+    pub lead_in: Option<ChartPoint>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +81,8 @@ pub struct TrendSummary {
 #[derive(Default, Debug)]
 pub struct TrendHistory {
     samples: VecDeque<TrendSample>,
+    /// 已被 5 分钟上限淘汰的最后一个样本：用来判断窗口起点之前是否已有记录。
+    last_evicted: Option<TrendSample>,
 }
 
 impl TrendHistory {
@@ -88,10 +93,16 @@ impl TrendHistory {
             .is_some_and(|last| sample.wall_time < last.wall_time)
         {
             self.samples.clear();
+            self.last_evicted = None;
         }
         self.samples.push_back(sample);
         if let Some(cutoff) = sample.wall_time.checked_sub(MAX_HISTORY) {
-            while self.samples.front().is_some_and(|s| s.wall_time < cutoff) {
+            while self
+                .samples
+                .front()
+                .is_some_and(|front| front.wall_time < cutoff)
+            {
+                self.last_evicted = self.samples.front().copied();
                 self.samples.pop_front();
             }
         }
@@ -118,6 +129,40 @@ impl TrendHistory {
         })
     }
 
+    /// 窗口起点处或之前的最后一个样本；历史里找不到时退到淘汰记录。
+    fn anchored_at(&self, cutoff: SystemTime) -> Option<TrendSample> {
+        self.samples
+            .iter()
+            .rev()
+            .find(|sample| sample.wall_time <= cutoff)
+            .copied()
+            .or(self.last_evicted)
+    }
+
+    /// 当前档位的窗口是否被连续记录覆盖：起点处或之前已有样本，且它与窗口内
+    /// 最早样本的间隔不超过断线阈值。
+    ///
+    /// 不能看「窗口内首末跨度是否达到档位时长」：实际节拍是 2.1 秒而不是 2 秒，
+    /// 窗口内最早样本总落在起点之后，跨度永远差一点。
+    fn covers_window(&self, range: TrendRange) -> bool {
+        let Some(last) = self.samples.back() else {
+            return false;
+        };
+        let Some(cutoff) = last.wall_time.checked_sub(range.duration()) else {
+            return false;
+        };
+        let Some(anchor) = self.anchored_at(cutoff) else {
+            return false;
+        };
+        let Some(first) = self.samples_for(range).next() else {
+            return false;
+        };
+        first
+            .wall_time
+            .duration_since(anchor.wall_time)
+            .is_ok_and(|gap| gap <= GAP)
+    }
+
     pub fn summary(&self, range: TrendRange) -> Option<TrendSummary> {
         if self.is_empty() {
             return None;
@@ -128,15 +173,11 @@ impl TrendHistory {
             .samples_for(range)
             .map(|sample| sample.total_bytes)
             .max()?;
-        let span = last
-            .wall_time
-            .duration_since(first.wall_time)
-            .unwrap_or(Duration::ZERO);
         Some(TrendSummary {
             current_bytes: last.total_bytes,
             peak_bytes: peak,
             delta_bytes: last.total_bytes as i128 - first.total_bytes as i128,
-            baseline: if span >= range.duration() {
+            baseline: if self.covers_window(range) {
                 Baseline::FullWindow
             } else {
                 Baseline::RecordStart
@@ -204,11 +245,8 @@ pub fn geometry(
 ) -> Option<ChartGeometry> {
     let first = *history.samples_for(range).next()?;
     let last = *history.samples.back()?;
-    let span = last
-        .wall_time
-        .duration_since(first.wall_time)
-        .unwrap_or(Duration::ZERO);
-    let start = if span >= range.duration() {
+    let covered = history.covers_window(range);
+    let start = if covered {
         last.wall_time
             .checked_sub(range.duration())
             .unwrap_or(first.wall_time)
@@ -264,11 +302,38 @@ pub fn geometry(
             .push(ChartPoint { x, y, sample });
         previous = Some(sample);
     }
+    // 满窗口时折线从横轴左端接出：窗口起点之前的样本与窗口内最早样本线性插值。
+    // 起点之前的值超出刻度范围时不接，免得窗口外的数值漏进图里。
+    let lead_in = match (covered, segments.first().and_then(|s| s.points.first())) {
+        (true, Some(first)) if first.x > 0.0 => history
+            .anchored_at(start)
+            .filter(|anchor| anchor.wall_time < start)
+            .and_then(|anchor| {
+                let to_first = first
+                    .sample
+                    .wall_time
+                    .duration_since(anchor.wall_time)
+                    .ok()?;
+                let to_start = start.duration_since(anchor.wall_time).ok()?;
+                let bytes = anchor.total_bytes as f64
+                    + (first.sample.total_bytes as f64 - anchor.total_bytes as f64)
+                        * (to_start.as_secs_f64() / to_first.as_secs_f64());
+                (bytes >= scale.min_bytes as f64 && bytes <= scale.max_bytes as f64).then(|| {
+                    ChartPoint {
+                        x: 0.0,
+                        y: height - (bytes - scale.min_bytes as f64) / y_range * height,
+                        sample: anchor,
+                    }
+                })
+            }),
+        _ => None,
+    };
     Some(ChartGeometry {
         scale,
         start,
         end: last.wall_time,
         segments,
+        lead_in,
     })
 }
 
@@ -301,6 +366,7 @@ pub fn bar_fraction(bytes: u64, max_bytes: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
 
     fn at(seconds: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(seconds)
@@ -397,7 +463,9 @@ mod tests {
             .iter()
             .flat_map(|s| &s.points)
             .all(|p| p.sample.total_bytes != 500 * 1024 * 1024));
+        // 窗口外的 500 MB 样本不得泄漏进纵轴刻度。
         assert!(g.scale.max_bytes >= 130 * 1024 * 1024);
+        assert!(g.scale.max_bytes < 500 * 1024 * 1024);
     }
 
     #[test]
@@ -512,5 +580,135 @@ mod tests {
         assert_eq!(g.segments[0].points[0].x, 0.0);
         assert_eq!(g.segments[0].points[1].x, 10.0);
         assert_eq!(g.segments[1].points[0].x, 100.0);
+    }
+
+    /// 按真实节拍生成采样时刻：轮询每 0.3 秒一次，距上次采样满 `interval` 秒才采。
+    /// 实际间隔因此是 interval 向上取到 0.3 秒的倍数（2 秒 → 2.1 秒）。
+    fn sampled_times(interval: f64, seconds: f64) -> Vec<f64> {
+        let mut times = Vec::new();
+        let mut last: Option<f64> = None;
+        for tick in 0..=(seconds / 0.3) as usize {
+            let t = tick as f64 * 0.3;
+            if last.is_none_or(|last| t - last >= interval) {
+                times.push(t);
+                last = Some(t);
+            }
+        }
+        times
+    }
+
+    fn sample_at(t: f64, mb: u64) -> TrendSample {
+        TrendSample {
+            wall_time: UNIX_EPOCH + Duration::from_secs_f64(t),
+            total_bytes: mb * 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn full_window_holds_at_the_real_polling_cadence() {
+        // 可见节拍是 2.1 秒而不是理想的 2.0 秒：窗口内最早样本落在起点之后 1.2 秒，
+        // 窗口内跨度永远差一点不到 60 秒。满窗口取决于起点之前是否已有记录。
+        let times = sampled_times(2.0, 310.0);
+        assert!((times[1] - times[0] - 2.1).abs() < 1e-9);
+        let mut h = TrendHistory::default();
+        for (index, &t) in times.iter().enumerate() {
+            h.push(sample_at(t, 100 + index as u64));
+        }
+        for range in TrendRange::ALL {
+            let summary = h.summary(range).unwrap();
+            assert_eq!(summary.baseline, Baseline::FullWindow, "{range:?}");
+            let g = geometry(&h, range, 100.0, 50.0).unwrap();
+            assert_eq!(
+                g.end.duration_since(g.start).unwrap(),
+                range.duration(),
+                "{range:?} 的横轴应从满窗口起点开始"
+            );
+            // 窗口内最早样本落在起点之后，折线要从横轴左端的接点画起。
+            assert!(g.segments[0].points[0].x > 0.0, "{range:?}");
+            let lead = g
+                .lead_in
+                .unwrap_or_else(|| panic!("{range:?} 缺少左端接点"));
+            assert_eq!(lead.x, 0.0);
+            assert!((0.0..=50.0).contains(&lead.y), "{range:?}");
+            // 接点只是插值，不是样本：悬停与摘要都看不到它。
+            assert!(g
+                .segments
+                .iter()
+                .flat_map(|s| &s.points)
+                .all(|p| p.sample != lead.sample));
+        }
+        // 5 分钟档的窗口起点之前已没有样本可对照，依据的是淘汰记录。
+        assert!(h.samples().next().unwrap().wall_time > at(0));
+    }
+
+    #[test]
+    fn lead_in_is_skipped_when_the_earlier_sample_leaves_the_scale() {
+        // 窗口起点之前 0.1 秒处有一个远高于窗口内任何值的样本：不能接进图里。
+        let mut h = TrendHistory::default();
+        for (t, mb) in [(199.9, 500), (201.0, 100), (230.0, 110), (260.0, 120)] {
+            h.push(sample_at(t, mb));
+        }
+        let summary = h.summary(TrendRange::OneMinute).unwrap();
+        assert_eq!(summary.baseline, Baseline::FullWindow);
+        assert_eq!(summary.peak_bytes, 120 * 1024 * 1024);
+        let g = geometry(&h, TrendRange::OneMinute, 100.0, 50.0).unwrap();
+        assert!(g.segments[0].points[0].x > 0.0);
+        assert!(g.lead_in.is_none());
+        // 记录不足时没有接点。
+        let mut short = TrendHistory::default();
+        short.push(sample(0, 100));
+        short.push(sample(10, 110));
+        assert!(geometry(&short, TrendRange::OneMinute, 100.0, 50.0)
+            .unwrap()
+            .lead_in
+            .is_none());
+    }
+
+    #[test]
+    fn gap_longer_than_the_line_break_leaves_record_start() {
+        // 采样中断 4 分钟后恢复：窗口里只有恢复后的样本，不能当作满窗口。
+        let mut h = TrendHistory::default();
+        for (t, mb) in [(0.0, 100), (10.0, 110), (250.0, 120), (260.0, 130)] {
+            h.push(sample_at(t, mb));
+        }
+        let summary = h.summary(TrendRange::OneMinute).unwrap();
+        assert_eq!(summary.baseline, Baseline::RecordStart);
+        assert_eq!(summary.delta_bytes, 10 * 1024 * 1024);
+        let g = geometry(&h, TrendRange::OneMinute, 100.0, 50.0).unwrap();
+        assert_eq!(g.start, UNIX_EPOCH + Duration::from_secs(250));
+    }
+
+    #[test]
+    fn backward_clock_forgets_evicted_history() {
+        let mut h = TrendHistory::default();
+        for t in 0..=310u64 {
+            h.push(sample(t, 100));
+        }
+        assert_eq!(
+            h.summary(TrendRange::FiveMinutes).unwrap().baseline,
+            Baseline::FullWindow
+        );
+        // 时钟回拨：历史清空，淘汰记录一并作废，不能据此认定窗口已满。
+        h.push(sample(5, 90));
+        h.push(sample(6, 95));
+        assert_eq!(
+            h.summary(TrendRange::OneMinute).unwrap().baseline,
+            Baseline::RecordStart
+        );
+    }
+
+    #[test]
+    fn mixed_hidden_and_visible_cadence_still_covers_the_window() {
+        // 关闭期间每 10.2 秒一个样本，打开后每 2.1 秒一个。
+        let mut h = TrendHistory::default();
+        for t in sampled_times(10.0, 310.0) {
+            h.push(sample_at(t, 100));
+        }
+        for t in sampled_times(2.0, 40.0) {
+            h.push(sample_at(310.0 + t, 110));
+        }
+        for range in TrendRange::ALL {
+            assert_eq!(h.summary(range).unwrap().baseline, Baseline::FullWindow);
+        }
     }
 }

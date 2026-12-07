@@ -13,6 +13,8 @@ mod model;
 #[path = "stats/view.rs"]
 mod view;
 
+pub use chart::TrendRange;
+
 use crate::shell::with_shell;
 use model::{
     aggregate_snapshot, CollectError, DashboardState, KernelProcess, MemoryReading, MemorySource,
@@ -273,6 +275,15 @@ pub fn update_layout() {
     WINDOW.with(|slot| {
         if let Some(content) = slot.borrow().as_ref() {
             content.relayout();
+        }
+    });
+}
+
+pub(super) fn set_trend_range(range: TrendRange) {
+    STATS.with(|slot| slot.borrow_mut().set_trend_range(range));
+    WINDOW.with(|slot| {
+        if let Some(content) = slot.borrow().as_ref() {
+            content.redraw_summary_and_trend();
         }
     });
 }

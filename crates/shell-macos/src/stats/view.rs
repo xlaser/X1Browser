@@ -16,6 +16,8 @@ use objc2_app_kit::{
     NSTrackingAreaOptions, NSView,
 };
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
+use std::ops::RangeInclusive;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy)]
@@ -101,7 +103,7 @@ const PROCESS_ROWS_TOP: f64 = SECTION_CONTENT_TOP;
 const PROCESS_ROW_H: f64 = 28.0;
 const PROCESS_EXPAND_H: f64 = 24.0;
 const PROCESS_BAR_H: f64 = 4.0;
-const PROCESS_FILTER_WIDTH: f64 = 150.0;
+const PROCESS_FILTER_PITCH: f64 = 50.0;
 const PROCESS_FOOTER_BASELINE_GAP: f64 = 16.0;
 const PROCESS_FOOTER_TEXT: &str = "口径：实际内存优先，RSS 兜底估算；共享 PID 只计一次";
 
@@ -131,6 +133,125 @@ fn section_title_geometry(width: f64) -> TitleGeometry {
         left: content.left,
         right: content.right,
         baseline: TITLE_BASELINE,
+    }
+}
+
+// 标题栏右侧的文字控件（时间分段卡、进程筛选）共用字号与纵向命中范围。
+const HEADER_CONTROL_FONT_SIZE: f64 = 10.0;
+const HEADER_CONTROL_TOP: f64 = 6.0;
+const HEADER_CONTROL_HEIGHT: f64 = 24.0;
+const HEADER_CONTROL_HIT_Y: RangeInclusive<f64> =
+    HEADER_CONTROL_TOP..=HEADER_CONTROL_TOP + HEADER_CONTROL_HEIGHT;
+const TREND_RANGE_GAP: f64 = 24.0;
+
+/// 标题栏文字控件在两种字重下的较大宽度：选中加粗后标签不位移。
+unsafe fn widest_text_width(text: &str) -> f64 {
+    let regular = NSFont::systemFontOfSize(HEADER_CONTROL_FONT_SIZE);
+    let bold = NSFont::boldSystemFontOfSize(HEADER_CONTROL_FONT_SIZE);
+    text_size(text, &regular)
+        .width
+        .max(text_size(text, &bold).width)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TrendRangeSegment {
+    range: TrendRange,
+    /// 紧贴标签文字的格子；末项右缘即内容右缘。
+    cell: NSRect,
+}
+
+fn trend_range_label(range: TrendRange) -> &'static str {
+    match range {
+        TrendRange::OneMinute => "1 分钟",
+        TrendRange::ThreeMinutes => "3 分钟",
+        TrendRange::FiveMinutes => "5 分钟",
+    }
+}
+
+fn trend_range_label_widths() -> &'static [f64; 3] {
+    // 字体度量进程内不变；缓存后鼠标命中检测不重复测量。
+    static WIDTHS: OnceLock<[f64; 3]> = OnceLock::new();
+    WIDTHS.get_or_init(|| {
+        let mut widths = [0.0; 3];
+        for (slot, range) in widths.iter_mut().zip(TrendRange::ALL) {
+            *slot = unsafe { widest_text_width(trend_range_label(range)) };
+        }
+        widths
+    })
+}
+
+fn trend_range_segments(width: f64) -> [TrendRangeSegment; 3] {
+    let [first, second, third] = *trend_range_label_widths();
+    // 从右向左排开，末项文字贴齐内容右缘。
+    let third_x = content_grid(width).right - third;
+    let second_x = third_x - TREND_RANGE_GAP - second;
+    let first_x = second_x - TREND_RANGE_GAP - first;
+    let cell = |range: TrendRange, x: f64, label_width: f64| TrendRangeSegment {
+        range,
+        cell: NSRect::new(
+            NSPoint::new(x, HEADER_CONTROL_TOP),
+            NSSize::new(label_width, HEADER_CONTROL_HEIGHT),
+        ),
+    };
+    [
+        cell(TrendRange::OneMinute, first_x, first),
+        cell(TrendRange::ThreeMinutes, second_x, second),
+        cell(TrendRange::FiveMinutes, third_x, third),
+    ]
+}
+
+/// 间隔两侧各归相邻标签，外缘延伸到内容右缘，整条分段卡没有点击死角。
+fn trend_range_hit(point: (f64, f64), width: f64) -> Option<TrendRange> {
+    let (x, y) = point;
+    let segments = trend_range_segments(width);
+    let center = |segment: TrendRangeSegment| segment.cell.origin.x + segment.cell.size.width / 2.0;
+    let distance = |segment: TrendRangeSegment| (x - center(segment)).abs();
+    let first_left = segments[0].cell.origin.x - TREND_RANGE_GAP / 2.0;
+    if !HEADER_CONTROL_HIT_Y.contains(&y) || x < first_left || x > content_grid(width).right {
+        return None;
+    }
+    segments
+        .into_iter()
+        .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
+        .map(|segment| segment.range)
+}
+
+/// 进程筛选三个标签共用几何：末项「网页」贴齐内容右缘，向左按固定中心距排开。
+struct ProcessFilterGeometry {
+    centers: [f64; 3],
+    hit_left: f64,
+}
+
+fn process_filter_label(filter: ProcessFilter) -> &'static str {
+    match filter {
+        ProcessFilter::All => "全部",
+        ProcessFilter::Kernel => "内核",
+        ProcessFilter::Web => "网页",
+    }
+}
+
+fn process_filter_geometry(width: f64) -> ProcessFilterGeometry {
+    static LABEL_WIDTH: OnceLock<f64> = OnceLock::new();
+    let label_width = *LABEL_WIDTH.get_or_init(|| unsafe {
+        [
+            ProcessFilter::All,
+            ProcessFilter::Kernel,
+            ProcessFilter::Web,
+        ]
+        .map(|filter| widest_text_width(process_filter_label(filter)))
+        .into_iter()
+        .max_by(f64::total_cmp)
+        .unwrap()
+    });
+    let last_center = content_grid(width).right - label_width / 2.0;
+    let centers = [
+        last_center - 2.0 * PROCESS_FILTER_PITCH,
+        last_center - PROCESS_FILTER_PITCH,
+        last_center,
+    ];
+    ProcessFilterGeometry {
+        centers,
+        hit_left: centers[0] - PROCESS_FILTER_PITCH / 2.0,
     }
 }
 
@@ -461,10 +582,38 @@ fn pressure_text(pressure: Option<i32>) -> &'static str {
     }
 }
 
-fn delta_label(baseline: Baseline) -> &'static str {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PressureStyle {
+    Normal,
+    Warning,
+    Critical,
+    Unavailable,
+}
+
+fn pressure_style(pressure: Option<i32>) -> PressureStyle {
+    match pressure {
+        Some(1) => PressureStyle::Normal,
+        Some(2) => PressureStyle::Warning,
+        Some(4) => PressureStyle::Critical,
+        _ => PressureStyle::Unavailable,
+    }
+}
+
+fn pressure_color(style: PressureStyle) -> Retained<NSColor> {
+    unsafe {
+        match style {
+            PressureStyle::Normal => NSColor::systemGreenColor(),
+            PressureStyle::Warning => NSColor::systemOrangeColor(),
+            PressureStyle::Critical => NSColor::systemRedColor(),
+            PressureStyle::Unavailable => gray(0.46),
+        }
+    }
+}
+
+fn delta_label(range: TrendRange, baseline: Baseline) -> String {
     match baseline {
-        Baseline::RecordStart => "较记录开始",
-        Baseline::FullWindow => "近 1 分钟净变化",
+        Baseline::RecordStart => "较记录开始".into(),
+        Baseline::FullWindow => format!("近 {} 分钟净变化", range.duration().as_secs() / 60),
     }
 }
 
@@ -683,7 +832,7 @@ unsafe fn render_background(bounds: NSRect) {
     ));
 }
 
-fn summary_delta_text(summary: Option<TrendSummary>) -> String {
+fn summary_delta_text(range: TrendRange, summary: Option<TrendSummary>) -> String {
     summary
         .map(|summary| {
             let arrow = if summary.delta_bytes > 0 {
@@ -695,7 +844,7 @@ fn summary_delta_text(summary: Option<TrendSummary>) -> String {
             };
             format!(
                 "{}  {} {}",
-                delta_label(summary.baseline),
+                delta_label(range, summary.baseline),
                 arrow,
                 fmt_delta(summary.delta_bytes)
             )
@@ -772,10 +921,11 @@ fn render_summary(bounds: NSRect) {
                 );
             }
             let total = fmt_bytes(snapshot.total_bytes());
-            let summary = state.history.summary(TrendRange::OneMinute);
-            let delta = summary_delta_text(summary);
+            let summary = state.history.summary(state.trend_range);
+            let delta = summary_delta_text(state.trend_range, summary);
             let source = source_text(snapshot.memory_source);
             let pressure = format!("系统压力  {}", pressure_text(snapshot.pressure));
+            let pressure_color = pressure_color(pressure_style(snapshot.pressure));
             if mode.is_wide() {
                 draw_baseline(
                     &total,
@@ -807,7 +957,7 @@ fn render_summary(bounds: NSRect) {
                     SUMMARY_SECONDARY_BASELINE,
                     11.0,
                     false,
-                    &secondary,
+                    &pressure_color,
                 );
             } else {
                 draw_baseline(
@@ -840,17 +990,17 @@ fn render_summary(bounds: NSRect) {
                     SUMMARY_NARROW_META_BASELINE,
                     10.0,
                     false,
-                    &secondary,
+                    &pressure_color,
                 );
             }
         });
     }
 }
 
-fn delta_short_label(baseline: Baseline) -> &'static str {
+fn delta_short_label(range: TrendRange, baseline: Baseline) -> String {
     match baseline {
-        Baseline::RecordStart => "较记录开始",
-        Baseline::FullWindow => "1 分钟净变化",
+        Baseline::RecordStart => "较记录开始".into(),
+        Baseline::FullWindow => format!("{} 分钟净变化", range.duration().as_secs() / 60),
     }
 }
 
@@ -866,30 +1016,45 @@ fn render_trend(bounds: NSRect) {
             let title = section_title_geometry(width);
             let dark = gray(0.12);
             let secondary = gray(0.46);
-            let chart_geometry = geometry(&state.history, TrendRange::OneMinute, chart.size.width, chart.size.height);
+            let chart_geometry = geometry(
+                &state.history,
+                state.trend_range,
+                chart.size.width,
+                chart.size.height,
+            );
             let full_window = state
                 .history
-                .summary(TrendRange::OneMinute)
+                .summary(state.trend_range)
                 .is_some_and(|s| s.baseline == Baseline::FullWindow);
-            let range_text = if let Some(g) = chart_geometry.as_ref() {
-                if full_window {
-                    "最近 1 分钟".to_string()
-                } else {
-                    let span = g.end.duration_since(g.start).unwrap_or(Duration::ZERO);
-                    format!("已记录 {} 秒", span.as_secs())
-                }
-            } else {
-                "暂无记录".to_string()
-            };
             draw_baseline("内存趋势", title.left, title.baseline, 12.0, true, &dark);
-            draw_baseline_right(
-                &range_text,
-                title.right,
-                title.baseline,
-                10.0,
-                false,
-                &secondary,
-            );
+            for segment in trend_range_segments(width) {
+                let selected = segment.range == state.trend_range;
+                let color = if selected {
+                    NSColor::systemBlueColor()
+                } else {
+                    gray(0.46)
+                };
+                let font = if selected {
+                    NSFont::boldSystemFontOfSize(HEADER_CONTROL_FONT_SIZE)
+                } else {
+                    NSFont::systemFontOfSize(HEADER_CONTROL_FONT_SIZE)
+                };
+                draw_baseline_center_with_font(
+                    trend_range_label(segment.range),
+                    segment.cell.origin.x + segment.cell.size.width / 2.0,
+                    title.baseline,
+                    &font,
+                    &color,
+                );
+                if selected {
+                    // 下划线与标签文字等宽，不越过内容右缘。
+                    color.setFill();
+                    NSBezierPath::fillRect(NSRect::new(
+                        NSPoint::new(segment.cell.origin.x, title.baseline + 4.0),
+                        NSSize::new(segment.cell.size.width, 1.0),
+                    ));
+                }
+            }
             if let Some(g) = chart_geometry.as_ref() {
                 let use_gb = g.scale.max_bytes >= 1 << 30;
                 let tick_font = NSFont::systemFontOfSize(9.0);
@@ -955,11 +1120,23 @@ fn render_trend(bounds: NSRect) {
                 }
 
                 let (left, middle, right) = if full_window {
-                    (
-                        "1 分钟前".to_string(),
-                        "30 秒前".to_string(),
-                        "现在".to_string(),
-                    )
+                    match state.trend_range {
+                        TrendRange::OneMinute => (
+                            "1 分钟前".to_string(),
+                            "30 秒前".to_string(),
+                            "现在".to_string(),
+                        ),
+                        TrendRange::ThreeMinutes => (
+                            "3 分钟前".to_string(),
+                            "1 分 30 秒前".to_string(),
+                            "现在".to_string(),
+                        ),
+                        TrendRange::FiveMinutes => (
+                            "5 分钟前".to_string(),
+                            "2 分 30 秒前".to_string(),
+                            "现在".to_string(),
+                        ),
+                    }
                 } else {
                     let span = g.end.duration_since(g.start).unwrap_or(Duration::ZERO);
                     let middle_time = g.start + Duration::from_secs_f64(span.as_secs_f64() / 2.0);
@@ -1021,7 +1198,10 @@ fn render_trend(bounds: NSRect) {
                 }
             } else {
                 draw_text_rect_baseline(
-                    "积累样本后显示 10 分钟趋势",
+                    &format!(
+                        "积累样本后显示 {} 分钟趋势",
+                        state.trend_range.duration().as_secs() / 60
+                    ),
                     chart.origin.x,
                     SECTION_CONTENT_TOP + 48.0,
                     chart.size.width,
@@ -1031,25 +1211,22 @@ fn render_trend(bounds: NSRect) {
                 );
             }
 
-            if let Some(summary) = state.history.summary(TrendRange::OneMinute) {
-                render_trend_stats(bounds, mode, summary);
+            if let Some(summary) = state.history.summary(state.trend_range) {
+                render_trend_stats(bounds, mode, state.trend_range, summary);
             }
         });
     }
 }
 
-fn render_trend_stats(bounds: NSRect, mode: LayoutMode, summary: TrendSummary) {
+fn render_trend_stats(bounds: NSRect, mode: LayoutMode, range: TrendRange, summary: TrendSummary) {
     unsafe {
         let width = bounds.size.width;
-        let labels = [
-            "当前",
-            "峰值",
-            if mode.is_wide() {
-                delta_label(summary.baseline)
-            } else {
-                delta_short_label(summary.baseline)
-            },
-        ];
+        let delta_caption = if mode.is_wide() {
+            delta_label(range, summary.baseline)
+        } else {
+            delta_short_label(range, summary.baseline)
+        };
+        let labels = ["当前", "峰值", delta_caption.as_str()];
         let values = [
             fmt_bytes(summary.current_bytes),
             fmt_bytes(summary.peak_bytes),
@@ -1204,9 +1381,11 @@ pub fn process_hit(
     can_expand: bool,
 ) -> ProcessHit {
     let (x, y) = point;
-    let filter_x = content_grid(width).right - PROCESS_FILTER_WIDTH;
-    if (8.0..30.0).contains(&y) && x >= filter_x && x <= filter_x + PROCESS_FILTER_WIDTH {
-        let index = ((x - filter_x) / 50.0).floor().clamp(0.0, 2.0) as usize;
+    let filter = process_filter_geometry(width);
+    if HEADER_CONTROL_HIT_Y.contains(&y) && x >= filter.hit_left && x <= content_grid(width).right {
+        let index = ((x - filter.hit_left) / PROCESS_FILTER_PITCH)
+            .floor()
+            .clamp(0.0, 2.0) as usize;
         return ProcessHit::Filter(
             [
                 ProcessFilter::All,
@@ -1278,19 +1457,18 @@ fn process_color(flavor: ProcessFlavor) -> Retained<NSColor> {
 
 fn draw_process_filters(width: f64, current: ProcessFilter) {
     unsafe {
-        let content = content_grid(width);
-        let left = content.right - PROCESS_FILTER_WIDTH;
+        let geometry = process_filter_geometry(width);
         let items = [
-            ("全部", ProcessFilter::All),
-            ("内核", ProcessFilter::Kernel),
-            ("网页", ProcessFilter::Web),
+            ProcessFilter::All,
+            ProcessFilter::Kernel,
+            ProcessFilter::Web,
         ];
-        for (index, (label, filter)) in items.into_iter().enumerate() {
+        for (index, filter) in items.into_iter().enumerate() {
             let selected = current == filter;
             let font = if selected {
-                NSFont::boldSystemFontOfSize(10.0)
+                NSFont::boldSystemFontOfSize(HEADER_CONTROL_FONT_SIZE)
             } else {
-                NSFont::systemFontOfSize(10.0)
+                NSFont::systemFontOfSize(HEADER_CONTROL_FONT_SIZE)
             };
             let color = if selected {
                 NSColor::systemBlueColor()
@@ -1298,8 +1476,8 @@ fn draw_process_filters(width: f64, current: ProcessFilter) {
                 gray(0.46)
             };
             draw_baseline_center_with_font(
-                label,
-                left + index as f64 * 50.0 + 25.0,
+                process_filter_label(filter),
+                geometry.centers[index],
                 TITLE_BASELINE,
                 &font,
                 &color,
@@ -1307,7 +1485,7 @@ fn draw_process_filters(width: f64, current: ProcessFilter) {
             if index < 2 {
                 draw_baseline_center(
                     "/",
-                    left + (index + 1) as f64 * 50.0,
+                    geometry.centers[index] + PROCESS_FILTER_PITCH / 2.0,
                     TITLE_BASELINE,
                     9.0,
                     &gray(0.72),
@@ -1576,21 +1754,31 @@ define_class! {
 
         #[unsafe(method(mouseDown:))]
         unsafe fn mouse_down(&self, event: &NSEvent) {
-            if self.ivars().kind != SectionKind::Processes {
-                return;
-            }
             let point = self.convertPoint_fromView(event.locationInWindow(), None);
-            let (row_count, can_expand) = process_layout_counts();
-            self.setToolTip(None);
-            match process_hit(
-                (point.x, point.y),
-                self.bounds().size.width,
-                row_count,
-                can_expand,
-            ) {
-                ProcessHit::Filter(filter) => super::set_filter(filter),
-                ProcessHit::ToggleExpanded => super::toggle_process_expansion(),
-                ProcessHit::Row(_) | ProcessHit::None => {}
+            match self.ivars().kind {
+                SectionKind::Trend => {
+                    if let Some(range) = trend_range_hit(
+                        (point.x, point.y),
+                        self.bounds().size.width,
+                    ) {
+                        super::set_trend_range(range);
+                    }
+                }
+                SectionKind::Processes => {
+                    let (row_count, can_expand) = process_layout_counts();
+                    self.setToolTip(None);
+                    match process_hit(
+                        (point.x, point.y),
+                        self.bounds().size.width,
+                        row_count,
+                        can_expand,
+                    ) {
+                        ProcessHit::Filter(filter) => super::set_filter(filter),
+                        ProcessHit::ToggleExpanded => super::toggle_process_expansion(),
+                        ProcessHit::Row(_) | ProcessHit::None => {}
+                    }
+                }
+                SectionKind::Summary | SectionKind::Composition => {}
             }
         }
     }
@@ -1697,6 +1885,11 @@ impl StatsContent {
         self.processes.setNeedsDisplay(true);
     }
 
+    pub fn redraw_summary_and_trend(&self) {
+        self.summary.setNeedsDisplay(true);
+        self.trend.setNeedsDisplay(true);
+    }
+
     pub fn redraw_trend(&self) {
         self.trend.setNeedsDisplay(true);
     }
@@ -1739,18 +1932,40 @@ mod layout_tests {
     #[test]
     fn process_hit_matches_filter_rows_and_expander() {
         let width = 440.0;
-        let filter_x = width - PAGE_INSET - PROCESS_FILTER_WIDTH;
+        let filter = process_filter_geometry(width);
+        let content = content_grid(width);
+        // 标签中心距恒定；末项贴齐内容右缘，右缘本身仍属于「网页」。
         assert_eq!(
-            process_hit((filter_x + 25.0, 20.0), width, 3, true),
+            filter.centers[1] - filter.centers[0],
+            filter.centers[2] - filter.centers[1]
+        );
+        for (index, center) in filter.centers.into_iter().enumerate() {
+            assert_eq!(
+                process_hit((center, 20.0), width, 3, true),
+                ProcessHit::Filter(
+                    [
+                        ProcessFilter::All,
+                        ProcessFilter::Kernel,
+                        ProcessFilter::Web,
+                    ][index]
+                )
+            );
+        }
+        assert_eq!(
+            process_hit((content.right, 20.0), width, 3, true),
+            ProcessHit::Filter(ProcessFilter::Web)
+        );
+        assert_eq!(
+            process_hit((filter.hit_left, 20.0), width, 3, true),
             ProcessHit::Filter(ProcessFilter::All)
         );
         assert_eq!(
-            process_hit((filter_x + 75.0, 20.0), width, 3, true),
-            ProcessHit::Filter(ProcessFilter::Kernel)
+            process_hit((filter.hit_left - 0.5, 20.0), width, 3, true),
+            ProcessHit::None
         );
         assert_eq!(
-            process_hit((filter_x + 125.0, 20.0), width, 3, true),
-            ProcessHit::Filter(ProcessFilter::Web)
+            process_hit((content.right, HEADER_CONTROL_TOP - 0.5), width, 3, true),
+            ProcessHit::None
         );
         assert_eq!(
             process_hit((30.0, PROCESS_ROWS_TOP + 14.0), width, 3, true),
@@ -1843,7 +2058,13 @@ mod layout_tests {
         let single = geometry(&history(&[(10, 100)]), TrendRange::OneMinute, 100.0, 50.0).unwrap();
         assert!(emphasized_trend_endpoint(&single).is_none());
 
-        let multi = geometry(&history(&[(0, 100), (10, 110), (20, 125)]), TrendRange::OneMinute, 100.0, 50.0).unwrap();
+        let multi = geometry(
+            &history(&[(0, 100), (10, 110), (20, 125)]),
+            TrendRange::OneMinute,
+            100.0,
+            50.0,
+        )
+        .unwrap();
         let endpoint = emphasized_trend_endpoint(&multi).expect("多点曲线必须强调末点");
         assert_eq!(
             endpoint.sample.wall_time,
@@ -2087,12 +2308,15 @@ mod layout_tests {
             (0, "较记录开始  → 0.0 MB"),
         ] {
             assert_eq!(
-                summary_delta_text(Some(TrendSummary {
-                    current_bytes: 0,
-                    peak_bytes: 0,
-                    delta_bytes: delta,
-                    baseline: Baseline::RecordStart,
-                })),
+                summary_delta_text(
+                    TrendRange::OneMinute,
+                    Some(TrendSummary {
+                        current_bytes: 0,
+                        peak_bytes: 0,
+                        delta_bytes: delta,
+                        baseline: Baseline::RecordStart,
+                    })
+                ),
                 expected
             );
         }
@@ -2125,6 +2349,70 @@ mod layout_tests {
             )[0],
             "512 MB"
         );
+    }
+
+    #[test]
+    fn range_segments_fit_and_hit_at_263_points() {
+        let width = 263.0;
+        let title = section_title_geometry(width);
+        let segments = trend_range_segments(width);
+        // 标题「内存趋势」宽 48pt；首项连同左侧半个间隔的命中区不得碰到它。
+        assert!(segments[0].cell.origin.x - TREND_RANGE_GAP / 2.0 > title.left + 48.0);
+        // 末项文字贴齐内容右缘；相邻标签间隔恒定。
+        let last = segments[2].cell;
+        assert_eq!(last.origin.x + last.size.width, title.right);
+        for pair in segments.windows(2) {
+            let gap = pair[1].cell.origin.x - (pair[0].cell.origin.x + pair[0].cell.size.width);
+            assert!((gap - TREND_RANGE_GAP).abs() < 0.01);
+        }
+        for (index, segment) in segments.iter().enumerate() {
+            let cell = segment.cell;
+            for x in [cell.origin.x, cell.origin.x + cell.size.width] {
+                assert_eq!(
+                    trend_range_hit((x, 18.0), width),
+                    Some(TrendRange::ALL[index])
+                );
+            }
+        }
+        // 内容右缘仍属于末项；标题与命中区左侧、上下都不命中。
+        assert_eq!(
+            trend_range_hit((title.right, 18.0), width),
+            Some(TrendRange::FiveMinutes)
+        );
+        assert_eq!(trend_range_hit((title.left, 18.0), width), None);
+        assert_eq!(
+            trend_range_hit(
+                (
+                    segments[0].cell.origin.x - TREND_RANGE_GAP / 2.0 - 0.5,
+                    18.0
+                ),
+                width
+            ),
+            None
+        );
+        assert_eq!(
+            trend_range_hit((title.right, HEADER_CONTROL_TOP - 0.5), width),
+            None
+        );
+        assert_eq!(
+            trend_range_hit(
+                (
+                    title.right,
+                    HEADER_CONTROL_TOP + HEADER_CONTROL_HEIGHT + 0.5
+                ),
+                width
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn pressure_styles_cover_all_states() {
+        assert_eq!(pressure_style(Some(1)), PressureStyle::Normal);
+        assert_eq!(pressure_style(Some(2)), PressureStyle::Warning);
+        assert_eq!(pressure_style(Some(4)), PressureStyle::Critical);
+        assert_eq!(pressure_style(Some(3)), PressureStyle::Unavailable);
+        assert_eq!(pressure_style(None), PressureStyle::Unavailable);
     }
 
     #[test]
@@ -2435,16 +2723,29 @@ pub(crate) mod preview {
         }
     }
 
+    fn points_in_range(state: &DashboardState, range: TrendRange) -> usize {
+        let geometry = geometry(&state.history, range, 100.0, 50.0).unwrap();
+        assert_eq!(geometry.segments.len(), 1);
+        geometry.segments[0].points.len()
+    }
+
+    /// 可见采样满密度：2 秒一点铺满 5 分钟，共 151 点。
+    /// 叠加 40 秒周期的起伏，让三个档位的曲线明显不同。
     fn full_state(pressure: Option<i32>) -> DashboardState {
         let mut state = DashboardState::default();
-        for index in 0..=20u64 {
-            state.accept(fixture_snapshot(index * 30, index * 4, pressure));
+        for index in 0..=150u64 {
+            let seconds = index * 2;
+            let wave = (seconds as f64 * std::f64::consts::TAU / 40.0).sin() * 12.0;
+            state.accept(fixture_snapshot(
+                seconds,
+                (index as f64 + wave).round() as u64,
+                pressure,
+            ));
         }
-        let geometry = geometry(&state.history, TrendRange::OneMinute, 100.0, 50.0).unwrap();
-        assert_eq!(geometry.segments.len(), 1);
-        assert_eq!(geometry.segments[0].points.len(), 21);
+        assert_eq!(state.history.len(), 151);
+        assert_eq!(points_in_range(&state, TrendRange::OneMinute), 31);
         assert_eq!(
-            state.history.summary(TrendRange::OneMinute).unwrap().baseline,
+            state.history.summary(state.trend_range).unwrap().baseline,
             Baseline::FullWindow
         );
         state
@@ -2456,12 +2757,15 @@ pub(crate) mod preview {
         state
     }
 
+    /// 40 秒断线两侧各留两个点，整段落在默认 1 分钟档内。
     fn gap_state() -> DashboardState {
         let mut state = DashboardState::default();
-        for (seconds, growth) in [(0, 0), (10, 20), (100, 50)] {
+        for (seconds, growth) in [(0, 0), (10, 20), (50, 50), (60, 40)] {
             state.accept(fixture_snapshot(seconds, growth, Some(1)));
         }
-        assert!(state.history.len() == 3);
+        assert_eq!(state.history.len(), 4);
+        let geometry = geometry(&state.history, state.trend_range, 100.0, 50.0).unwrap();
+        assert_eq!(geometry.segments.len(), 2);
         state
     }
 
@@ -2496,9 +2800,31 @@ pub(crate) mod preview {
         let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 205.0));
         let chart = trend_chart_rect(bounds);
         let hover_x = chart.size.width * 0.58;
-        let chart_geometry = geometry(&state.history, TrendRange::OneMinute, chart.size.width, chart.size.height).unwrap();
+        let chart_geometry = geometry(
+            &state.history,
+            state.trend_range,
+            chart.size.width,
+            chart.size.height,
+        )
+        .unwrap();
         assert!(nearest(&chart_geometry, hover_x).is_some());
         state.set_hover_x(Some(hover_x));
+        state
+    }
+
+    fn ranged_state(range: TrendRange) -> DashboardState {
+        let mut state = full_state(Some(1));
+        state.set_trend_range(range);
+        let expected = match range {
+            TrendRange::OneMinute => 31,
+            TrendRange::ThreeMinutes => 91,
+            TrendRange::FiveMinutes => 151,
+        };
+        assert_eq!(points_in_range(&state, range), expected);
+        assert_eq!(
+            state.history.summary(range).unwrap().baseline,
+            Baseline::FullWindow
+        );
         state
     }
 
@@ -2641,6 +2967,9 @@ pub(crate) mod preview {
                 ("single", single_state()),
                 ("gap", gap_state()),
                 ("stale", stale_state()),
+                ("range-1", ranged_state(TrendRange::OneMinute)),
+                ("range-3", ranged_state(TrendRange::ThreeMinutes)),
+                ("range-5", ranged_state(TrendRange::FiveMinutes)),
                 ("pressure-warning", full_state(Some(2))),
                 ("pressure-critical", full_state(Some(4))),
                 ("pressure-unavailable", full_state(None)),

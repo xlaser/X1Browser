@@ -1,4 +1,4 @@
-use super::chart::{TrendHistory, TrendSample};
+use super::chart::{TrendHistory, TrendRange, TrendSample};
 use std::collections::{HashMap, HashSet};
 use std::time::{Instant, SystemTime};
 
@@ -202,6 +202,7 @@ pub fn visible_processes(snapshot: &StatsSnapshot, filter: ProcessFilter) -> Vec
 pub struct DashboardState {
     pub snapshot: Option<StatsSnapshot>,
     pub history: TrendHistory,
+    pub trend_range: TrendRange,
     #[allow(dead_code)] // Task 4/5 的筛选交互会读写此字段。
     pub filter: ProcessFilter,
     #[allow(dead_code)] // Task 4/5 的展开交互会读写此字段。
@@ -216,6 +217,7 @@ impl Default for DashboardState {
         Self {
             snapshot: None,
             history: TrendHistory::default(),
+            trend_range: TrendRange::OneMinute,
             filter: ProcessFilter::All,
             expanded: false,
             hover_x: None,
@@ -225,6 +227,10 @@ impl Default for DashboardState {
 }
 
 impl DashboardState {
+    pub fn set_trend_range(&mut self, range: TrendRange) {
+        self.trend_range = range;
+    }
+
     pub fn set_filter(&mut self, filter: ProcessFilter) {
         self.filter = filter;
         self.expanded = false;
@@ -421,6 +427,35 @@ mod tests {
         state.set_filter(ProcessFilter::Web);
         assert_eq!(state.filter, ProcessFilter::Web);
         assert!(!state.expanded);
+    }
+
+    #[test]
+    fn trend_range_defaults_to_one_minute_and_survives_accept() {
+        let mut state = DashboardState::default();
+        assert_eq!(
+            state.trend_range,
+            super::super::chart::TrendRange::OneMinute
+        );
+        state.set_trend_range(super::super::chart::TrendRange::FiveMinutes);
+        let kernel = vec![KernelProcess {
+            pid: 10,
+            flavor: ProcessFlavor::Browser,
+        }];
+        let readings = HashMap::from([(10, reading(80))]);
+        let snapshot = aggregate_snapshot(
+            Instant::now(),
+            SystemTime::now(),
+            kernel,
+            vec![],
+            &readings,
+            Some(1),
+        )
+        .unwrap();
+        state.accept(snapshot);
+        assert_eq!(
+            state.trend_range,
+            super::super::chart::TrendRange::FiveMinutes
+        );
     }
 
     #[test]

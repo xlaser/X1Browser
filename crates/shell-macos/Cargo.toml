@@ -16,7 +16,7 @@ block2 = "0.6"
 libc = "0.2"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
-    "NSString", "NSBundle", "NSObject", "NSValue", "NSTimer", "NSNotification", "NSCharacterSet",
+    "NSString", "NSObjCRuntime", "NSBundle", "NSObject", "NSValue", "NSTimer", "NSNotification", "NSCharacterSet",
     "NSDictionary", "NSSet", "NSAttributedString", "NSURL", "NSError", "NSDate", "NSArray",
     "NSURLRequest", "NSURLResponse", "NSData", "NSAutoreleasePool", "NSProgress",
     "NSURLSession", "NSHTTPCookie", "NSPropertyList", "block2",

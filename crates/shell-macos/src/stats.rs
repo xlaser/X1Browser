@@ -416,6 +416,7 @@ fn sample_and_maybe_redraw(visible: bool, full: bool) {
                     new,
                     state.filter,
                     state.expanded,
+                    state.sort,
                 ),
             )
         })

@@ -4,7 +4,7 @@ use super::chart::{
 };
 use super::model::{
     visible_processes, DashboardState, MemorySource, MemorySourceSummary, ProcessFilter,
-    ProcessFlavor, ProcessMetric, StatsSnapshot,
+    ProcessFlavor, ProcessMetric, ProcessSort, StatsSnapshot,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
@@ -1349,8 +1349,9 @@ fn process_display(
     snapshot: &StatsSnapshot,
     filter: ProcessFilter,
     shown: usize,
+    sort: ProcessSort,
 ) -> ProcessDisplay {
-    let rows = visible_processes(snapshot, filter);
+    let rows = visible_processes(snapshot, filter, sort);
     let max_bytes = rows.first().map(|row| row.bytes).unwrap_or(0);
     ProcessDisplay {
         rows: rows
@@ -1380,13 +1381,16 @@ pub fn process_content_changed(
     new: &StatsSnapshot,
     filter: ProcessFilter,
     expanded: bool,
+    sort: ProcessSort,
 ) -> bool {
     let shown = if expanded {
         usize::MAX
     } else {
         PROCESS_COLLAPSED_ROWS
     };
-    old.is_none_or(|old| process_display(old, filter, shown) != process_display(new, filter, shown))
+    old.is_none_or(|old| {
+        process_display(old, filter, shown, sort) != process_display(new, filter, shown, sort)
+    })
 }
 
 /// 进程区高度只取决于显示行数和能否展开；没有快照时按空状态排版。
@@ -1398,7 +1402,8 @@ pub fn process_layout_counts_for(
     let Some(snapshot) = snapshot else {
         return (0, false);
     };
-    let total = visible_processes(snapshot, filter).len();
+    // 行数与排序方式无关。
+    let total = visible_processes(snapshot, filter, ProcessSort::BY_MEMORY).len();
     let visible = if expanded {
         total
     } else {
@@ -1573,7 +1578,7 @@ fn process_tooltip(process: &ProcessMetric) -> String {
 
 fn process_tooltip_at(state: &DashboardState, point: (f64, f64), width: f64) -> Option<String> {
     let snapshot = state.snapshot.as_ref()?;
-    let rows = visible_processes(snapshot, state.filter);
+    let rows = visible_processes(snapshot, state.filter, state.sort);
     let row_count = if state.expanded {
         rows.len()
     } else {
@@ -1693,7 +1698,7 @@ fn render_processes(bounds: NSRect) {
                 render_process_footer(width, 0, false);
                 return;
             };
-            let rows = visible_processes(snapshot, state.filter);
+            let rows = visible_processes(snapshot, state.filter, state.sort);
             let total = rows.len();
             let max_bytes = rows.first().map(|row| row.bytes).unwrap_or(0);
             let shown: Vec<_> = if state.expanded {
@@ -2431,7 +2436,8 @@ mod layout_tests {
         });
         assert!(visible_processes(
             filtered_empty.snapshot.as_ref().unwrap(),
-            ProcessFilter::Web
+            ProcessFilter::Web,
+            ProcessSort::BY_MEMORY
         )
         .is_empty());
         assert_state_text_fits(filtered_empty);
@@ -2639,7 +2645,13 @@ mod layout_tests {
         let both = |new: &StatsSnapshot| {
             (
                 composition_changed(Some(&first), new),
-                process_content_changed(Some(&first), new, ProcessFilter::All, false),
+                process_content_changed(
+                    Some(&first),
+                    new,
+                    ProcessFilter::All,
+                    false,
+                    ProcessSort::BY_MEMORY,
+                ),
             )
         };
 
@@ -2677,7 +2689,8 @@ mod layout_tests {
             Some(&first),
             &bar_only,
             ProcessFilter::All,
-            false
+            false,
+            ProcessSort::BY_MEMORY
         ));
         // 只增加关联标签：总量不变，共享数变了。
         assert_eq!(
@@ -2694,13 +2707,15 @@ mod layout_tests {
             Some(&first),
             &kernel_grew,
             ProcessFilter::Web,
-            false
+            false,
+            ProcessSort::BY_MEMORY
         ));
         assert!(process_content_changed(
             Some(&first),
             &kernel_grew,
             ProcessFilter::Kernel,
-            false
+            false,
+            ProcessSort::BY_MEMORY
         ));
         // 首次采样没有旧快照可比，必须重绘。
         assert!(composition_changed(None, &first));
@@ -2708,7 +2723,8 @@ mod layout_tests {
             None,
             &first,
             ProcessFilter::All,
-            false
+            false,
+            ProcessSort::BY_MEMORY
         ));
 
         // 折叠时第四行不显示：它变了不重绘，展开后才重绘；行数变化则都重绘。
@@ -2729,19 +2745,22 @@ mod layout_tests {
             Some(&four),
             &fourth_grew,
             ProcessFilter::Web,
-            false
+            false,
+            ProcessSort::BY_MEMORY
         ));
         assert!(process_content_changed(
             Some(&four),
             &fourth_grew,
             ProcessFilter::Web,
-            true
+            true,
+            ProcessSort::BY_MEMORY
         ));
         assert!(process_content_changed(
             Some(&four),
             &rows(None),
             ProcessFilter::Web,
-            false
+            false,
+            ProcessSort::BY_MEMORY
         ));
     }
 
@@ -3203,7 +3222,12 @@ pub(crate) mod preview {
         let mut state = DashboardState::default();
         state.filter = ProcessFilter::Web;
         state.accept(snapshot);
-        assert!(visible_processes(state.snapshot.as_ref().unwrap(), ProcessFilter::Web).is_empty());
+        assert!(visible_processes(
+            state.snapshot.as_ref().unwrap(),
+            ProcessFilter::Web,
+            ProcessSort::BY_MEMORY
+        )
+        .is_empty());
         state
     }
 
@@ -3213,7 +3237,12 @@ pub(crate) mod preview {
         state.toggle_expanded();
         assert!(state.expanded);
         assert_eq!(
-            visible_processes(state.snapshot.as_ref().unwrap(), ProcessFilter::Web).len(),
+            visible_processes(
+                state.snapshot.as_ref().unwrap(),
+                ProcessFilter::Web,
+                ProcessSort::BY_MEMORY
+            )
+            .len(),
             4
         );
         state

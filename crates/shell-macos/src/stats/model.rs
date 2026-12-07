@@ -1,4 +1,6 @@
 use super::chart::{TrendHistory, TrendRange, TrendSample};
+use core::cmp::Ordering;
+use objc2_foundation::{NSComparisonResult, NSString};
 use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
@@ -86,6 +88,61 @@ pub enum ProcessFilter {
     All,
     Kernel,
     Web,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessSortKey {
+    Memory,
+    Name,
+}
+
+impl ProcessSortKey {
+    #[allow(dead_code)] // 标题行内的排序控件按这个顺序排布两项。
+    pub const ALL: [ProcessSortKey; 2] = [ProcessSortKey::Memory, ProcessSortKey::Name];
+}
+
+/// 进程列表的排序方式。只驻留内存，重启回到按内存降序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessSort {
+    pub key: ProcessSortKey,
+    pub descending: bool,
+}
+
+impl Default for ProcessSort {
+    fn default() -> Self {
+        Self::BY_MEMORY
+    }
+}
+
+#[allow(dead_code)] // 点击语义由标题行内的排序控件使用，下一步接入。
+impl ProcessSort {
+    pub const BY_MEMORY: Self = Self {
+        key: ProcessSortKey::Memory,
+        descending: true,
+    };
+    pub const BY_NAME: Self = Self {
+        key: ProcessSortKey::Name,
+        descending: false,
+    };
+
+    pub fn default_for(key: ProcessSortKey) -> Self {
+        match key {
+            ProcessSortKey::Memory => Self::BY_MEMORY,
+            ProcessSortKey::Name => Self::BY_NAME,
+        }
+    }
+
+    /// 点击排序项：未激活时切过去并用该项的默认方向，已激活时翻转方向。
+    pub fn clicked(self, key: ProcessSortKey) -> Self {
+        if self.key == key {
+            Self {
+                key,
+                descending: !self.descending,
+            }
+        } else {
+            Self::default_for(key)
+        }
+    }
 }
 
 pub fn aggregate_snapshot(
@@ -176,7 +233,22 @@ pub fn aggregate_snapshot(
     })
 }
 
-pub fn visible_processes(snapshot: &StatsSnapshot, filter: ProcessFilter) -> Vec<&ProcessMetric> {
+/// 与系统名称排序一致：忽略大小写、数字按数值、中文按拼音。
+fn compare_names(left: &str, right: &str) -> Ordering {
+    let left = NSString::from_str(left);
+    let right = NSString::from_str(right);
+    match left.localizedStandardCompare(&right) {
+        NSComparisonResult::Ascending => Ordering::Less,
+        NSComparisonResult::Same => Ordering::Equal,
+        NSComparisonResult::Descending => Ordering::Greater,
+    }
+}
+
+pub fn visible_processes(
+    snapshot: &StatsSnapshot,
+    filter: ProcessFilter,
+    sort: ProcessSort,
+) -> Vec<&ProcessMetric> {
     let mut rows: Vec<_> = snapshot
         .processes
         .iter()
@@ -186,7 +258,19 @@ pub fn visible_processes(snapshot: &StatsSnapshot, filter: ProcessFilter) -> Vec
             ProcessFilter::Web => p.category == ProcessCategory::Web,
         })
         .collect();
-    rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.pid.cmp(&b.pid)));
+    rows.sort_by(|a, b| {
+        let ordering = match sort.key {
+            ProcessSortKey::Memory => a.bytes.cmp(&b.bytes),
+            ProcessSortKey::Name => compare_names(&a.display_name, &b.display_name),
+        };
+        let ordering = if sort.descending {
+            ordering.reverse()
+        } else {
+            ordering
+        };
+        // 名称或内存相同时按 PID 升序，保证顺序确定。
+        ordering.then_with(|| a.pid.cmp(&b.pid))
+    });
     rows
 }
 
@@ -195,6 +279,7 @@ pub struct DashboardState {
     pub history: TrendHistory,
     pub trend_range: TrendRange,
     pub filter: ProcessFilter,
+    pub sort: ProcessSort,
     pub expanded: bool,
     pub hover_x: Option<f64>,
     pub stale: bool,
@@ -207,6 +292,7 @@ impl Default for DashboardState {
             history: TrendHistory::default(),
             trend_range: TrendRange::OneMinute,
             filter: ProcessFilter::All,
+            sort: ProcessSort::default(),
             expanded: false,
             hover_x: None,
             stale: false,
@@ -222,6 +308,11 @@ impl DashboardState {
     pub fn set_filter(&mut self, filter: ProcessFilter) {
         self.filter = filter;
         self.expanded = false;
+    }
+
+    #[allow(dead_code)] // 由排序控件的点击动作调用。
+    pub fn set_sort(&mut self, sort: ProcessSort) {
+        self.sort = sort;
     }
 
     pub fn toggle_expanded(&mut self) {
@@ -420,14 +511,135 @@ mod tests {
         }];
         let readings = HashMap::from([(10, reading(100)), (11, reading(20)), (20, reading(300))]);
         let s = aggregate_snapshot(SystemTime::now(), kernel, tabs, &readings, None).unwrap();
-        let all = visible_processes(&s, ProcessFilter::All);
+        let all = visible_processes(&s, ProcessFilter::All, ProcessSort::BY_MEMORY);
         assert_eq!(
             all.iter().map(|p| p.pid).collect::<Vec<_>>(),
             vec![20, 10, 11]
         );
-        assert!(visible_processes(&s, ProcessFilter::Kernel)
+        assert!(
+            visible_processes(&s, ProcessFilter::Kernel, ProcessSort::BY_MEMORY)
+                .iter()
+                .all(|p| p.category == ProcessCategory::Kernel)
+        );
+        assert_eq!(
+            visible_processes(&s, ProcessFilter::Web, ProcessSort::BY_MEMORY).len(),
+            1
+        );
+    }
+
+    /// 测试快照：本体之外再给若干网页进程，每项是 (PID, 名称, MB)。
+    fn sorted_snapshot_for_test(web: &[(i32, &str, u64)]) -> StatsSnapshot {
+        let kernel = vec![KernelProcess {
+            pid: 10,
+            flavor: ProcessFlavor::Browser,
+        }];
+        let tabs = web
             .iter()
-            .all(|p| p.category == ProcessCategory::Kernel));
-        assert_eq!(visible_processes(&s, ProcessFilter::Web).len(), 1);
+            .map(|(pid, title, _)| RawTab {
+                title: (*title).to_string(),
+                pid: Some(*pid),
+            })
+            .collect();
+        let mut readings = HashMap::from([(10, reading(70))]);
+        for (pid, _, mb) in web {
+            readings.insert(*pid, reading(*mb));
+        }
+        aggregate_snapshot(SystemTime::now(), kernel, tabs, &readings, Some(1)).unwrap()
+    }
+
+    fn names_of(snapshot: &StatsSnapshot, sort: ProcessSort) -> Vec<&str> {
+        visible_processes(snapshot, ProcessFilter::All, sort)
+            .into_iter()
+            .map(|process| process.display_name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn processes_sort_by_memory_and_name_in_both_directions() {
+        let snapshot = sorted_snapshot_for_test(&[
+            (21, "标签 10", 30),
+            (22, "标签 2", 50),
+            (23, "alpha", 50),
+            (24, "Beta", 10),
+            (25, "same", 20),
+            (26, "same", 20),
+        ]);
+        let position =
+            |names: &[&str], name: &str| names.iter().position(|found| *found == name).unwrap();
+        // 内存相同（50、20 各一对）时按 PID 升序，保证顺序确定。
+        assert_eq!(
+            names_of(&snapshot, ProcessSort::BY_MEMORY),
+            [
+                "X1Browser（本体）",
+                "标签 2",
+                "alpha",
+                "标签 10",
+                "same",
+                "same",
+                "Beta"
+            ]
+        );
+        assert_eq!(
+            names_of(
+                &snapshot,
+                ProcessSort::BY_MEMORY.clicked(ProcessSortKey::Memory)
+            ),
+            [
+                "Beta",
+                "same",
+                "same",
+                "标签 10",
+                "标签 2",
+                "alpha",
+                "X1Browser（本体）"
+            ]
+        );
+        // 系统名称排序：忽略大小写、数字按数值。中英文的先后跟随系统区域设置，
+        // 所以只断言同组内的相对顺序。
+        let name_asc = names_of(&snapshot, ProcessSort::BY_NAME);
+        assert!(
+            position(&name_asc, "标签 2") < position(&name_asc, "标签 10"),
+            "{name_asc:?}"
+        );
+        assert!(
+            position(&name_asc, "alpha") < position(&name_asc, "Beta"),
+            "{name_asc:?}"
+        );
+        let name_desc = names_of(
+            &snapshot,
+            ProcessSort::BY_NAME.clicked(ProcessSortKey::Name),
+        );
+        assert!(
+            position(&name_desc, "标签 10") < position(&name_desc, "标签 2"),
+            "{name_desc:?}"
+        );
+        assert!(
+            position(&name_desc, "Beta") < position(&name_desc, "alpha"),
+            "{name_desc:?}"
+        );
+    }
+
+    #[test]
+    fn clicking_a_sort_key_picks_its_default_direction_then_flips() {
+        let start = ProcessSort::BY_MEMORY;
+        assert_eq!(start, ProcessSort::default());
+        // 点未激活的「名称」：切过去并用名称的默认方向（升序）。
+        let by_name = start.clicked(ProcessSortKey::Name);
+        assert_eq!(by_name, ProcessSort::BY_NAME);
+        // 再点已激活的「名称」：翻转。
+        assert_eq!(
+            by_name.clicked(ProcessSortKey::Name),
+            ProcessSort {
+                key: ProcessSortKey::Name,
+                descending: true
+            }
+        );
+        // 点未激活的「内存」：切过去并用内存的默认方向（降序），不受上一次方向影响。
+        assert_eq!(
+            by_name
+                .clicked(ProcessSortKey::Name)
+                .clicked(ProcessSortKey::Memory),
+            ProcessSort::BY_MEMORY
+        );
     }
 }

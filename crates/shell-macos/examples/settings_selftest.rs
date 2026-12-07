@@ -10,6 +10,8 @@ mod adblock;
 mod drawer;
 #[path = "../src/bookmarks_panel.rs"]
 mod bookmarks_panel;
+#[path = "../src/bookmark_bar.rs"]
+mod bookmark_bar;
 #[path = "../src/cookies.rs"]
 mod cookies;
 #[path = "../src/delegates.rs"]
@@ -24,6 +26,8 @@ mod history_panel;
 mod hover;
 #[path = "../src/settings.rs"]
 mod settings;
+#[path = "../src/site_list_editor.rs"]
+mod site_list_editor;
 #[path = "../src/favicon.rs"]
 mod favicon;
 #[path = "../src/shell.rs"]
@@ -34,10 +38,39 @@ mod stats;
 mod tabbar;
 
 use objc2::rc::Retained;
-use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplicationActivationPolicy, NSView};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplicationActivationPolicy, NSBackingStoreType, NSStandardKeyBindingResponding, NSTextField, NSView,
+    NSWindow, NSWindowStyleMask,
+};
+use objc2_foundation::{NSPoint, NSRect, NSRange, NSSize};
 
+/// 让主线程跑一小会儿 run loop（滚动的通知与动画才会走完）
+fn spin(secs: f64) {
+    unsafe {
+        let rl: Retained<objc2::runtime::AnyObject> =
+            objc2::msg_send![objc2::class!(NSRunLoop), currentRunLoop];
+        let date = objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(secs);
+        let _: () = objc2::msg_send![&*rl, runUntilDate: &*date];
+    }
+}
+/// 把视图离屏渲染成 PNG（人工核对用）
+fn write_png(view: &NSView, path: &str) {
+    unsafe {
+        let Some(rep) = view.bitmapImageRepForCachingDisplayInRect(view.bounds()) else {
+            return;
+        };
+        view.cacheDisplayInRect_toBitmapImageRep(view.bounds(), &rep);
+        let props: Retained<objc2_foundation::NSDictionary<_, _>> = objc2_foundation::NSDictionary::new();
+        if let Some(png) = rep.representationUsingType_properties(
+            objc2_app_kit::NSBitmapImageFileType::PNG,
+            &props,
+        ) {
+            let _ = png.writeToFile_atomically(&objc2_foundation::NSString::from_str(path), true);
+            println!("预览图: {path}");
+        }
+    }
+}
 fn main() {
     objc2::rc::autoreleasepool(|_| {
         let mtm = MainThreadMarker::new().unwrap();
@@ -173,6 +206,188 @@ fn main() {
         ok &= (cb1.origin.y - cb2.origin.y).abs() < 0.5;
         ok &= cb2.origin.x >= cb1.origin.x + cb1.size.width;
         ok &= cb2.origin.x + cb2.size.width <= 400.0 - 14.0 + 0.5;
+
+        // ---- 站点列表编辑框：系统标签栏，1～5 行自适应，更多滚动 ----
+        // 模拟输入需要字段编辑器，得有窗口；这个窗口从不显示
+        unsafe {
+            // 这一段的断言带说明：哪条不过直接打印出来
+            macro_rules! chk {
+                ($cond:expr, $what:expr) => {
+                    if !$cond {
+                        println!("❌ 站点列表：{}", $what);
+                    }
+                    ok &= $cond;
+                };
+            }
+            // ---- 站点列表编辑框：系统标签栏，1～5 行自适应，更多滚动 ----
+            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 700.0)),
+                NSWindowStyleMask::Titled,
+                NSBackingStoreType::Buffered,
+                false,
+            );
+            window.setReleasedWhenClosed(false);
+            window.setContentView(Some(&root));
+            root.layoutSubtreeIfNeeded();
+
+            let (Some(ua), Some(wl)) = (settings::debug_site_editor(0), settings::debug_site_editor(1)) else {
+                println!("❌ 设置页里找不到两个站点列表编辑框");
+                std::process::exit(1);
+            };
+            // 编辑框所在卡片里，以 `prefix` 开头的那行说明文字的 y（卡片坐标）
+            let text_y = |e: &site_list_editor::SiteListEditor, prefix: &str| -> f64 {
+                e.superview()
+                    .and_then(|card| {
+                        card.subviews()
+                            .iter()
+                            .filter_map(|v| Retained::downcast::<NSTextField>(v.clone()).ok())
+                            .find(|f| f.stringValue().to_string().starts_with(prefix))
+                            .map(|f| f.frame().origin.y)
+                    })
+                    .unwrap_or(f64::NAN)
+            };
+            let card = |n: usize| -> NSRect {
+                ua.superview()
+                    .and_then(|c| c.superview())
+                    .map(|f| f.subviews().objectAtIndex(n).frame())
+                    .unwrap_or(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)))
+            };
+            let has_title_above = |e: &site_list_editor::SiteListEditor, title: &str| -> bool {
+                e.superview()
+                    .and_then(|card| {
+                        card.subviews()
+                            .iter()
+                            .filter_map(|v| Retained::downcast::<NSTextField>(v.clone()).ok())
+                            .find(|f| f.stringValue().to_string() == title)
+                            .map(|f| {
+                                let (lf, ef) = (f.frame(), e.frame());
+                                let gap = ef.origin.y - (lf.origin.y + lf.size.height);
+                                (0.0..=6.0).contains(&gap) && (lf.origin.x - ef.origin.x).abs() < 0.5
+                            })
+                    })
+                    .unwrap_or(false)
+            };
+
+            println!(
+                "站点列表：兼容站点 {} 个、高 {}；清理白名单 {} 个、高 {}",
+                ua.value().len(),
+                ua.frame().size.height,
+                wl.value().len(),
+                wl.frame().size.height
+            );
+            // 初始：都是 1 行高；小标题在上一行、左缘对齐；编辑框占满卡片宽度
+            chk!((ua.frame().size.height - 24.0).abs() < 0.5, "初始：兼容站点 1 行高");
+            chk!((wl.frame().size.height - 24.0).abs() < 0.5, "初始：清理白名单 1 行高");
+            chk!(has_title_above(&ua, "兼容站点") && has_title_above(&wl, "清理白名单"), "小标题在编辑框正上方、左缘对齐");
+            for e in [&ua, &wl] {
+                let f = e.frame();
+                let right = e.superview().map(|c| c.bounds().size.width).unwrap_or(0.0)
+                    - (f.origin.x + f.size.width);
+                chk!((f.origin.x - 14.0).abs() < 0.5 && (right - 14.0).abs() < 0.5, "编辑框占满卡片宽度（左右各 14）");
+            }
+            // 拉宽抽屉：编辑框下方的说明文字宽度要跟着卡片（纵向重排不能把它们改回初始宽度）
+            root.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(700.0, 700.0)));
+            let note_right = |e: &site_list_editor::SiteListEditor, prefix: &str| -> f64 {
+                e.superview()
+                    .and_then(|card| {
+                        card.subviews()
+                            .iter()
+                            .filter_map(|v| Retained::downcast::<NSTextField>(v.clone()).ok())
+                            .find(|f| f.stringValue().to_string().starts_with(prefix))
+                            .map(|f| card.bounds().size.width - (f.frame().origin.x + f.frame().size.width))
+                    })
+                    .unwrap_or(f64::NAN)
+            };
+            let (r1, r2) = (note_right(&ua, "兼容站点自动"), note_right(&wl, "清空历史"));
+            println!("拉宽到 700：两条说明的右缘边距 = {r1}、{r2}（应为 14）");
+            chk!((r1 - 14.0).abs() < 0.5 && (r2 - 14.0).abs() < 0.5, "拉宽后编辑框下方的说明宽度跟着卡片");
+            chk!((ua.frame().size.width - 632.0).abs() < 0.5, "拉宽后编辑框宽度 632");
+            root.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 700.0)));
+            if let Some(path) = std::env::var_os("LITE_SETTINGS_PNG") {
+                let _ = &path;
+                write_png(&root, "/tmp/lite-settings-sitelist-1.png");
+            }
+
+            // 连续录入到超过 5 行：长到 5 行为止，内容高出可视区，可视区滚到光标行
+            let (ua_note0, ad_y0, ua_card0) = (text_y(&ua, "兼容站点自动"), card(3).origin.y, card(2));
+            assert!(window.makeFirstResponder(Some(ua.token_field())));
+            let editor = ua.token_field().currentEditor().expect("进入编辑状态");
+            // 程序化聚焦等同于全选；把光标放到末尾，相当于点在最后一个标签后面
+            {
+                let len = editor.string().length();
+                let _: () = objc2::msg_send![&*editor, setSelectedRange: NSRange::new(len, 0)];
+            }
+            let mut last = ua.frame().size.height;
+            for i in 0..12 {
+                editor.insertText(&objc2_foundation::NSString::from_str(&format!(
+                    "Site{i}.Example.com/Path "
+                )));
+                let h = ua.frame().size.height;
+                chk!(h >= last - 0.5 && h <= 88.5, &format!("高度只增且不超过 5 行：第 {i} 个之后 {h}"));
+                last = h;
+            }
+            // 已有的站点（大小写不同）不重复加
+            editor.insertText(&objc2_foundation::NSString::from_str("site0.example.com "));
+            spin(0.2);
+            let v = ua.value();
+            println!(
+                "录入后：高 {}（内容 {}），可视区滚动 {}；{} 个标签；说明下移 {}，广告过滤卡片下移 {}",
+                ua.frame().size.height,
+                ua.content_height(),
+                ua.scroll_y(),
+                v.len(),
+                text_y(&ua, "兼容站点自动") - ua_note0,
+                card(3).origin.y - ad_y0
+            );
+            chk!((ua.frame().size.height - 88.0).abs() < 0.5, "录入超过 5 行后封顶在 88");
+            chk!(ua.content_height() > 88.0 && ua.scroll_y() > 0.0, "内容高于可视区、可视区滚到光标行");
+            chk!(ua.is_editing(), "编辑中有光环");
+            // 粘贴的网址只留域名、转小写
+            chk!(v.iter().all(|s| s == &s.to_lowercase() && !s.contains(['/', ':'])), "粘贴的网址只留域名并转小写");
+            chk!(v.iter().filter(|s| *s == "site0.example.com").count() == 1, "已有的站点不重复加");
+            // 编辑框下方的说明、后面的卡片同步下移 64（88 - 24）
+            chk!((text_y(&ua, "兼容站点自动") - ua_note0 - 64.0).abs() < 0.5, "编辑框下方的说明下移 64");
+            chk!((card(3).origin.y - ad_y0 - 64.0).abs() < 0.5, "后面的卡片下移 64");
+            chk!((card(2).size.height - ua_card0.size.height - 64.0).abs() < 0.5, "所在卡片变高 64");
+            if std::env::var_os("LITE_SETTINGS_PNG").is_some() {
+                write_png(&root, "/tmp/lite-settings-sitelist-2.png");
+            }
+
+            // 光标挪到最前：滚回顶部
+            {
+                let _: () = objc2::msg_send![&*editor, setSelectedRange: NSRange::new(0, 0)];
+            }
+            spin(0.2);
+            chk!(ua.scroll_y() == 0.0, "光标挪到最前后滚回顶部");
+
+            // 结束编辑：光环消失
+            window.makeFirstResponder(None);
+            chk!(!ua.is_editing(), "结束编辑后光环消失");
+
+            // 删到只剩 3 个短标签：缩回 1 行，下方内容回到原位
+            ua.set_value(&["a.com".to_string(), "b.com".to_string(), "c.com".to_string()]);
+            settings::relayout_form();
+            chk!((ua.frame().size.height - 24.0).abs() < 0.5, "删到 3 个短标签后缩回 1 行");
+            chk!((card(3).origin.y - ad_y0).abs() < 0.5 && (text_y(&ua, "兼容站点自动") - ua_note0).abs() < 0.5, "缩回后下方内容回到原位");
+
+            // 系统设成常驻滚动条：可视宽度变窄，标签重新换行，高度仍然封顶在 5 行
+            let many: Vec<String> = (0..14).map(|i| format!("site{i}.example.com")).collect();
+            wl.set_value(&many);
+            settings::relayout_form();
+            let _: () = objc2::msg_send![wl.scroll_view(), setScrollerStyle: 0isize];
+            settings::relayout_form();
+            println!(
+                "常驻滚动条：可视宽 {}，清理白名单高 {}（内容 {}）",
+                wl.clip_width(),
+                wl.frame().size.height,
+                wl.content_height()
+            );
+            chk!(wl.clip_width() < 356.0, "常驻滚动条占掉宽度");
+            chk!((wl.frame().size.height - 88.0).abs() < 0.5 && wl.content_height() > 88.0, "常驻滚动条下高度仍封顶、内容可滚动");
+            let _: () = objc2::msg_send![wl.scroll_view(), setScrollerStyle: 1isize];
+            settings::relayout_form();
+        }
 
         if ok {
             println!("✅ 设置页布局自检通过（表单滚动、底栏固定靠右）");

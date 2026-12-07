@@ -2,6 +2,7 @@
 #[path = "../src/adblock.rs"] mod adblock;
 #[path = "../src/drawer.rs"] mod drawer;
 #[path = "../src/bookmarks_panel.rs"] mod bookmarks_panel;
+#[path = "../src/bookmark_bar.rs"] mod bookmark_bar;
 #[path = "../src/cookies.rs"] mod cookies;
 #[path = "../src/delegates.rs"] mod delegates;
 #[path = "../src/download_panel.rs"] mod download_panel;
@@ -9,6 +10,7 @@
 #[path = "../src/history_panel.rs"] mod history_panel;
 #[path = "../src/hover.rs"] mod hover;
 #[path = "../src/settings.rs"] mod settings;
+#[path = "../src/site_list_editor.rs"] mod site_list_editor;
 #[path = "../src/favicon.rs"]
 mod favicon;
 #[path = "../src/shell.rs"] mod shell;

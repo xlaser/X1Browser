@@ -13,14 +13,14 @@ use objc2::rc::Retained;
 use objc2::runtime::{Bool, NSObjectProtocol};
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSBezierPath, NSColor, NSEventMask, NSEventModifierFlags,
-    NSEventType, NSFont, NSFontAttributeName, NSMenu, NSMenuItem, NSText, NSTextField, NSTextFieldCell,
-    NSImage, NSView, NSWindow,
+    NSBackingStoreType, NSButton, NSBezierPath, NSCellImagePosition, NSColor, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSImage, NSImageScaling, NSLineBreakMode, NSMenu,
+    NSMenuItem, NSText, NSTextField, NSTextFieldCell, NSView, NSWindow,
     NSWindowDidResizeNotification, NSWindowStyleMask, NSWindowTitleVisibility,
-    NSWindowWillCloseNotification, NSTitlebarSeparatorStyle, NSStringDrawing,
+    NSWindowWillCloseNotification, NSTitlebarSeparatorStyle,
 };
 use objc2_foundation::{
-    NSDictionary, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest,
+    NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest,
 };
 use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
 use std::cell::{Cell, RefCell};
@@ -31,6 +31,8 @@ use std::rc::Rc;
 
 const TOOLBAR_H: f64 = 40.0;
 const BM_BAR_H: f64 = 28.0;
+/// 收藏栏「»」按钮的 tag（收藏按钮的 tag 是收藏序号，从 0 起）
+const BM_OVERFLOW_TAG: isize = -1;
 /// 鼠标离开地址栏/收藏栏后多久收起（0.5 秒）
 const BM_HIDE_DELAY: Duration = Duration::from_millis(500);
 /// 滑入/滑出时长
@@ -133,6 +135,10 @@ pub struct Shell {
     /// 收藏栏的滑动容器（高度 0..BM_BAR_H，clipsToBounds）
     pub bm_container: Retained<NSView>,
     pub bmbar: Retained<NSView>,
+    /// 「»」按钮弹出的菜单：放不下的收藏，每项带子菜单
+    pub bm_overflow_menu: RefCell<Option<Retained<NSMenu>>>,
+    /// 「»」菜单当前列出的收藏序号；这个集合变了才重建菜单
+    pub bm_overflow_items: RefCell<Vec<usize>>,
     /// 收藏栏是否已经完全展开
     pub bm_shown: Cell<bool>,
     /// 鼠标离开后计划收起的时刻
@@ -930,6 +936,8 @@ impl Shell {
             drawer_resize,
             bm_container: bm_container.into_super(),
             bmbar,
+            bm_overflow_menu: RefCell::new(None),
+            bm_overflow_items: RefCell::new(Vec::new()),
             bm_shown: Cell::new(false),
             bm_hide_at: Cell::new(None),
             bm_anim: Cell::new(None),
@@ -1250,6 +1258,8 @@ impl Shell {
         }
         self.layout_webviews();
         crate::download_panel::relayout();
+        // 收藏栏宽度跟着窗口变：放不下的按钮要收进「»」，或者从「»」里放回来
+        self.layout_bookmark_bar();
         // 所有抽屉/收藏栏都收起后，恢复网页的 tracking（否则指针不再移动时网页悬停会一直失效）
         if !self.any_drawer_visible()
             && (self.bm_container.isHidden() || self.bm_container.frame().size.height <= 1.0)
@@ -2243,13 +2253,26 @@ impl Shell {
         }
     }
 
-    /// 清空历史；返回白名单保留的条数（0 表示全清或没有白名单）
+    /// 这个站点是否在收藏夹里（图标库在关闭历史记录时只保留收藏的站点）
+    pub fn site_is_bookmarked(&self, site: &str) -> bool {
+        self.bookmarks
+            .all()
+            .iter()
+            .any(|b| lite_core::icons::site_key(&b.url).as_deref() == Some(site))
+    }
+
+    /// 清空历史；返回白名单保留的条数（0 表示全清或没有白名单）。
+    /// 图标库也是一份「去过哪些站」的记录：不在收藏夹、也不在白名单里的站点一并清掉。
     pub fn clear_history(&self) -> usize {
         let rules = lite_core::whitelist::parse(&self.prefs.borrow().clear_whitelist);
-        if let Some(h) = self.history.borrow().as_ref() {
-            return h.clear_except(&rules).1;
-        }
-        0
+        let kept = match self.history.borrow().as_ref() {
+            Some(h) => h.clear_except(&rules).1,
+            None => 0,
+        };
+        crate::favicon::retain_sites(|site| {
+            lite_core::whitelist::url_allowed(site, &rules) || self.site_is_bookmarked(site)
+        });
+        kept
     }
 
     /// 开关历史记录：打开时惰性创建加密库；关闭时释放句柄（已有记录保留）
@@ -2259,6 +2282,8 @@ impl Shell {
             *slot = lite_core::history::History::open().ok();
         } else if !on {
             slot.take();
+            // 关掉历史记录后，磁盘与内存里的图标只保留收藏夹里的站点
+            crate::favicon::retain_sites(|site| self.site_is_bookmarked(site));
         }
     }
 
@@ -2388,23 +2413,26 @@ impl Shell {
                 sub.removeFromSuperview();
             }
             let items = self.bookmarks.all();
-            let mut x = 8.0;
             for (i, b) in items.iter().enumerate() {
                 let shown: String = b.title.chars().take(20).collect();
                 let hb = HoverButton::new(mtm);
+                hb.setImage(Some(&crate::favicon::site_icon_or_globe(&b.url)));
+                hb.setImagePosition(NSCellImagePosition::ImageLeading);
+                hb.setImageScaling(NSImageScaling::ScaleProportionallyDown);
                 hb.setTitle(&NSString::from_str(&shown));
                 hb.setAction(Some(sel!(liteOpenBookmark:)));
                 let btn: Retained<NSButton> = hb.into_super();
-                // 按字体真实宽度排版：中文/英文混排时字符数×固定值会让按钮留白忽宽忽窄
-                let font = NSFont::systemFontOfSize(13.0);
-                let values: [&objc2::runtime::AnyObject; 1] = [font.as_ref()];
-                let attrs: Retained<NSDictionary<_, _>> =
-                    NSDictionary::from_slices(&[NSFontAttributeName], &values);
-                let tw = NSString::from_str(&shown)
-                    .sizeWithAttributes(Some(&attrs))
-                    .width;
-                let w = (tw.ceil() + 20.0).min(220.0);
-                btn.setFrame(NSRect::new(NSPoint::new(x, 2.0), NSSize::new(w, BM_BAR_H - 4.0)));
+                // 标题长过宽度上限时在末尾加省略号（默认是居中裁切，两头都被切）
+                if let Some(cell) = btn.cell() {
+                    cell.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                }
+                // 按系统按钮量出的内容宽度排版（图标 + 文字）。图标固定 16pt，地球换成真图标时宽度不变
+                let content_w = btn.cell().map_or(0.0, |cell| cell.cellSize().width);
+                let w = crate::bookmark_bar::button_width(content_w);
+                btn.setFrame(NSRect::new(
+                    NSPoint::new(crate::bookmark_bar::START_X, 2.0),
+                    NSSize::new(w, BM_BAR_H - 4.0),
+                ));
                 btn.setTag(i as isize);
                 btn.setTarget(target);
                 btn.setToolTip(Some(&NSString::from_str(&format!("{}\n{}", b.title, b.url))));
@@ -2421,10 +2449,145 @@ impl Shell {
                 mk("删除", sel!(liteBookmarkDelete:));
                 btn.setMenu(Some(&menu));
                 self.bmbar.addSubview(&btn);
-                x += w + 4.0;
+            }
+            // 放不下的收藏收进右端的「»」；全部放得下时隐藏（位置由 layout_bookmark_bar 定）
+            let more = icon_btn("chevron.right.2", sel!(liteBookmarkOverflow:), mtm);
+            more.setFrame(NSRect::new(
+                NSPoint::new(0.0, 2.0),
+                NSSize::new(crate::bookmark_bar::OVERFLOW_W, BM_BAR_H - 4.0),
+            ));
+            more.setTag(BM_OVERFLOW_TAG);
+            more.setTarget(target);
+            more.setToolTip(Some(&NSString::from_str("更多收藏")));
+            more.setHidden(true);
+            self.bmbar.addSubview(&more);
+        }
+        *self.bm_overflow_menu.borrow_mut() = None;
+        self.bm_overflow_items.borrow_mut().clear();
+        self.update_star();
+        self.layout_bookmark_bar();
+    }
+
+    /// 收藏栏里的按钮：(收藏按钮，按收藏序号排好), 「»」。按 tag 区分。
+    fn bookmark_bar_views(&self) -> (Vec<Retained<NSButton>>, Option<Retained<NSButton>>) {
+        let mut buttons: Vec<(isize, Retained<NSButton>)> = Vec::new();
+        let mut more = None;
+        for sub in self.bmbar.subviews().iter() {
+            let Ok(btn) = Retained::downcast::<NSButton>(sub.clone()) else {
+                continue;
+            };
+            if btn.tag() == BM_OVERFLOW_TAG {
+                more = Some(btn);
+            } else {
+                buttons.push((btn.tag(), btn));
             }
         }
-        self.update_star();
+        buttons.sort_by_key(|(tag, _)| *tag);
+        (buttons.into_iter().map(|(_, btn)| btn).collect(), more)
+    }
+
+    /// 按收藏栏现在的宽度排按钮：放得下的显示，放不下的收进「»」。
+    /// 收藏增删改、窗口宽度变化、收藏栏显示时调用。
+    pub fn layout_bookmark_bar(&self) {
+        if !self.prefs.borrow().bookmark_bar_visible {
+            return;
+        }
+        let (buttons, more) = self.bookmark_bar_views();
+        let widths: Vec<f64> = buttons.iter().map(|btn| btn.frame().size.width).collect();
+        let lay = crate::bookmark_bar::layout(&widths, self.bmbar.frame().size.width);
+        for (btn, &(_, x)) in buttons.iter().zip(&lay.visible) {
+            btn.setFrameOrigin(NSPoint::new(x, 2.0));
+            btn.setHidden(false);
+        }
+        for btn in buttons.iter().skip(lay.visible.len()) {
+            btn.setHidden(true);
+        }
+        let Some(more) = more else { return };
+        match lay.overflow_x {
+            Some(x) => {
+                more.setFrameOrigin(NSPoint::new(x, 2.0));
+                more.setHidden(false);
+                let hidden: Vec<usize> = (lay.visible.len()..buttons.len()).collect();
+                self.sync_overflow_menu(&hidden);
+            }
+            None => more.setHidden(true),
+        }
+    }
+
+    /// 「»」的菜单：放不下的收藏，每项带子菜单（打开 / 在新标签页打开 / 编辑… / 删除）。
+    /// 放不下的集合没变就不重建。
+    fn sync_overflow_menu(&self, hidden: &[usize]) {
+        if *self.bm_overflow_items.borrow() == hidden {
+            return;
+        }
+        let mtm = MainThreadMarker::new().unwrap();
+        let app = objc2_app_kit::NSApp(mtm);
+        let delegate = app.delegate();
+        let target: Option<&objc2::runtime::AnyObject> = delegate.as_ref().map(|d| d.as_ref());
+        let items = self.bookmarks.all();
+        let menu = NSMenu::new(mtm);
+        unsafe {
+            for &i in hidden {
+                let Some(b) = items.get(i) else { continue };
+                let empty = NSString::from_str("");
+                let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(&b.title),
+                    None,
+                    &empty,
+                );
+                item.setImage(Some(&crate::favicon::site_icon_or_globe(&b.url)));
+                item.setTag(i as isize);
+                let sub = NSMenu::new(mtm);
+                for (title, action) in [
+                    ("打开", sel!(liteOpenBookmark:)),
+                    ("在新标签页打开", sel!(liteBookmarkNewTab:)),
+                    ("编辑…", sel!(liteBookmarkRename:)),
+                    ("删除", sel!(liteBookmarkDelete:)),
+                ] {
+                    let sub_item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                        NSMenuItem::alloc(mtm),
+                        &NSString::from_str(title),
+                        Some(action),
+                        &empty,
+                    );
+                    sub_item.setTag(i as isize);
+                    sub_item.setTarget(target);
+                    sub.addItem(&sub_item);
+                }
+                item.setSubmenu(Some(&sub));
+                menu.addItem(&item);
+            }
+        }
+        *self.bm_overflow_menu.borrow_mut() = Some(menu);
+        *self.bm_overflow_items.borrow_mut() = hidden.to_vec();
+    }
+
+    /// 站点图标到了：收藏栏按钮与「»」菜单项换上新图标。图标都是 16pt，按钮宽度不变。
+    pub fn update_bookmark_bar_icons(&self) {
+        let items = self.bookmarks.all();
+        let (buttons, _) = self.bookmark_bar_views();
+        for (btn, b) in buttons.iter().zip(&items) {
+            btn.setImage(Some(&crate::favicon::site_icon_or_globe(&b.url)));
+        }
+        let menu = self.bm_overflow_menu.borrow().clone();
+        if let Some(menu) = menu {
+            for k in 0..menu.numberOfItems() {
+                let Some(item) = menu.itemAtIndex(k) else { continue };
+                let Some(b) = items.get(item.tag() as usize) else { continue };
+                item.setImage(Some(&crate::favicon::site_icon_or_globe(&b.url)));
+            }
+        }
+    }
+
+    /// 「»」：弹出放不下的收藏。菜单左上角贴着按钮的左下角，往下展开
+    pub fn show_bookmark_overflow(&self, sender: &NSView) {
+        let Some(menu) = self.bm_overflow_menu.borrow().clone() else { return };
+        if menu.numberOfItems() == 0 {
+            return;
+        }
+        let location = crate::bookmark_bar::menu_anchor(sender.bounds(), sender.isFlipped());
+        menu.popUpMenuPositioningItem_atLocation_inView(None, location, Some(sender));
     }
 
     /// 打开一个外部地址（历史/收藏用）：new_tab=false 时在当前标签打开

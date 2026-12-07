@@ -5,6 +5,8 @@
 #[cfg(target_os = "macos")]
 mod adblock;
 #[cfg(target_os = "macos")]
+mod bookmark_bar;
+#[cfg(target_os = "macos")]
 mod bookmarks_panel;
 #[cfg(target_os = "macos")]
 mod cookies;
@@ -24,6 +26,8 @@ mod hover;
 mod mac;
 #[cfg(target_os = "macos")]
 mod settings;
+#[cfg(target_os = "macos")]
+mod site_list_editor;
 #[cfg(target_os = "macos")]
 mod shell;
 #[cfg(target_os = "macos")]

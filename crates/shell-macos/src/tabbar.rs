@@ -522,7 +522,7 @@ unsafe fn render(
 }
 
 /// 网站图标等比缩放；没有图标时用系统 globe，且只创建一次。
-fn draw_favicon(icon: Option<&NSImage>, rect: NSRect) {
+pub(crate) fn draw_favicon(icon: Option<&NSImage>, rect: NSRect) {
     let fallback;
     let image = if let Some(icon) = icon {
         icon
@@ -546,14 +546,17 @@ fn draw_favicon(icon: Option<&NSImage>, rect: NSRect) {
     image.drawInRect(target);
 }
 
-fn default_favicon() -> Retained<NSImage> {
+pub(crate) fn default_favicon() -> Retained<NSImage> {
     thread_local! {
         static GLOBE: RefCell<Option<Retained<NSImage>>> = const { RefCell::new(None) };
     }
     GLOBE.with(|icon| {
         let mut icon = icon.borrow_mut();
         if icon.is_none() {
-            *icon = Some(crate::shell::sf_icon("globe"));
+            let globe = crate::shell::sf_icon("globe");
+            // 固定成 16pt：收藏栏用地球给还没到的图标占位，图片换了宽度也不能变
+            globe.setSize(NSSize::new(ICON_SIZE, ICON_SIZE));
+            *icon = Some(globe);
         }
         icon.as_ref().unwrap().clone()
     })

@@ -27,6 +27,8 @@ mod adblock;
 mod drawer;
 #[path = "../src/bookmarks_panel.rs"]
 mod bookmarks_panel;
+#[path = "../src/bookmark_bar.rs"]
+mod bookmark_bar;
 #[path = "../src/delegates.rs"]
 mod delegates;
 #[path = "../src/download_panel.rs"]
@@ -41,6 +43,8 @@ mod history_panel;
 mod hover;
 #[path = "../src/settings.rs"]
 mod settings;
+#[path = "../src/site_list_editor.rs"]
+mod site_list_editor;
 #[path = "../src/favicon.rs"]
 mod favicon;
 #[path = "../src/shell.rs"]

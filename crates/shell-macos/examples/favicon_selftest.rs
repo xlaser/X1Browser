@@ -2,6 +2,7 @@
 //!   cargo run -p shell-macos --example favicon_selftest
 //!
 //! 覆盖页面声明的图标、/favicon.ico 回退、无图标，以及慢响应不得覆盖新导航。
+//! 另外验证标签页取到的图标会进站点图标库：新标签打开同一站点时，导航一提交就有图标。
 
 #![allow(dead_code)]
 
@@ -9,6 +10,8 @@
 mod adblock;
 #[path = "../src/bookmarks_panel.rs"]
 mod bookmarks_panel;
+#[path = "../src/bookmark_bar.rs"]
+mod bookmark_bar;
 #[path = "../src/cookies.rs"]
 mod cookies;
 #[path = "../src/delegates.rs"]
@@ -27,6 +30,8 @@ mod history_panel;
 mod hover;
 #[path = "../src/settings.rs"]
 mod settings;
+#[path = "../src/site_list_editor.rs"]
+mod site_list_editor;
 #[path = "../src/shell.rs"]
 mod shell;
 #[path = "../src/stats.rs"]
@@ -140,6 +145,19 @@ fn serve(mut stream: TcpStream, state: Arc<ServerState>) -> std::io::Result<()> 
             "text/html",
             &page("fast", Some("/fast-icon.png")),
         ),
+        // 分两段发送：导航提交之后、加载完成之前有一段能观察到的窗口
+        "/trickle" => {
+            let body = page("trickle", None);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes())?;
+            stream.write_all(&body[..20])?;
+            stream.flush()?;
+            std::thread::sleep(Duration::from_millis(800));
+            stream.write_all(&body[20..])
+        }
         "/custom-icon.png" | "/fast-icon.png" => response(&mut stream, "200 OK", "image/png", PNG),
         "/slow-icon.png" => {
             state.slow_started.store(true, Ordering::SeqCst);
@@ -247,6 +265,72 @@ fn main() {
             current_icon(&sh) == format!("{base}/fast-icon.png"),
             "旧导航的慢响应不会覆盖新图标",
         );
+
+        // ---- 站点图标库联动 ----
+        let same_site = format!("{base}/anything");
+        ok &= expect(
+            favicon::debug_site_state(&same_site) == Some("ready"),
+            "标签页取到图标后记入站点图标库",
+        );
+        ok &= expect(
+            favicon::site_icon(&same_site).is_some(),
+            "历史 / 收藏列表拿到的就是这个站点的图标",
+        );
+        ok &= expect(
+            favicon::debug_stored_sites().is_empty(),
+            "历史记录关着、站点也没收藏：标签页的图标不落盘",
+        );
+        // 直接写一条真实加密记录并清掉内存，下一次 didCommit 就是冷启动首次提交。
+        // 历史记录关着时启动读库只保留收藏站点，因此夹具也必须符合这条隐私规则。
+        sh.bookmarks.add(&format!("{base}/saved"), "cold start");
+        let site = lite_core::icons::site_key(&same_site).expect("本机站点标识");
+        assert!(lite_core::icons::IconStore::open()
+            .expect("写入冷启动夹具")
+            .put(&site, PNG, 1));
+        favicon::debug_forget_memory();
+        sh.new_tab(&format!("{base}/trickle"));
+        ok &= expect(
+            wait_until(&sh, 10.0, || {
+                sh.current_tab()
+                    .is_some_and(|t| t.loading.get() && t.favicon.borrow().is_some())
+            }),
+            "冷启动首次提交：同步读库，页面还在加载时标签已有图标",
+        );
+        ok &= expect(
+            wait_until(&sh, 10.0, || sh.current_tab().is_some_and(|t| !t.loading.get())),
+            "慢页面加载完成",
+        );
+
+        // ---- 图片归一化：AppKit 绘制只在真实主线程 example 里做 ----
+        let small = favicon::debug_solid_png([255, 0, 0]);
+        let served = small.clone();
+        favicon::debug_set_offline_fetch(Some(Box::new(move |url| {
+            (url == "http://normalize.test/icon.png").then(|| served.clone())
+        })));
+        ok &= expect(
+            favicon::debug_begin_tab_fetch("http://normalize.test/page", "http://normalize.test/icon.png"),
+            "小图标归一化请求已发出",
+        );
+        sh.poll_current();
+        favicon::debug_set_offline_fetch(None);
+        let rep = sh
+            .current_tab()
+            .and_then(|tab| tab.favicon.borrow().clone())
+            .and_then(|image| image.TIFFRepresentation())
+            .and_then(|tiff| objc2_app_kit::NSBitmapImageRep::imageRepWithData(&tiff));
+        let small_icon_ok = rep.is_some_and(|rep| {
+            if (rep.pixelsWide(), rep.pixelsHigh()) != (32, 32) {
+                return false;
+            }
+            [(1, 1), (30, 1), (1, 30), (30, 30)].into_iter().all(|(x, y)| {
+                rep.colorAtX_y(x, y).is_some_and(|color| {
+                    color.redComponent() > 0.9
+                        && color.greenComponent() < 0.1
+                        && color.alphaComponent() > 0.9
+                })
+            })
+        });
+        ok &= expect(small_icon_ok, "16×16 小图标在真实主线程放大填满 32×32 画布");
 
         if ok {
             println!("✅ 标签网站图标自检通过");

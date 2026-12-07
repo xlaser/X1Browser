@@ -15,6 +15,8 @@
 mod adblock;
 #[path = "../src/bookmarks_panel.rs"]
 mod bookmarks_panel;
+#[path = "../src/bookmark_bar.rs"]
+mod bookmark_bar;
 #[path = "../src/cookies.rs"]
 mod cookies;
 #[path = "../src/delegates.rs"]
@@ -33,6 +35,8 @@ mod history_panel;
 mod hover;
 #[path = "../src/settings.rs"]
 mod settings;
+#[path = "../src/site_list_editor.rs"]
+mod site_list_editor;
 #[path = "../src/shell.rs"]
 mod shell;
 #[path = "../src/stats.rs"]

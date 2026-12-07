@@ -10,6 +10,7 @@
 #[path = "../src/adblock.rs"] mod adblock;
 #[path = "../src/drawer.rs"] mod drawer;
 #[path = "../src/bookmarks_panel.rs"] mod bookmarks_panel;
+#[path = "../src/bookmark_bar.rs"] mod bookmark_bar;
 #[path = "../src/cookies.rs"] mod cookies;
 #[path = "../src/delegates.rs"] mod delegates;
 #[path = "../src/download_panel.rs"] mod download_panel;
@@ -17,6 +18,7 @@
 #[path = "../src/history_panel.rs"] mod history_panel;
 #[path = "../src/hover.rs"] mod hover;
 #[path = "../src/settings.rs"] mod settings;
+#[path = "../src/site_list_editor.rs"] mod site_list_editor;
 #[path = "../src/favicon.rs"]
 mod favicon;
 #[path = "../src/shell.rs"] mod shell;
@@ -25,8 +27,8 @@ mod favicon;
 
 use objc2::rc::Retained;
 use objc2::{msg_send, MainThreadMarker};
-use objc2_app_kit::NSApplicationActivationPolicy;
-use objc2_foundation::NSString;
+use objc2_app_kit::{NSApplicationActivationPolicy, NSStandardKeyBindingResponding};
+use objc2_foundation::{NSRange, NSString};
 use shell::Shell;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -129,6 +131,95 @@ fn main() {
             ok &= expect(!ua.contains("Chrome/"), "AtCoder 自动使用系统 UA");
         }
 
+        // ---- 设置页的站点列表：保存成空格分隔的列表，重新打开能读回 ----
+        {
+            settings::refresh_values();
+            let e = settings::debug_site_editor(0).expect("设置页里没有站点列表编辑框");
+            ok &= expect(e.value() == ["127.0.0.1", "atcoder.jp"], "打开设置时读出偏好里的站点");
+            e.set_value(&["atcoder.jp".to_string(), "github.com".to_string(), "*.example.com".to_string()]);
+            settings::save_and_close();
+            let saved = sh.prefs.borrow().ua_system_sites.clone();
+            ok &= expect(saved == "atcoder.jp github.com *.example.com", "保存为空格分隔的列表");
+            settings::refresh_values();
+            let e = settings::debug_site_editor(0).expect("设置页里没有站点列表编辑框");
+            ok &= expect(
+                e.value() == ["atcoder.jp", "github.com", "*.example.com"],
+                "重新打开设置能读回",
+            );
+        }
+        // ---- 正在编辑时直接保存：尾段也必须经过统一录入规则 ----
+        {
+            settings::refresh_values();
+            let e = settings::debug_site_editor(0).expect("兼容站点编辑框");
+            e.set_value(&["existing.test".into(), "duplicate.test".into()]);
+            assert!(sh.window.makeFirstResponder(Some(e.token_field())));
+            let editor = e.token_field().currentEditor().expect("兼容站点进入编辑");
+            let len = editor.string().length();
+            let _: () = msg_send![&*editor, setSelectedRange: NSRange::new(len, 0)];
+            editor.insertText(&NSString::from_str(
+                "bad! DUPLICATE.test https://Tail.Example.org/path",
+            ));
+            ok &= expect(
+                e.token_field().currentEditor().is_some(),
+                "保存按钮动作发生前，兼容站点字段编辑器仍存在",
+            );
+            settings::save_and_close();
+            let saved = sh.prefs.borrow().ua_system_sites.clone();
+            ok &= expect(
+                saved == "existing.test duplicate.test tail.example.org",
+                "兼容站点直接保存：无分隔 URL 规范化，非法文本丢弃，大小写重复项去重",
+            );
+
+            settings::refresh_values();
+            let e = settings::debug_site_editor(0).expect("兼容站点编辑框");
+            e.set_value(&["existing.test".into()]);
+            assert!(sh.window.makeFirstResponder(Some(e.token_field())));
+            let editor = e.token_field().currentEditor().expect("兼容站点再次进入编辑");
+            let len = editor.string().length();
+            let _: () = msg_send![&*editor, setSelectedRange: NSRange::new(len, 0)];
+            editor.insertText(&NSString::from_str("bad!"));
+            settings::save_and_close();
+            ok &= expect(
+                sh.prefs.borrow().ua_system_sites == "existing.test",
+                "兼容站点直接保存：未提交的非法尾段不会进入偏好",
+            );
+        }
+        {
+            settings::refresh_values();
+            let e = settings::debug_site_editor(1).expect("清理白名单编辑框");
+            e.set_value(&["existing.test".into(), "white.test".into()]);
+            assert!(sh.window.makeFirstResponder(Some(e.token_field())));
+            let editor = e.token_field().currentEditor().expect("清理白名单进入编辑");
+            let len = editor.string().length();
+            let _: () = msg_send![&*editor, setSelectedRange: NSRange::new(len, 0)];
+            editor.insertText(&NSString::from_str(
+                "bad! WHITE.test https://Last.Example.net/path",
+            ));
+            ok &= expect(
+                e.token_field().currentEditor().is_some(),
+                "保存按钮动作发生前，清理白名单字段编辑器仍存在",
+            );
+            settings::save_and_close();
+            let saved = sh.prefs.borrow().clear_whitelist.clone();
+            ok &= expect(
+                saved == "existing.test white.test last.example.net",
+                "清理白名单直接保存：尾段规范化、非法文本丢弃、重复项去重",
+            );
+
+            settings::refresh_values();
+            let e = settings::debug_site_editor(1).expect("清理白名单编辑框");
+            e.set_value(&["existing.test".into()]);
+            assert!(sh.window.makeFirstResponder(Some(e.token_field())));
+            let editor = e.token_field().currentEditor().expect("清理白名单再次进入编辑");
+            let len = editor.string().length();
+            let _: () = msg_send![&*editor, setSelectedRange: NSRange::new(len, 0)];
+            editor.insertText(&NSString::from_str("bad!"));
+            settings::save_and_close();
+            ok &= expect(
+                sh.prefs.borrow().clear_whitelist == "existing.test",
+                "清理白名单直接保存：未提交的非法尾段不会进入偏好",
+            );
+        }
         if ok { println!("✅ 兼容站点 UA 切换自检通过"); std::process::exit(0); }
         println!("❌ 兼容站点 UA 切换自检失败"); std::process::exit(1);
     });

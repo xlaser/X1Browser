@@ -16,14 +16,14 @@ block2 = "0.6"
 libc = "0.2"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
-    "NSString", "NSBundle", "NSObject", "NSValue", "NSTimer", "NSNotification",
+    "NSString", "NSBundle", "NSObject", "NSValue", "NSTimer", "NSNotification", "NSCharacterSet",
     "NSDictionary", "NSSet", "NSAttributedString", "NSURL", "NSError", "NSDate", "NSArray",
     "NSURLRequest", "NSURLResponse", "NSData", "NSAutoreleasePool", "NSProgress",
     "NSURLSession", "NSHTTPCookie", "NSPropertyList", "block2",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSApplication", "NSEvent", "NSResponder", "NSView", "NSWindow",
-    "NSButton", "NSTextField", "NSTextFieldCell", "NSText", "NSControl", "NSGraphicsContext", "NSColor",
+    "NSButton", "NSTextField", "NSTextFieldCell", "NSTokenField", "NSTokenFieldCell", "NSText", "NSControl", "NSGraphicsContext", "NSColor",
     "NSFont", "NSCursor", "NSMenu", "NSMenuItem", "NSRunningApplication",
     "NSBezierPath", "NSStringDrawing", "NSAttributedString",
     "NSSavePanel", "NSOpenPanel", "NSAlert", "NSPopUpButton", "NSGraphics", "NSPanel",

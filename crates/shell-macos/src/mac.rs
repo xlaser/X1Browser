@@ -10,8 +10,8 @@ use objc2::{
     sel, MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::{
-    NSApp, NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSMenu,
-    NSMenuItem,
+    NSApp, NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSMenu, NSMenuItem,
+    NSView,
 };
 use objc2_foundation::{ns_string, NSString, NSObjectNSThreadPerformAdditions};
 
@@ -106,6 +106,16 @@ define_class! {
                     sh.bookmarks.remove(&b.url);
                     sh.refresh_bookmark_bar();
                 }
+            });
+        }
+
+        /// 收藏栏「»」：弹出放不下的收藏（每项带子菜单）
+        #[unsafe(method(liteBookmarkOverflow:))]
+        unsafe fn lite_bookmark_overflow(&self, sender: Option<&AnyObject>) {
+            let Some(sender) = sender else { return };
+            with_shell(|sh| {
+                let view = &*(sender as *const AnyObject as *const NSView);
+                sh.show_bookmark_overflow(view);
             });
         }
 

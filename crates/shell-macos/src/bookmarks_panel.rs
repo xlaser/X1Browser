@@ -30,6 +30,10 @@ const ACTION_GAP: f64 = 6.0;
 const BTN_H: f64 = 28.0;
 const BTN_W: f64 = 64.0;
 const BTN_GAP: f64 = 6.0;
+/// 行首网站图标的边长
+const ICON_PT: f64 = crate::favicon::ICON_PT;
+/// 图标与文字之间的间距
+const ICON_TEXT_GAP: f64 = 10.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum RowAction {
@@ -129,12 +133,29 @@ fn rows() -> Vec<Bookmark> {
     with_shell(|sh| sh.bookmarks.all()).unwrap_or_default()
 }
 
-fn text_x(editing: bool) -> f64 {
+/// 行首网站图标的横坐标。编辑模式在前面多一个复选框，图标和文字一起右移。
+fn icon_x(editing: bool) -> f64 {
     if editing {
         PAD + CHECK + 10.0
     } else {
         PAD
     }
+}
+
+/// 标题、网址的横坐标：图标右侧
+fn text_x(editing: bool) -> f64 {
+    icon_x(editing) + ICON_PT + ICON_TEXT_GAP
+}
+
+/// 第 `row` 行行首网站图标的位置（在行内垂直居中；坐标相对列表，不含全选行等偏移）
+fn icon_rect(row: usize, editing: bool) -> NSRect {
+    NSRect::new(
+        NSPoint::new(
+            icon_x(editing),
+            row as f64 * ROW_H + (ROW_H - ICON_PT) / 2.0,
+        ),
+        NSSize::new(ICON_PT, ICON_PT),
+    )
 }
 
 fn action_area_w() -> f64 {
@@ -512,6 +533,9 @@ unsafe fn render_list(
         if editing {
             draw_checkbox(offset_y(check_rect(i), bounds.origin.y + offset), selected.contains(&b.url));
         }
+        // 网站图标按需异步取：还没取到、或这个站点没有图标时先画地球
+        let r = offset_y(icon_rect(i, editing), bounds.origin.y + offset);
+        crate::tabbar::draw_favicon(crate::favicon::site_icon(&b.url).as_deref(), r);
         let tx = text_x(editing);
         let tw = text_max_width(width, editing);
         draw_text(&truncate(&b.title, tw, 13.0), tx, y + 9.0, 13.0, false, &gray(0.14));
@@ -987,6 +1011,15 @@ pub fn refresh() {
     });
 }
 
+/// 站点图标到了：列表重绘（图标按需异步取，取到前先画地球）
+pub fn icons_changed() {
+    LIST.with(|l| {
+        if let Some(list) = l.borrow().as_ref() {
+            list.setNeedsDisplay(true);
+        }
+    });
+}
+
 /// 只同步列表宽度（拖拽调宽时用，避免重复构造行数据）
 pub fn relayout_width() {
     let w = SCROLL.with(|s| {
@@ -1070,12 +1103,18 @@ mod preview {
     fn render_bookmarks_preview() {
         use objc2::AnyThread;
         use objc2_app_kit::NSImage;
+        // 网站图标不联网、图标库建在临时 HOME 里：前两条有图标，example.com 没有（画地球）
+        let _home = crate::favicon::preview_support::TempHome::new("bookmarks");
         objc2::rc::autoreleasepool(|_| unsafe {
             let rows = vec![
                 Bookmark { title: "Rust 程序设计语言（中文版）".into(), url: "https://kaisery.github.io/trpl-zh-cn/".into() },
                 Bookmark { title: "GitHub · Where software is built".into(), url: "https://github.com/".into() },
                 Bookmark { title: "一个标题特别特别特别长以至于必须截断的网页".into(), url: "https://example.com/a/very/long/path/that/should/be/truncated/with/ellipsis".into() },
             ];
+            crate::favicon::preview_support::load_icons(&[
+                ("https://kaisery.github.io", [0xCE, 0x42, 0x2B]),
+                ("https://github.com", [0x24, 0x29, 0x2E]),
+            ]);
             let w = 320.0; // 用最小宽度渲染，专门核查工具条是否重叠
             let panel_h = BAR_H + rows.len() as f64 * ROW_H;
             let h = panel_h * 2.0 + 10.0;
@@ -1134,6 +1173,25 @@ mod hit_tests {
         let width = 440.0;
         let mid = NSPoint::new(200.0, ROW_H / 2.0);
         assert_eq!(row_hit(mid, &rows, width, false), Some((0, RowAction::Open)));
+    }
+
+    #[test]
+    fn row_places_icon_before_text() {
+        // 浏览：图标贴左内边距，文字在图标右侧
+        assert_eq!((icon_x(false), text_x(false)), (16.0, 42.0));
+        // 编辑：前面多一个复选框，图标和文字一起右移
+        assert_eq!((icon_x(true), text_x(true)), (42.0, 68.0));
+        // 每行的图标在自己的行里垂直居中
+        for (row, y) in [(0, 20.0), (1, 20.0 + ROW_H), (2, 20.0 + 2.0 * ROW_H)] {
+            let r = icon_rect(row, false);
+            assert_eq!((r.origin.x, r.origin.y, r.size.width, r.size.height), (16.0, y, 16.0, 16.0));
+        }
+        assert_eq!(icon_rect(3, true).origin.x, 42.0);
+        // 文字宽度按右移后的位置算，编辑模式下不会伸到操作按钮下面
+        for w in [320.0, 440.0] {
+            let right_edge = text_x(true) + text_max_width(w, true);
+            assert!(right_edge <= w - PAD - action_area_w() + 0.001, "文字伸到操作按钮下面 {w}");
+        }
     }
 
     fn overlaps(a: NSRect, b: NSRect) -> bool {

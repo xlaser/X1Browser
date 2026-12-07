@@ -280,6 +280,21 @@ impl Key {
         let cipher = &data[MAGIC.len() + IV_LEN..tag_start];
         aes_cbc(false, &self.0, iv, cipher)
     }
+
+    /// 派生子密钥：HMAC-SHA256(自身, purpose)。与原密钥、与其它用途的子密钥互不相同，
+    /// 不用另外保存；同一网址用不同子密钥加密，密文也就对不上。
+    pub fn derive(&self, purpose: &[u8]) -> Key {
+        let mut out = [0u8; KEY_LEN];
+        out.copy_from_slice(&hmac_sha256(&self.0, purpose));
+        Key(out)
+    }
+
+    /// HMAC-SHA256(自身, data)：用作无法还原原文的盲索引（只能等值比较）
+    pub fn mac(&self, data: &[u8]) -> [u8; KEY_LEN] {
+        let mut out = [0u8; KEY_LEN];
+        out.copy_from_slice(&hmac_sha256(&self.0, data));
+        out
+    }
 }
 
 fn derive_mac_key(key: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
@@ -447,6 +462,22 @@ mod tests {
         let key2 = load_or_create_key().unwrap();
         assert_eq!(&key.0[..], &key2.0[..]);
         assert!(!legacy_key_path().exists());
+    }
+
+    #[test]
+    fn derive_and_mac_are_domain_separated() {
+        let key = Key([7u8; KEY_LEN]);
+        let icons = key.derive(b"litebrowser-site-icons-v1");
+        let index = key.derive(b"litebrowser-site-icons-index-v1");
+        // 与原密钥、与别的用途都不同；同一用途可重复
+        assert_ne!(icons.0, key.0);
+        assert_ne!(index.0, key.0);
+        assert_ne!(icons.0, index.0);
+        assert_eq!(icons.0, key.derive(b"litebrowser-site-icons-v1").0);
+        // 盲索引：32 字节、确定、随密钥与内容变化
+        assert_eq!(index.mac(b"https://example.com"), index.mac(b"https://example.com"));
+        assert_ne!(index.mac(b"https://example.com"), index.mac(b"https://example.org"));
+        assert_ne!(index.mac(b"https://example.com"), icons.mac(b"https://example.com"));
     }
 
     #[test]

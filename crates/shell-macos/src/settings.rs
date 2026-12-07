@@ -4,16 +4,17 @@
 //! 浏览器标识是一个下拉：Chrome / Edge / Firefox 稳定版、Safari（不伪装）、自定义版本。
 
 use crate::shell::{installed_browsers, total_mem_bytes, with_shell};
+use crate::site_list_editor::SiteListEditor;
 use lite_core::ua::Preset;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{Bool, NSObjectProtocol};
-use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSBezierPath, NSButton, NSColor, NSFont, NSOpenPanel, NSPopUpButton, NSScrollView, NSSlider,
     NSTextField, NSView,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 struct SettingsWindow {
     root: Retained<NSView>,
@@ -40,8 +41,8 @@ struct SettingsWindow {
     persist_cookies: Retained<NSButton>,
     /// 记录浏览历史
     history_enabled: Retained<NSButton>,
-    /// 清理白名单（域名，空格分隔）
-    whitelist: Retained<NSTextField>,
+    /// 清理白名单（站点列表；保存成空格分隔）
+    whitelist: Retained<SiteListEditor>,
     /// 广告过滤状态文字
     adblock_status: Retained<NSTextField>,
     /// 规则订阅地址（空格分隔）
@@ -50,8 +51,8 @@ struct SettingsWindow {
     ua: Retained<NSPopUpButton>,
     /// 选"自定义版本…"时才显示：填 Chrome 主版本号
     ua_custom: Retained<NSTextField>,
-    /// 使用系统 WebView 标识的兼容站点
-    ua_sites: Retained<NSTextField>,
+    /// 使用系统 WebView 标识的兼容站点（站点列表；保存成空格分隔）
+    ua_sites: Retained<SiteListEditor>,
     /// 表单滚动区
     scroll: Retained<NSScrollView>,
 }
@@ -128,12 +129,11 @@ pub fn refresh_values() {
             prefs.ua_custom_major.to_string()
         };
         sw.ua_custom.setStringValue(&NSString::from_str(&custom));
-        sw.ua_sites
-            .setStringValue(&NSString::from_str(&prefs.ua_system_sites));
+        sw.ua_sites.set_value(&lite_core::whitelist::parse(&prefs.ua_system_sites));
         sw.new_tab_links.setState(if prefs.new_tab_links { 1 } else { 0 });
         sw.bookmark_bar.setState(if prefs.bookmark_bar_visible { 1 } else { 0 });
         sw.bookmark_auto_hide.setState(if prefs.bookmark_bar_auto_hide { 1 } else { 0 });
-        sw.whitelist.setStringValue(&NSString::from_str(&prefs.clear_whitelist));
+        sw.whitelist.set_value(&lite_core::whitelist::parse(&prefs.clear_whitelist));
     });
     update_ua_fields();
     sync_bm_auto_hide_enabled();
@@ -141,6 +141,7 @@ pub fn refresh_values() {
     // 释放后调用，否则 RefCell 重入借用 panic（经 objc2 → ObjC 异常 → abort）
     update_slider_label();
     refresh_adblock_status();
+    relayout_form();
 }
 
 /// 设置抽屉的内容视图（由 Shell 创建一次）。
@@ -210,6 +211,23 @@ const TAG_FILL: isize = 1; // 整列控件：x=170，右缘贴卡片内右边距
 const TAG_RIGHT: isize = 2; // 靠右控件：宽不变，右缘贴卡片内右边距
 const TAG_WIDE: isize = 3; // 整行文字/复选框：x 不变，右缘贴卡片内右边距
 const TAG_FLEX: isize = 4; // 滑块/下载目录：右缘给右侧按钮/标签留出 86pt
+
+// 表单顶部留白、卡片之间的间距、最后一张卡片下方的留白
+const FORM_TOP: f64 = 16.0;
+const CARD_GAP: f64 = 12.0;
+const FORM_BOTTOM: f64 = 4.0;
+
+/// 纵向重排的纯计算：各卡片自上而下的位置，以及表单总高。
+/// `deltas[i]` 是第 i 张卡片比基准高多少，`gaps[i]` 是第 i 张卡片下方留的空隙。
+fn stack_cards(base_heights: &[f64], deltas: &[f64], gaps: &[f64]) -> (Vec<f64>, f64) {
+    let mut y = FORM_TOP;
+    let mut ys = Vec::with_capacity(base_heights.len());
+    for ((h, d), gap) in base_heights.iter().zip(deltas).zip(gaps) {
+        ys.push(y);
+        y += h + d + gap;
+    }
+    (ys, y)
+}
 
 fn gray(v: f64) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(v, v, v, 1.0)
@@ -284,7 +302,7 @@ impl SettingsRoot {
     }
 }
 
-/// 按当前宽度重排表单：卡片铺满（左右各 20），控件按 tag 对齐。
+/// 按当前宽度重排表单：卡片铺满（左右各 20），控件按 tag 对齐，最后做纵向重排。
 /// 所有坐标都是绝对重算，重复调用结果一致。
 fn layout_form(form: &NSView, width: f64) {
     let f = form.frame();
@@ -299,6 +317,15 @@ fn layout_form(form: &NSView, width: f64) {
             NSSize::new(card_w, cf.size.height),
         ));
         for v in card.subviews().iter() {
+            // 站点列表编辑框不是 NSControl（没有 tag）：小标题下面占满一整行，高度由纵向重排定
+            if Retained::downcast::<SiteListEditor>(v.clone()).is_ok() {
+                let vf = v.frame();
+                v.setFrame(NSRect::new(
+                    NSPoint::new(CARD_PAD, vf.origin.y),
+                    NSSize::new((card_w - CARD_PAD * 2.0).max(40.0), vf.size.height),
+                ));
+                continue;
+            }
             let mut vf = v.frame();
             match v.tag() {
                 TAG_FILL => {
@@ -319,6 +346,83 @@ fn layout_form(form: &NSView, width: f64) {
             v.setFrame(vf);
         }
     }
+    reflow_vertical(form);
+}
+
+/// 纵向重排：站点列表编辑框按当前宽度定高，它下方的元素和后面的卡片按高度差整体移动。
+/// 全部按构建时记下的基准绝对重算，反复调用、拉宽再拉窄都不会漂移。
+/// 每张卡片最多一个编辑框。
+fn reflow_vertical(form: &NSView) {
+    let cards: Vec<Retained<NSView>> = form.subviews().iter().collect();
+    let mut base_heights = Vec::with_capacity(cards.len());
+    let mut deltas = Vec::with_capacity(cards.len());
+    for card in &cards {
+        let group = as_group(card);
+        let iv = group.ivars();
+        let base = iv.base.borrow().clone();
+        let subs: Vec<Retained<NSView>> = card.subviews().iter().collect();
+        let mut delta = 0.0;
+        for (j, v) in subs.iter().enumerate() {
+            let Ok(editor) = Retained::downcast::<SiteListEditor>(v.clone()) else { continue };
+            editor.set_height(editor.fit());
+            delta = v.frame().size.height - base[j].size.height;
+            // 同一张卡片里，编辑框下方的元素 = 基准位置 + 高度差（每次都重算，缩回时才归位）。
+            // 只改 y：宽度已由横向重排定好
+            let editor_y = base[j].origin.y;
+            for (k, s) in subs.iter().enumerate() {
+                if base[k].origin.y > editor_y + 0.5 {
+                    let mut f = s.frame();
+                    f.origin.y = base[k].origin.y + delta;
+                    s.setFrame(f);
+                }
+            }
+            break;
+        }
+        base_heights.push(iv.base_h.get());
+        deltas.push(delta);
+    }
+    let gaps: Vec<f64> = (0..cards.len())
+        .map(|i| if i + 1 < cards.len() { CARD_GAP } else { FORM_BOTTOM })
+        .collect();
+    let (ys, form_h) = stack_cards(&base_heights, &deltas, &gaps);
+    let card_w = cards.first().map(|c| c.frame().size.width).unwrap_or(0.0);
+    for (i, card) in cards.iter().enumerate() {
+        card.setFrame(NSRect::new(
+            NSPoint::new(CARD_X, ys[i]),
+            NSSize::new(card_w, base_heights[i] + deltas[i]),
+        ));
+    }
+    if (form.frame().size.height - form_h).abs() > 0.5 {
+        form.setFrameSize(NSSize::new(form.frame().size.width, form_h));
+    }
+}
+
+/// 编辑框高度变化 → 整张表单重排。回调只持有表单的弱引用：不经过 SETTINGS，
+/// 打开设置给编辑框赋值期间也不会重入借用。
+fn wire_editors(form: &NSView) {
+    for card in form.subviews().iter() {
+        for v in card.subviews().iter() {
+            let Ok(editor) = Retained::downcast::<SiteListEditor>(v.clone()) else { continue };
+            let form = Weak::from(form);
+            editor.set_on_change(Box::new(move || {
+                if let Some(form) = form.load() {
+                    layout_form(&form, form.frame().size.width);
+                }
+            }));
+        }
+    }
+}
+
+/// 按当前宽度把整张表单重排一遍（打开设置、给编辑框赋值之后调用）
+pub fn relayout_form() {
+    SETTINGS.with(|s| {
+        if let Some(sw) = s.borrow().as_ref() {
+            if let Some(form) = sw.scroll.documentView() {
+                let width = form.frame().size.width;
+                layout_form(&form, width);
+            }
+        }
+    });
 }
 
 pub struct SettingsFooterIvars;
@@ -462,6 +566,28 @@ pub fn debug_form_height() -> f64 {
     })
 }
 
+/// 自检用：第 n 个站点列表编辑框（按卡片顺序，从 0 数）
+#[allow(dead_code)]
+pub fn debug_site_editor(n: usize) -> Option<Retained<SiteListEditor>> {
+    SETTINGS.with(|s| {
+        let slot = s.borrow();
+        let sw = slot.as_ref()?;
+        let form = sw.scroll.documentView()?;
+        let mut left = n;
+        for card in form.subviews().iter() {
+            for v in card.subviews().iter() {
+                if let Ok(editor) = Retained::downcast::<SiteListEditor>(v.clone()) {
+                    if left == 0 {
+                        return Some(editor);
+                    }
+                    left -= 1;
+                }
+            }
+        }
+        None
+    })
+}
+
 /// 选择下载目录（不可手输，点「浏览…」自由选）
 pub fn choose_download_dir() {
     let Some(mtm) = MainThreadMarker::new() else { return };
@@ -494,8 +620,12 @@ pub fn choose_download_dir() {
     }
 }
 
-/// 设置分组卡片：浅灰圆角底 + 细边框（圆角 8，保持收敛）
-pub struct SettingsGroupIvars;
+/// 设置分组卡片：浅灰圆角底 + 细边框（圆角 8，保持收敛）。
+/// 记着「站点列表编辑框 1 行高时」各个子视图的位置和卡片高度，作为纵向重排的基准。
+pub struct SettingsGroupIvars {
+    base: RefCell<Vec<NSRect>>,
+    base_h: Cell<f64>,
+}
 
 define_class! {
     #[unsafe(super(NSView))]
@@ -524,9 +654,19 @@ define_class! {
     unsafe impl NSObjectProtocol for SettingsGroup {}
 }
 
+fn as_group(card: &NSView) -> Retained<SettingsGroup> {
+    Retained::downcast::<SettingsGroup>(unsafe {
+        Retained::retain(card as *const NSView as *mut NSView).unwrap()
+    })
+    .unwrap()
+}
+
 impl SettingsGroup {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = SettingsGroup::alloc(mtm).set_ivars(SettingsGroupIvars);
+        let this = SettingsGroup::alloc(mtm).set_ivars(SettingsGroupIvars {
+            base: RefCell::new(Vec::new()),
+            base_h: Cell::new(0.0),
+        });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -562,7 +702,7 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         let target: Option<&objc2::runtime::AnyObject> = delegate.as_ref().map(|d| d.as_ref());
 
         let form = crate::shell::FlippedView::new(mtm);
-        let mut outer = 16.0;
+        let mut outer = FORM_TOP;
 
         // ---- 常规 ----
         let g = SettingsGroup::new(mtm);
@@ -623,7 +763,7 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         let h = y + 10.0;
         g.setFrame(NSRect::new(NSPoint::new(CARD_X, outer), NSSize::new(CARD_W, h)));
         form.addSubview(&g);
-        outer += h + 12.0;
+        outer += h + CARD_GAP;
 
         // ---- 缓存与下载 ----
         let g = SettingsGroup::new(mtm);
@@ -698,7 +838,7 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         let h = y + 10.0;
         g.setFrame(NSRect::new(NSPoint::new(CARD_X, outer), NSSize::new(CARD_W, h)));
         form.addSubview(&g);
-        outer += h + 12.0;
+        outer += h + CARD_GAP;
 
         // ---- 浏览器标识 ----
         let g = SettingsGroup::new(mtm);
@@ -725,16 +865,19 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         g.addSubview(&ua_custom);
         y += 34.0;
 
-        card_label(mtm, &g, "兼容站点", y);
-        let ua_sites = NSTextField::new(mtm);
+        // 兼容站点：小标题单独一行，下面是占满卡片宽度的站点列表（系统标签栏）。
+        // 编辑框的高度随条目数变化（见 reflow_vertical），这里按 1 行（24）排基准。
+        let ua_label = label_wide(mtm, "兼容站点", CARD_PAD, y, 372.0);
+        ua_label.setTag(TAG_WIDE);
+        g.addSubview(&ua_label);
+        y += 26.0;
+        let ua_sites = SiteListEditor::new(mtm);
         ua_sites.setFrame(NSRect::new(
-            NSPoint::new(CARD_CTRL_X, y + 1.0),
-            NSSize::new(CARD_CTRL_W, 24.0),
+            NSPoint::new(CARD_PAD, y),
+            NSSize::new(372.0, 24.0),
         ));
-        ua_sites.setPlaceholderString(Some(&NSString::from_str("atcoder.jp（空格分隔）")));
-        ua_sites.setTag(TAG_FILL);
         g.addSubview(&ua_sites);
-        y += 34.0;
+        y += 24.0 + 8.0;
 
         let ua_note = label_wide(
             mtm,
@@ -753,7 +896,7 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         let h = y + 10.0;
         g.setFrame(NSRect::new(NSPoint::new(CARD_X, outer), NSSize::new(CARD_W, h)));
         form.addSubview(&g);
-        outer += h + 12.0;
+        outer += h + CARD_GAP;
 
         // ---- 广告过滤 ----
         let g = SettingsGroup::new(mtm);
@@ -815,7 +958,7 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         let h = y + 10.0;
         g.setFrame(NSRect::new(NSPoint::new(CARD_X, outer), NSSize::new(CARD_W, h)));
         form.addSubview(&g);
-        outer += h + 12.0;
+        outer += h + CARD_GAP;
 
         // ---- 隐私与性能 ----
         let g = SettingsGroup::new(mtm);
@@ -867,13 +1010,18 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         g.addSubview(&history_enabled);
         y += 30.0;
 
-        card_label(mtm, &g, "清理白名单", y);
-        let whitelist = NSTextField::new(mtm);
-        whitelist.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X, y + 1.0), NSSize::new(CARD_CTRL_W, 24.0)));
-        whitelist.setPlaceholderString(Some(&NSString::from_str("example.com *.163.com（空格分隔）")));
-        whitelist.setTag(TAG_FILL);
+        // 清理白名单：小标题单独一行，下面是占满卡片宽度的站点列表（同「兼容站点」）
+        let wl_label = label_wide(mtm, "清理白名单", CARD_PAD, y, 372.0);
+        wl_label.setTag(TAG_WIDE);
+        g.addSubview(&wl_label);
+        y += 26.0;
+        let whitelist = SiteListEditor::new(mtm);
+        whitelist.setFrame(NSRect::new(
+            NSPoint::new(CARD_PAD, y),
+            NSSize::new(372.0, 24.0),
+        ));
         g.addSubview(&whitelist);
-        y += 32.0;
+        y += 24.0 + 8.0;
         let wl_note = label_wide(
             mtm,
             "清空历史 / 清除 Cookie 与缓存时保留这些域名；*. 开头包含所有子域名",
@@ -890,7 +1038,16 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         let h = y + 10.0;
         g.setFrame(NSRect::new(NSPoint::new(CARD_X, outer), NSSize::new(CARD_W, h)));
         form.addSubview(&g);
-        outer += h + 4.0;
+        outer += h + FORM_BOTTOM;
+
+        // 记下纵向重排的基准（此时站点列表编辑框都是 1 行高），并接上高度变化回调
+        for card in form.subviews().iter() {
+            let group = as_group(&card);
+            let iv = group.ivars();
+            *iv.base.borrow_mut() = card.subviews().iter().map(|v| v.frame()).collect();
+            iv.base_h.set(card.frame().size.height);
+        }
+        wire_editors(&form);
 
         form.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, outer)));
 
@@ -971,6 +1128,9 @@ pub fn save_and_close() {
     SETTINGS.with(|s| {
         let slot = s.borrow();
         let Some(sw) = slot.as_ref() else { return };
+        // 按钮动作发生时字段编辑器往往还活着：先提交两个尾段，再读取控件。
+        sw.ua_sites.commit_editing();
+        sw.whitelist.commit_editing();
         let auto = sw.auto_switch.state() == 1;
         let engine = if sw.engine.indexOfSelectedItem() == 1 { "baidu" } else { "bing" };
         let homepage = sw.homepage.stringValue().to_string();
@@ -983,12 +1143,10 @@ pub fn save_and_close() {
         let history_enabled = sw.history_enabled.state() == 1;
         let new_tab_links = sw.new_tab_links.state() == 1;
         let bookmark_bar = sw.bookmark_bar.state() == 1;
-        let ua_sites = sw.ua_sites.stringValue().to_string();
-        let ua_sites = ua_sites
-            .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+        // 持久化边界不依赖 AppKit 委托一定先发生：两份列表都重新规范化、去重。
+        let ua_sites = lite_core::site_list::parse_input(&sw.ua_sites.value().join(" ")).join(" ");
+        let clear_whitelist =
+            lite_core::site_list::parse_input(&sw.whitelist.value().join(" ")).join(" ");
         let ua_index = sw.ua.indexOfSelectedItem();
         let ua_custom = sw
             .ua_custom
@@ -1020,13 +1178,7 @@ pub fn save_and_close() {
                 p.history_enabled = history_enabled;
                 p.new_tab_links = new_tab_links;
                 p.bookmark_bar_auto_hide = sw.bookmark_auto_hide.state() == 1;
-                p.clear_whitelist = sw
-                    .whitelist
-                    .stringValue()
-                    .to_string()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                p.clear_whitelist = clear_whitelist;
                 let subs = sw.adblock_subs.stringValue().to_string();
                 let subs = subs.split_whitespace().collect::<Vec<_>>().join(" ");
                 if !subs.is_empty() {
@@ -1144,5 +1296,31 @@ fn fmt_time(secs: u64) -> String {
             tm.tm_hour,
             tm.tm_min
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cards_stack_below_each_other_with_their_gaps() {
+        let gaps = [CARD_GAP, CARD_GAP, FORM_BOTTOM];
+        let (ys, h) = stack_cards(&[100.0, 80.0, 50.0], &[0.0; 3], &gaps);
+        assert_eq!(ys, vec![16.0, 128.0, 220.0]);
+        assert_eq!(h, 274.0);
+    }
+
+    #[test]
+    fn taller_cards_push_the_rest_down() {
+        let gaps = [CARD_GAP, CARD_GAP, FORM_BOTTOM];
+        let (ys, h) = stack_cards(&[100.0, 80.0, 50.0], &[64.0, 0.0, 32.0], &gaps);
+        assert_eq!(ys, vec![16.0, 192.0, 284.0]);
+        assert_eq!(h, 370.0);
+    }
+
+    #[test]
+    fn no_cards_leaves_only_the_top_margin() {
+        assert_eq!(stack_cards(&[], &[], &[]), (Vec::new(), FORM_TOP));
     }
 }

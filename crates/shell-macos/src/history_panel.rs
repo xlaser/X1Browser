@@ -31,6 +31,10 @@ const PAD: f64 = 16.0;
 const TIME_RIGHT_PAD: f64 = 40.0;
 /// 悬停时行尾删除按钮的边长
 const ACTION: f64 = 20.0;
+/// 行首网站图标的边长
+const ICON_PT: f64 = crate::favicon::ICON_PT;
+/// 图标与文字之间的间距
+const ICON_TEXT_GAP: f64 = 10.0;
 const BTN_H: f64 = 28.0;
 const CHECK: f64 = 16.0;
 
@@ -553,6 +557,21 @@ fn time_x(width: f64, text_width: f64) -> f64 {
     width - TIME_RIGHT_PAD - text_width
 }
 
+/// 一行里（图标左缘, 文字左缘）的横坐标。编辑模式在前面多一个复选框，图标和文字一起右移。
+fn row_x(editing: bool) -> (f64, f64) {
+    let icon_x = PAD + if editing { CHECK + 10.0 } else { 0.0 };
+    (icon_x, icon_x + ICON_PT + ICON_TEXT_GAP)
+}
+
+/// 行首的网站图标（垂直居中）。图标按需异步取：还没取到、或这个站点没有图标时先画地球。
+unsafe fn draw_site_icon(url: &str, x: f64, y: f64) {
+    let rect = NSRect::new(
+        NSPoint::new(x, y + (ROW_H - ICON_PT) / 2.0),
+        NSSize::new(ICON_PT, ICON_PT),
+    );
+    crate::tabbar::draw_favicon(crate::favicon::site_icon(url).as_deref(), rect);
+}
+
 /// 悬停时行尾的删除按钮（在时间列右侧的留白里）
 fn action_rect(width: f64, y: f64) -> NSRect {
     NSRect::new(
@@ -627,13 +646,14 @@ unsafe fn draw_list(items: &[Item], hover: Option<i64>, width: f64, bounds: NSRe
                         NSSize::new(width, ROW_H),
                     ));
                 }
-                let text_x = PAD + if editing { CHECK + 10.0 } else { 0.0 };
+                let (icon_x, text_x) = row_x(editing);
                 let t = time_label(e.ts);
                 let ttw = text_width(&t, 11.0);
                 let time_x = time_x(width, ttw);
                 // 标题/网址截断宽度必须减去时间列，否则长标题与时间重叠
                 let tw = (time_x - 12.0 - text_x).max(40.0);
                 let title = if e.title.is_empty() { e.url.clone() } else { e.title.clone() };
+                draw_site_icon(&e.url, icon_x, y);
                 draw_text(&truncate(&title, tw, 13.0), text_x, y + 7.0, 13.0, false, &gray(0.14));
                 draw_text(&truncate(&e.url, tw, 11.0), text_x, y + 26.0, 11.0, false, &gray(0.45));
                 draw_text(&t, time_x, y + 7.0, 11.0, false, &gray(0.55));
@@ -1128,6 +1148,15 @@ fn open_entry(url: &str) {
     });
 }
 
+/// 站点图标到了：列表重绘（图标按需异步取，取到前先画地球）
+pub fn icons_changed() {
+    LIST.with(|l| {
+        if let Some(list) = l.borrow().as_ref() {
+            list.setNeedsDisplay(true);
+        }
+    });
+}
+
 /// 每次打开抽屉回到浏览模式
 pub fn reset_editing() {
     EDITING.with(|e| e.set(false));
@@ -1463,13 +1492,20 @@ mod preview {
     fn render_history_preview() {
         use objc2::AnyThread;
         use objc2_app_kit::{NSBitmapImageRep, NSBitmapImageFileType, NSImage};
+        // 网站图标不联网、图标库建在临时 HOME 里：知乎、GitHub 有图标，其余站点没有（画地球）
+        let _home = crate::favicon::preview_support::TempHome::new("history");
         objc2::rc::autoreleasepool(|_| unsafe {
             let now = now_ts();
             let entries = vec![
                 Entry { id: 1, ts: now, url: "https://www.zhihu.com/signin".into(), title: "知乎 - 有问题，就会有答案".into() },
                 Entry { id: 2, ts: now - 3600, url: "https://github.com/xlaser/X1Browser".into(), title: "GitHub - xlaser/X1Browser".into() },
+                Entry { id: 4, ts: now - 7200, url: "https://news.ycombinator.com/".into(), title: "Hacker News".into() },
                 Entry { id: 3, ts: now - 86_400, url: "https://example.com/a/very/long/url/that/should/be/truncated".into(), title: "一个很长很长的页面标题用于核查标题与时间是否还会重叠".into() },
             ];
+            crate::favicon::preview_support::load_icons(&[
+                ("https://www.zhihu.com", [0x00, 0x84, 0xFF]),
+                ("https://github.com", [0x24, 0x29, 0x2E]),
+            ]);
             let items = build_items(&entries);
             for (name, w, edit) in [("browse-440", 440.0, false), ("edit-440", 440.0, true), ("browse-320", 320.0, false)] {
                 EDITING.with(|e| e.set(edit));
@@ -1541,6 +1577,18 @@ mod layout_tests {
     }
 
     #[test]
+    fn row_places_icon_before_text() {
+        // 浏览：图标贴左内边距，文字在图标右侧 10pt
+        assert_eq!(row_x(false), (16.0, 42.0));
+        // 编辑：前面多一个复选框，图标和文字一起右移
+        assert_eq!(row_x(true), (42.0, 68.0));
+        for editing in [false, true] {
+            let (icon_x, text_x) = row_x(editing);
+            assert!(text_x - icon_x > crate::favicon::ICON_PT, "文字压到图标 editing={editing}");
+        }
+    }
+
+    #[test]
     fn time_column_clears_scroller_and_hover_action() {
         for w in [320.0, 360.0, 440.0, 900.0] {
             let tw = text_width("03:56", 11.0);
@@ -1551,8 +1599,8 @@ mod layout_tests {
             let action = action_rect(w, 0.0);
             assert!(action.origin.x - (x + tw) >= 4.0, "时间压到删除按钮 {w}");
             assert!(action.origin.x + action.size.width <= w - PAD + 0.001, "删除按钮贴边 {w}");
-            // 时间列左边仍给标题留出足够宽度
-            assert!(x - 12.0 - PAD >= 200.0, "时间列挤占标题 {w}");
+            // 时间列左边仍给标题留出足够宽度（编辑模式文字最靠右）
+            assert!(x - 12.0 - row_x(true).1 >= 160.0, "时间列挤占标题 {w}");
         }
     }
 

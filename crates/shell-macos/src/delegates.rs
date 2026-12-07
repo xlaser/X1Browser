@@ -53,7 +53,7 @@ define_class! {
             with_shell(|sh| {
                 sh.sync_url_now(web_view);
                 if let Some(t) = sh.tab_for_webview(web_view) {
-                    crate::favicon::reset(&t);
+                    crate::favicon::reset(&t, web_view);
                     sh.tabbar.setNeedsDisplay(true);
                 }
             });

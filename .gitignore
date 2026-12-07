@@ -18,3 +18,4 @@ target/
 # 工具脚本缓存
 .mimosa/
 .zcode/
+.superpowers/

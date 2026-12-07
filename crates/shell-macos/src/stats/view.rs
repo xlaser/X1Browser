@@ -339,7 +339,7 @@ fn process_sort_geometry(width: f64) -> ProcessSortGeometry {
         same_line_right
     };
     let name_x = right - name_width;
-    let memory_x = name_x - name_width - PROCESS_CONTROL_GAP * 2.0 - metrics.separator_width;
+    let memory_x = name_x - memory_width - PROCESS_CONTROL_GAP * 2.0 - metrics.separator_width;
     let top = if second_line {
         HEADER_CONTROL_TOP + PROCESS_SORT_LINE_H
     } else {
@@ -1550,6 +1550,27 @@ pub fn plan_section_redraw(
     }
 }
 
+/// 进程区画几行、要不要画展开行。渲染、布局、命中、悬停提示都从这里取：
+/// 各处口径一旦不一致，展开行或口径行就会溢出区段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessRowsPlan {
+    pub shown: usize,
+    pub can_expand: bool,
+}
+
+/// `total` 是筛选后的进程总数。折叠时最多显示 `PROCESS_COLLAPSED_ROWS` 行，
+/// 超过这个数才画展开行；口径行只在有展开行时才多留一段高度。
+pub fn process_rows_plan(total: usize, expanded: bool) -> ProcessRowsPlan {
+    ProcessRowsPlan {
+        shown: if expanded {
+            total
+        } else {
+            total.min(PROCESS_COLLAPSED_ROWS)
+        },
+        can_expand: total > PROCESS_COLLAPSED_ROWS,
+    }
+}
+
 /// 进程区高度只取决于显示行数和能否展开；没有快照时按空状态排版。
 pub fn process_layout_counts_for(
     snapshot: Option<&StatsSnapshot>,
@@ -1561,12 +1582,8 @@ pub fn process_layout_counts_for(
     };
     // 行数与排序方式无关。
     let total = visible_processes(snapshot, filter, ProcessSort::BY_MEMORY).len();
-    let visible = if expanded {
-        total
-    } else {
-        total.min(PROCESS_COLLAPSED_ROWS)
-    };
-    (visible, total > PROCESS_COLLAPSED_ROWS)
+    let plan = process_rows_plan(total, expanded);
+    (plan.shown, plan.can_expand)
 }
 
 /// 悬停读数只取决于最近的样本。
@@ -1769,14 +1786,8 @@ fn process_tooltip_at(state: &DashboardState, point: (f64, f64), width: f64) -> 
             ProcessFilter::Web => process.category == ProcessCategory::Web,
         })
         .count();
-    let row_count = if state.expanded {
-        total
-    } else {
-        total.min(PROCESS_COLLAPSED_ROWS)
-    };
-    let ProcessHit::Row(index) =
-        process_hit(point, width, row_count, total > PROCESS_COLLAPSED_ROWS)
-    else {
+    let plan = process_rows_plan(total, state.expanded);
+    let ProcessHit::Row(index) = process_hit(point, width, plan.shown, plan.can_expand) else {
         return None;
     };
     visible_processes(snapshot, state.filter, state.sort)
@@ -1934,11 +1945,8 @@ fn render_processes(bounds: NSRect) {
             let total = rows.len();
             // 排序方向一变第一行就不再是最大值，条形必须按全部行里的最大值换算。
             let max_bytes = rows.iter().map(|row| row.bytes).max().unwrap_or(0);
-            let shown: Vec<_> = if state.expanded {
-                rows.iter().copied().collect()
-            } else {
-                rows.iter().copied().take(PROCESS_COLLAPSED_ROWS).collect()
-            };
+            let plan = process_rows_plan(total, state.expanded);
+            let shown: Vec<_> = rows.iter().copied().take(plan.shown).collect();
             if shown.is_empty() {
                 let row = process_row_geometry(width, 0);
                 draw_baseline_with_font(
@@ -2015,7 +2023,7 @@ fn render_processes(bounds: NSRect) {
                     &gray(0.14),
                 );
             }
-            if total > PROCESS_COLLAPSED_ROWS {
+            if plan.can_expand {
                 let label = if state.expanded {
                     "收起".to_string()
                 } else {
@@ -2030,7 +2038,7 @@ fn render_processes(bounds: NSRect) {
                     &NSColor::systemBlueColor(),
                 );
             }
-            render_process_footer(width, shown.len(), total > 3);
+            render_process_footer(width, shown.len(), plan.can_expand);
         });
     }
 }
@@ -2552,7 +2560,9 @@ mod layout_tests {
 
     #[test]
     fn process_columns_never_overlap_at_supported_widths() {
-        for visible_width in [263.0, 280.0, 440.0, 519.0, 520.0, 526.0, 640.0, 1200.0] {
+        for visible_width in [
+            263.0, 280.0, 320.0, 440.0, 519.0, 520.0, 526.0, 640.0, 1200.0,
+        ] {
             let c = columns(visible_width, 66.0);
             assert!(c.label_x >= 0.0);
             assert!(c.label_width > 20.0);
@@ -3030,6 +3040,7 @@ mod layout_tests {
         for (width, label, bar) in [
             (263.0, 95.0, 64.0),
             (280.0, 106.0, 70.0),
+            (320.0, 130.0, 86.0),
             (440.0, 190.0, 146.0),
             (519.0, 190.0, 225.0),
             (520.0, 190.0, 226.0),
@@ -3124,7 +3135,7 @@ mod layout_tests {
             assert_eq!(process_rows_top(width), SECTION_CONTENT_TOP);
         }
         // 标题右侧放不下时退到第二行，进程行下移一行。
-        for width in [263.0, 280.0] {
+        for width in [263.0, 280.0, 320.0] {
             let sort = process_sort_geometry(width);
             assert!(sort.second_line, "width={width}");
             assert!((sort.cells[0].cell.origin.x - 18.0).abs() < 0.01);
@@ -3226,6 +3237,36 @@ mod layout_tests {
     }
 
     #[test]
+    fn shown_rows_and_expander_come_from_one_place() {
+        // 4、5 个进程折叠时刚好放得下：不画展开行，口径行也不能给它预留高度。
+        for total in [0usize, 1, 4, 5] {
+            assert_eq!(
+                process_rows_plan(total, false),
+                ProcessRowsPlan {
+                    shown: total,
+                    can_expand: false
+                }
+            );
+        }
+        for total in [6usize, 8] {
+            assert_eq!(
+                process_rows_plan(total, false),
+                ProcessRowsPlan {
+                    shown: 5,
+                    can_expand: true
+                }
+            );
+            assert_eq!(
+                process_rows_plan(total, true),
+                ProcessRowsPlan {
+                    shown: total,
+                    can_expand: true
+                }
+            );
+        }
+    }
+
+    #[test]
     fn hover_redraws_only_when_the_nearest_sample_changes() {
         let mut state = DashboardState::default();
         for (seconds, mb) in [(0, 100), (10, 110), (20, 125)] {
@@ -3318,7 +3359,9 @@ mod layout_tests {
 
     #[test]
     fn all_sections_share_content_edges_and_title_baseline() {
-        for width in [263.0, 280.0, 440.0, 519.0, 520.0, 526.0, 640.0, 1200.0] {
+        for width in [
+            263.0, 280.0, 320.0, 440.0, 519.0, 520.0, 526.0, 640.0, 1200.0,
+        ] {
             let content = content_grid(width);
             let title = section_title_geometry(width);
             assert_eq!(content.left, 18.0);
@@ -3755,6 +3798,40 @@ pub(crate) mod preview {
         }
     }
 
+    /// 进程区底部与分隔线之间必须是空白。渲染时如果给口径行多留或少留了高度
+    /// （例如与布局对「是否显示展开行」的判断不一致），文字会先挤到这里。
+    /// 进程区是最后一个区段，溢出的内容不会被后面区段的背景盖掉。
+    unsafe fn assert_process_section_bottom_is_clear(
+        representation: &NSBitmapImageRep,
+        section: NSRect,
+        document: NSRect,
+        label: &str,
+    ) {
+        let scale = representation.pixelsWide() as f64 / document.size.width;
+        let bottom = section.origin.y + section.size.height;
+        // 分隔线占区段最后一像素：它上方 2～8pt，以及图内时它下方 1～6pt，
+        // 都应是空白。
+        let offsets = [
+            -8.0, -6.0, -4.0, -3.0, -2.5, -2.0, -1.75, -1.5, 1.5, 3.0, 4.5, 6.0,
+        ];
+        for offset in offsets {
+            let y = ((bottom + offset) * scale) as isize;
+            if y < 0 || y >= representation.pixelsHigh() {
+                continue;
+            }
+            let mut x = 0;
+            while x < representation.pixelsWide() {
+                let color = representation.colorAtX_y(x, y).expect("像素");
+                assert!(
+                    color.redComponent() >= 0.97,
+                    "{label}: 进程区底部 {offset:+.1}pt 处（x={}）有内容，文字溢出了区段",
+                    x as f64 / scale
+                );
+                x += 2;
+            }
+        }
+    }
+
     unsafe fn render_fixture(
         mtm: MainThreadMarker,
         requested_width: f64,
@@ -3814,6 +3891,12 @@ pub(crate) mod preview {
         let representation = NSBitmapImageRep::imageRepWithData(&tiff).expect("位图");
         let corner = representation.colorAtX_y(0, 0).expect("左上角像素");
         assert!(corner.alphaComponent() > 0.99, "离屏预览不能是透明空图");
+        assert_process_section_bottom_is_clear(
+            &representation,
+            content.processes.frame(),
+            bounds,
+            path,
+        );
         let properties: Retained<NSDictionary<_, _>> = NSDictionary::new();
         let png = representation
             .representationUsingType_properties(NSBitmapImageFileType::PNG, &properties)
@@ -3833,7 +3916,8 @@ pub(crate) mod preview {
         let mtm = MainThreadMarker::new().expect("离屏预览必须在应用主线程运行");
         objc2::rc::autoreleasepool(|_| unsafe {
             // 只创建离屏 NSView/NSImage，不创建窗口；由 stats_selftest 主线程模式调用。
-            for width in [280.0, 440.0, 519.0, 520.0, 526.0, 640.0, 1200.0] {
+            // 320pt 是抽屉能拖到的最小宽度。
+            for width in [280.0, 320.0, 440.0, 519.0, 520.0, 526.0, 640.0, 1200.0] {
                 let path = format!("/tmp/lite-stats-{width:.0}.png");
                 render_fixture(mtm, width, full_state(Some(1)), &path, width == 280.0);
             }

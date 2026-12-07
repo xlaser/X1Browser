@@ -241,6 +241,8 @@ struct RedrawCounters {
     summary_trend: u64,
     composition: u64,
     processes: u64,
+    /// 进程区收到的全部重绘请求，含交互触发的那部分。
+    process_requests: u64,
 }
 
 thread_local! {
@@ -251,6 +253,12 @@ thread_local! {
     /// 屏幕上最后一次呈现所依据的快照。关闭期间的采样不更新它：下次可见时要和
     /// 「画面上已有的内容」比较，而不是和最后一次采样比较。
     static PRESENTED: RefCell<Option<StatsSnapshot>> = const { RefCell::new(None) };
+}
+
+/// 请求重绘进程区并计数。
+fn request_process_redraw(content: &view::StatsContent) {
+    count_redraw(|counters| counters.process_requests += 1);
+    content.redraw_processes();
 }
 
 fn count_redraw(update: impl FnOnce(&mut RedrawCounters)) {
@@ -292,6 +300,14 @@ pub fn debug_sections_match_layout() -> bool {
             .as_ref()
             .is_some_and(|content| content.sections_match_layout())
     })
+}
+
+/// 不上屏自检用：进程区累计收到的重绘请求数，交互与采样都算。
+/// 不上屏时读不到视图自己的「待重绘」标记，所以用计数来验证交互确实发了请求。
+#[doc(hidden)]
+#[allow(dead_code)] // 由不上屏自检使用。
+pub fn debug_process_redraw_requests() -> u64 {
+    REDRAW_COUNTERS.with(|cell| cell.get().process_requests)
 }
 
 /// 不上屏自检的真实主线程离屏预览入口。
@@ -348,7 +364,7 @@ pub(super) fn set_filter(filter: ProcessFilter) {
     update_layout();
     WINDOW.with(|slot| {
         if let Some(content) = slot.borrow().as_ref() {
-            content.redraw_processes();
+            request_process_redraw(content);
         }
     });
 }
@@ -361,7 +377,7 @@ pub(super) fn set_sort(sort: ProcessSort) {
     // 行数不变，布局不用动，只重绘进程区。
     WINDOW.with(|slot| {
         if let Some(content) = slot.borrow().as_ref() {
-            content.redraw_processes();
+            request_process_redraw(content);
         }
     });
 }
@@ -371,7 +387,7 @@ pub(super) fn toggle_process_expansion() {
     update_layout();
     WINDOW.with(|slot| {
         if let Some(content) = slot.borrow().as_ref() {
-            content.redraw_processes();
+            request_process_redraw(content);
         }
     });
 }
@@ -445,7 +461,7 @@ fn sample_and_maybe_redraw(visible: bool, full: bool) {
                 content.redraw_composition();
             }
             if plan.processes {
-                content.redraw_processes();
+                request_process_redraw(content);
             }
         }
     });

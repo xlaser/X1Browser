@@ -220,27 +220,37 @@ fn main() {
             sections_at_open.0, sections.0, sections.1, sections.2
         );
 
-        // 切换排序：不采样，行数与布局不变，也不计入采样触发的重绘。
+        // 切换排序：不采样，行数与布局不变，并且每次都请求重绘进程区。
         let before_sort = stats::debug_counters();
-        let sections_before_sort = stats::debug_redraw_sections();
-        for sort in [
+        let requests = stats::debug_process_redraw_requests();
+        for (index, sort) in [
             stats::ProcessSort::BY_NAME,
             stats::ProcessSort::BY_NAME.flipped(),
             stats::ProcessSort::BY_MEMORY,
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             stats::set_sort(sort);
             assert_eq!(stats::debug_counters(), before_sort, "切换排序不得触发采样");
+            assert_eq!(
+                stats::debug_process_redraw_requests(),
+                requests + index as u64 + 1,
+                "切换排序必须请求重绘进程区"
+            );
             assert!(
                 stats::debug_sections_match_layout(),
                 "切换排序后各区段排版必须一致"
             );
         }
+        // 排序没变就不必重绘。
+        stats::set_sort(stats::ProcessSort::BY_MEMORY);
         assert_eq!(
-            stats::debug_redraw_sections(),
-            sections_before_sort,
-            "切换排序不计入采样触发的重绘"
+            stats::debug_process_redraw_requests(),
+            requests + 3,
+            "排序未变化时不得请求重绘"
         );
-        println!("切换排序 3 次: 不采样，排版不变");
+        println!("切换排序 3 次: 不采样，排版不变，每次都请求重绘进程区");
 
         // 可见采样间隔为 2 秒：打开采样后 1.5 秒内不得再采样，之后必须采到。
         let quiet_until = Instant::now() + Duration::from_millis(1500);

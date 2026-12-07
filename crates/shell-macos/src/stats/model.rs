@@ -568,6 +568,12 @@ mod tests {
         ]);
         let position =
             |names: &[&str], name: &str| names.iter().position(|found| *found == name).unwrap();
+        let pids_of = |sort: ProcessSort| -> Vec<i32> {
+            visible_processes(&snapshot, ProcessFilter::All, sort)
+                .into_iter()
+                .map(|process| process.pid)
+                .collect()
+        };
         // 内存相同（50、20 各一对）时按 PID 升序，保证顺序确定。
         assert_eq!(
             names_of(&snapshot, ProcessSort::BY_MEMORY),
@@ -619,6 +625,31 @@ mod tests {
             position(&name_desc, "Beta") < position(&name_desc, "alpha"),
             "{name_desc:?}"
         );
+        // 名称相同的进程，两个方向下都按 PID 升序。
+        for sort in [
+            ProcessSort::BY_NAME,
+            ProcessSort::BY_NAME.clicked(ProcessSortKey::Name),
+        ] {
+            assert_eq!(
+                pids_of(sort)
+                    .into_iter()
+                    .filter(|pid| *pid >= 25)
+                    .collect::<Vec<_>>(),
+                [25, 26],
+                "{sort:?}"
+            );
+        }
+        // 名称各不相同时，降序就是升序的整体反转，与系统区域无关。
+        fn distinct<'a>(names: &[&'a str]) -> Vec<&'a str> {
+            names
+                .iter()
+                .copied()
+                .filter(|name| *name != "same" && *name != "X1Browser（本体）")
+                .collect()
+        }
+        let mut reversed = distinct(&name_asc);
+        reversed.reverse();
+        assert_eq!(reversed, distinct(&name_desc));
     }
 
     #[test]

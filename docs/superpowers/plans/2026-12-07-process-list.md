@@ -50,7 +50,7 @@
 - Changes: `process_display(snapshot, filter, shown, sort)`。
 - Changes: `process_content_changed(old, new, filter, expanded, sort) -> bool`。
 
-- [ ] **Step 1: 写排序与点击语义的失败测试**
+- [x] **Step 1: 写排序与点击语义的失败测试**
 
 在 `model.rs` 的 `tests` 模块里加一个带 PID 的快照构造，再写两个测试：
 
@@ -139,12 +139,12 @@
     }
 ```
 
-- [ ] **Step 2: 运行并确认失败**
+- [x] **Step 2: 运行并确认失败**
 
 Run: `cargo test -p shell-macos stats::model`
 Expected: 编译失败，缺少 `ProcessSort`、`ProcessSortKey`，且 `visible_processes` 参数个数不符。
 
-- [ ] **Step 3: 实现排序类型与带排序的筛选**
+- [x] **Step 3: 实现排序类型与带排序的筛选**
 
 `Cargo.toml` 的 `objc2-foundation` features 里，在 `"NSString"` 后面加上 `"NSObjCRuntime"`。
 
@@ -271,7 +271,7 @@ pub fn visible_processes(
 
 把 `view.rs` 里现有的 `visible_processes(x, filter)` 调用（`process_display`、`process_layout_counts_for`、`process_tooltip_at`、`render_processes` 和测试）全部加上第三个参数。`process_display` 与 `process_content_changed` 各加一个末尾参数 `sort: ProcessSort` 并向下传递，`stats.rs` 的调用点传 `state.sort`；其余调用点先传 `ProcessSort::BY_MEMORY`，`process_tooltip_at` 与 `render_processes` 里用 `state.sort`。`model.rs` 里已有的测试调用同样加 `ProcessSort::BY_MEMORY`。顶部导入补上 `ProcessSort`、`ProcessSortKey`。
 
-- [ ] **Step 4: 运行测试并提交**
+- [x] **Step 4: 运行测试并提交**
 
 Run: `cargo test -p shell-macos stats::` 与 `cargo check --workspace --all-targets`
 Expected: 全部通过、零警告（界面行为与改动前完全一致）。
@@ -294,7 +294,7 @@ git commit -m "feat(macos): 进程列表支持按名称排序与升降序"
 - Changes: `columns(width, measured_value_width)` 的 `label_width` 规则。
 - Changes: `process_display` 与 `render_processes` 的条形基准。
 
-- [ ] **Step 1: 写列宽、条形基准与折叠行数的失败测试**
+- [x] **Step 1: 写列宽、条形基准与折叠行数的失败测试**
 
 在 `view.rs` 的 `layout_tests` 里加：
 
@@ -434,12 +434,12 @@ git commit -m "feat(macos): 进程列表支持按名称排序与升降序"
     }
 ```
 
-- [ ] **Step 2: 运行并确认失败**
+- [x] **Step 2: 运行并确认失败**
 
 Run: `cargo test -p shell-macos stats::`
 Expected: 列宋试取到的还是旧值（440pt 名称 108、条形 217），折叠行数与条形基准的断言失败。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 ```rust
 const PROCESS_COLLAPSED_ROWS: usize = 5;
@@ -486,7 +486,7 @@ pub fn columns(width: f64, measured_value_width: f64) -> Columns {
     let max_bytes = rows.iter().map(|row| row.bytes).max().unwrap_or(0);
 ```
 
-- [ ] **Step 4: 运行测试并提交**
+- [x] **Step 4: 运行测试并提交**
 
 Run: `cargo test -p shell-macos stats::`
 Expected: 全部通过。列宽规则变了，`shared_suffix_is_fully_reserved_even_at_263_points` 等既有断言继续成立。
@@ -512,7 +512,7 @@ git commit -m "feat(macos): 进程区折叠显示五行并加宽名称列"
 - Produces: `ProcessHit::Sort(ProcessSortKey)`。
 - Produces: `stats::set_sort(ProcessSort)`，导出 `stats::ProcessSort`。
 
-- [ ] **Step 1: 写控件几何、命中与标题文案的失败测试**
+- [x] **Step 1: 写控件几何、命中与标题文案的失败测试**
 
 ```rust
     #[test]
@@ -597,12 +597,12 @@ git commit -m "feat(macos): 进程区折叠显示五行并加宽名称列"
     }
 ```
 
-- [ ] **Step 2: 运行并确认失败**
+- [x] **Step 2: 运行并确认失败**
 
 Run: `cargo test -p shell-macos stats::`
 Expected: 编译失败，缺少 `process_sort_geometry`、`process_rows_top`、`process_title`、`ProcessHit::Sort`。
 
-- [ ] **Step 3: 实现几何、行起始位置与命中**
+- [x] **Step 3: 实现几何、行起始位置与命中**
 
 常量：
 
@@ -818,7 +818,7 @@ fn process_sort_hit(point: (f64, f64), geometry: ProcessSortGeometry) -> Option<
 }
 ```
 
-- [ ] **Step 4: 实现绘制、标题文案与显示键**
+- [x] **Step 4: 实现绘制、标题文案与显示键**
 
 在 `draw_process_filters` 之后加：
 
@@ -942,7 +942,7 @@ pub(super) fn set_sort(sort: ProcessSort) {
 }
 ```
 
-- [ ] **Step 5: 更新依赖行起始位置的既有测试**
+- [x] **Step 5: 更新依赖行起始位置的既有测试**
 
 - `process_footer_reserves_one_truncated_line_below_rows_and_expander`：`process_height(0, false)` 等四个调用改为 `process_height(440.0, …)`，数值不变；循环里的 `rows_bottom` 改为 `process_rows_top(263.0) + row_count.max(1) as f64 * PROCESS_ROW_H + expander`，`process_height(row_count, can_expand)` 改为 `process_height(263.0, row_count, can_expand)`。
 - `zero_row_states_reserve_state_text_without_fake_process_rows`：`process_height(row_count, can_expand)` 与 `process_height(1, false)` 改为 `process_height(440.0, …)`；`process_row_geometry(0)` 改为 `process_row_geometry(440.0, 0)`；`text_top >= PROCESS_ROWS_TOP` 改为 `text_top >= process_rows_top(440.0)`。
@@ -951,7 +951,7 @@ pub(super) fn set_sort(sort: ProcessSort) {
 - `process_hit_matches_filter_rows_and_expander`：`PROCESS_ROWS_TOP` 改为 `process_rows_top(440.0)`。
 - 预览模块 `assert_layout_idempotent` 不变（它通过 `section_frames` 间接取行起始位置）。
 
-- [ ] **Step 6: 运行测试、出预览并提交**
+- [x] **Step 6: 运行测试、出预览并提交**
 
 Run: `cargo test -p shell-macos stats::`、`cargo check --workspace --all-targets`、`LITE_STATS_PREVIEW=1 cargo run -p shell-macos --example stats_selftest`
 Expected: 全部通过、零警告。在预览 fixture 列表里加：
@@ -983,7 +983,7 @@ git commit -m "feat(macos): 进程区标题行内增加排序切换"
 - Modify: `crates/shell-macos/examples/stats_selftest.rs`
 - Modify: `docs/superpowers/specs/2026-12-07-process-list-design.md`（状态行）
 
-- [ ] **Step 1: 自检覆盖切换排序**
+- [x] **Step 1: 自检覆盖切换排序**
 
 在「三档连续切换」之后加：
 
@@ -1012,7 +1012,7 @@ pub fn debug_sort_name_key() -> model::ProcessSortKey {
 ```
 
 
-- [ ] **Step 2: 最终验证**
+- [x] **Step 2: 最终验证**
 
 Run:
 
@@ -1026,6 +1026,16 @@ LITE_STATS_PREVIEW=1 cargo run -p shell-macos --example stats_selftest
 
 Expected: 零警告、零失败；两个自检退出码 0；预览全部生成。
 
-- [ ] **Step 3: 提交**
+- [x] **Step 3: 提交**
 
 设计文档状态行改为「已实施」。提交自检与设计文档的收尾修改，推送前确认 `git status --short` 为空。
+
+---
+
+## 实施记录（2026-12-07）
+
+- **排序文字在格子内居中**：计划是左对齐。左对齐时未激活项（不带箭头）右侧会多出约 10pt 空白，排序组到筛选组的视觉间隔随激活项在 35pt 与 46pt 之间跳；改为居中后位置固定、留白对称。
+- **`ProcessSort::flipped`**：翻转方向做成通用方法，`clicked` 复用它；自检据此翻转方向，不需要额外导出排序键类型或调试取值函数（计划里的 `debug_sort_name_key` 未采用）。
+- **字体度量统一缓存**：格子宽、分隔符宽、标题宽一并放进 `process_sort_metrics()`，鼠标命中检测不重复测量。
+- **悬停提示行数**：初版把折叠行数改到 5 时漏了悬停提示（仍写死 3 行），第 4、5 行没有提示；已改为共用折叠行数，并先判断指针是否落在行上再排序。
+- **趋势功能复审的加固一并完成**：哪些区段需要重绘改为纯函数 `plan_section_redraw` 并加单测（打开时恒整幅重绘）；状态自检的打开、关闭、重开改走 `toggle_drawer` / `show_drawer` / `hide_drawer`，与工具栏按钮是同一个入口。

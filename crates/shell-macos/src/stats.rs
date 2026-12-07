@@ -412,29 +412,20 @@ fn sample_and_maybe_redraw(visible: bool, full: bool) {
         return;
     }
 
-    let (composition_dirty, process_dirty) = if full {
-        (true, true)
-    } else {
-        // 以屏幕上已呈现的快照为基准：显示内容没变的区段不必重绘。
-        let presented = PRESENTED.with(|slot| slot.borrow().clone());
+    // 以屏幕上已呈现的快照为基准：显示内容没变的区段不必重绘。
+    let plan = PRESENTED.with(|presented| {
         STATS.with(|slot| {
             let state = slot.borrow();
-            // 采样失败时快照保持不变：只有总览需要显示旧快照提示。
-            let Some(new) = state.snapshot.as_ref() else {
-                return (false, false);
-            };
-            (
-                view::composition_changed(presented.as_ref(), new),
-                view::process_content_changed(
-                    presented.as_ref(),
-                    new,
-                    state.filter,
-                    state.expanded,
-                    state.sort,
-                ),
+            view::plan_section_redraw(
+                presented.borrow().as_ref(),
+                state.snapshot.as_ref(),
+                state.filter,
+                state.expanded,
+                state.sort,
+                full,
             )
         })
-    };
+    });
     PRESENTED.with(|slot| {
         *slot.borrow_mut() = STATS.with(|slot| slot.borrow().snapshot.clone());
     });
@@ -446,14 +437,14 @@ fn sample_and_maybe_redraw(visible: bool, full: bool) {
             count_redraw(|counters| {
                 counters.batches += 1;
                 counters.summary_trend += 1;
-                counters.composition += u64::from(composition_dirty);
-                counters.processes += u64::from(process_dirty);
+                counters.composition += u64::from(plan.composition);
+                counters.processes += u64::from(plan.processes);
             });
             content.redraw_summary_and_trend();
-            if composition_dirty {
+            if plan.composition {
                 content.redraw_composition();
             }
-            if process_dirty {
+            if plan.processes {
                 content.redraw_processes();
             }
         }

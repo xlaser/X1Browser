@@ -1514,6 +1514,42 @@ pub fn process_content_changed(
     })
 }
 
+/// 一次可见采样后，构成区和进程区是否需要重绘。总览和趋势每次都重绘，不在此列。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RedrawPlan {
+    pub composition: bool,
+    pub processes: bool,
+}
+
+/// `presented` 是屏幕上最后一次呈现所依据的快照；`full` 用于打开抽屉：
+/// 关闭期间画面可能落后于多次采样，所以打开时无条件整幅重绘。
+pub fn plan_section_redraw(
+    presented: Option<&StatsSnapshot>,
+    current: Option<&StatsSnapshot>,
+    filter: ProcessFilter,
+    expanded: bool,
+    sort: ProcessSort,
+    full: bool,
+) -> RedrawPlan {
+    if full {
+        return RedrawPlan {
+            composition: true,
+            processes: true,
+        };
+    }
+    let Some(current) = current else {
+        // 采样失败时快照保持不变：只有总览需要显示旧快照提示。
+        return RedrawPlan {
+            composition: false,
+            processes: false,
+        };
+    };
+    RedrawPlan {
+        composition: composition_changed(presented, current),
+        processes: process_content_changed(presented, current, filter, expanded, sort),
+    }
+}
+
 /// 进程区高度只取决于显示行数和能否展开；没有快照时按空状态排版。
 pub fn process_layout_counts_for(
     snapshot: Option<&StatsSnapshot>,
@@ -3154,6 +3190,39 @@ mod layout_tests {
         assert_eq!(by_memory.rows[0].name, "乙");
         assert_eq!(by_name.rows[0].name, "甲");
         assert_ne!(by_memory, by_name);
+    }
+
+    #[test]
+    fn opening_always_redraws_everything_while_sampling_only_redraws_changes() {
+        let mib = MIB_FOR_TEST;
+        let shown = snapshot_for_test(100, 80 * mib, &[(20, 20 * mib, &["标签"])]);
+        let same = snapshot_for_test(101, 80 * mib, &[(20, 20 * mib, &["标签"])]);
+        let plan = |presented: Option<&StatsSnapshot>, current: Option<&StatsSnapshot>, full| {
+            plan_section_redraw(
+                presented,
+                current,
+                ProcessFilter::All,
+                false,
+                ProcessSort::BY_MEMORY,
+                full,
+            )
+        };
+        let everything = RedrawPlan {
+            composition: true,
+            processes: true,
+        };
+        let nothing = RedrawPlan {
+            composition: false,
+            processes: false,
+        };
+        // 画面上已经是相同内容：打开仍然整幅重绘，常规采样什么都不用重绘。
+        assert_eq!(plan(Some(&shown), Some(&same), true), everything);
+        assert_eq!(plan(Some(&shown), Some(&same), false), nothing);
+        // 首次采样没有旧快照可比。
+        assert_eq!(plan(None, Some(&shown), false), everything);
+        // 采样失败且没有快照：只有总览需要显示提示。
+        assert_eq!(plan(None, None, false), nothing);
+        assert_eq!(plan(None, None, true), everything);
     }
 
     #[test]

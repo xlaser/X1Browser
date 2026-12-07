@@ -130,13 +130,18 @@ impl ProcessSort {
         }
     }
 
+    /// 同一个排序键，方向相反。
+    pub fn flipped(self) -> Self {
+        Self {
+            key: self.key,
+            descending: !self.descending,
+        }
+    }
+
     /// 点击排序项：未激活时切过去并用该项的默认方向，已激活时翻转方向。
     pub fn clicked(self, key: ProcessSortKey) -> Self {
         if self.key == key {
-            Self {
-                key,
-                descending: !self.descending,
-            }
+            self.flipped()
         } else {
             Self::default_for(key)
         }

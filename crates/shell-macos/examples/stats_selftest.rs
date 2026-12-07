@@ -4,9 +4,10 @@
 //!   LITE_STATS_PREVIEW=1 cargo run -p shell-macos --example stats_selftest
 //!
 //! 打开两个 about:blank 标签，打印面板统计（phys_footprint），并验证：
-//! 打开立即采样、可见 2 秒采样、关闭十秒低频采样且任何区段都不重绘、重开立即、
-//! 三档切换只重绘总览与趋势、进程内容变化后重绘进程区，以及临时 HOME 中无状态
-//! 历史落盘（文件指纹覆盖以上全部路径）。
+//! 启动后先等后台采样再经真实入口打开抽屉、各区段按最新快照排版并整幅重绘、
+//! 可见 2 秒采样、关闭十秒低频采样且任何区段都不重绘、重开立即、
+//! 三档切换只重绘总览与趋势、切换排序不采样、进程内容变化后重绘进程区，
+//! 以及临时 HOME 中无状态历史落盘（文件指纹覆盖以上全部路径）。
 
 #![allow(dead_code)]
 
@@ -160,8 +161,9 @@ fn main() {
         let files_before = file_fingerprint(&root);
         let (before_samples, before_redraws) = stats::debug_counters();
         let sections_closed = stats::debug_redraw_sections();
-        sh.stats_drawer.setHidden(false);
-        stats::refresh_data();
+        // 与用户点击工具栏按钮走同一个入口，而不是直接改隐藏标记。
+        sh.toggle_drawer(drawer::Drawer::Stats);
+        assert!(!sh.stats_drawer.isHidden(), "打开后状态抽屉必须可见");
         let (open_samples, open_redraws) = stats::debug_counters();
         assert_eq!(
             open_samples,
@@ -218,6 +220,28 @@ fn main() {
             sections_at_open.0, sections.0, sections.1, sections.2
         );
 
+        // 切换排序：不采样，行数与布局不变，也不计入采样触发的重绘。
+        let before_sort = stats::debug_counters();
+        let sections_before_sort = stats::debug_redraw_sections();
+        for sort in [
+            stats::ProcessSort::BY_NAME,
+            stats::ProcessSort::BY_NAME.flipped(),
+            stats::ProcessSort::BY_MEMORY,
+        ] {
+            stats::set_sort(sort);
+            assert_eq!(stats::debug_counters(), before_sort, "切换排序不得触发采样");
+            assert!(
+                stats::debug_sections_match_layout(),
+                "切换排序后各区段排版必须一致"
+            );
+        }
+        assert_eq!(
+            stats::debug_redraw_sections(),
+            sections_before_sort,
+            "切换排序不计入采样触发的重绘"
+        );
+        println!("切换排序 3 次: 不采样，排版不变");
+
         // 可见采样间隔为 2 秒：打开采样后 1.5 秒内不得再采样，之后必须采到。
         let quiet_until = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < quiet_until {
@@ -260,7 +284,7 @@ fn main() {
         );
         sh.switch_tab(0);
 
-        sh.stats_drawer.setHidden(true);
+        sh.hide_drawer(drawer::Drawer::Stats);
         let (hidden_samples, hidden_redraws) = stats::debug_counters();
         let hidden_sections = stats::debug_redraw_sections();
         let hidden_until = Instant::now() + Duration::from_secs(11);
@@ -284,8 +308,8 @@ fn main() {
             hidden_samples, after_samples, hidden_redraws, after_redraws
         );
 
-        sh.stats_drawer.setHidden(false);
-        stats::refresh_data();
+        sh.show_drawer(drawer::Drawer::Stats);
+        assert!(!sh.stats_drawer.isHidden(), "重开后状态抽屉必须可见");
         let (reopened_samples, reopened_redraws) = stats::debug_counters();
         assert_eq!(
             reopened_samples,
@@ -313,7 +337,7 @@ fn main() {
             after_samples, reopened_samples, after_redraws, reopened_redraws
         );
 
-        sh.stats_drawer.setHidden(true);
+        sh.hide_drawer(drawer::Drawer::Stats);
         sh.debug_suspend_current_tab();
         assert!(
             sh.current_tab()
@@ -353,7 +377,7 @@ fn main() {
         let files_after = file_fingerprint(&root);
         let files_unchanged = files_after == files_before;
         assert_eq!(files_after, files_before, "状态采样不得创建或修改历史文件");
-        sh.stats_drawer.setHidden(true);
+        sh.hide_drawer(drawer::Drawer::Stats);
         assert!(!sh.window.isVisible());
 
         let ok = ready && processes_complete && files_unchanged && !sh.window.isVisible();

@@ -52,14 +52,18 @@ pub struct Columns {
 
 pub fn columns(width: f64, measured_value_width: f64) -> Columns {
     let value_width = measured_value_width.max(52.0);
-    let label_width = if LayoutMode::for_width(width).is_wide() {
-        160.0
-    } else {
-        (width * 0.27).clamp(88.0, 108.0)
-    };
     let gap = 8.0;
     let label_x = 18.0;
     let value_x = width - 18.0 - value_width;
+    // 名称与条形平分扣除数值列后的剩余宽度：最窄时条形不会被挤没，
+    // 最宽时名称也不会停在固定值上。
+    let available = value_x - gap - (label_x + gap);
+    let (ratio, min, max) = if LayoutMode::for_width(width).is_wide() {
+        (0.40, 190.0, 260.0)
+    } else {
+        (0.60, 88.0, 190.0)
+    };
+    let label_width = (available * ratio).clamp(min, max);
     let bar_x = label_x + label_width + gap;
     let bar_width = (value_x - gap - bar_x).max(20.0);
     Columns {
@@ -103,7 +107,7 @@ const PROCESS_ROWS_TOP: f64 = SECTION_CONTENT_TOP;
 const PROCESS_ROW_H: f64 = 28.0;
 const PROCESS_EXPAND_H: f64 = 24.0;
 const PROCESS_BAR_H: f64 = 4.0;
-const PROCESS_COLLAPSED_ROWS: usize = 3;
+const PROCESS_COLLAPSED_ROWS: usize = 5;
 const PROCESS_FILTER_PITCH: f64 = 50.0;
 const PROCESS_FOOTER_BASELINE_GAP: f64 = 16.0;
 const PROCESS_FOOTER_TEXT: &str = "口径：实际内存优先，RSS 兜底估算；共享 PID 只计一次";
@@ -1352,7 +1356,8 @@ fn process_display(
     sort: ProcessSort,
 ) -> ProcessDisplay {
     let rows = visible_processes(snapshot, filter, sort);
-    let max_bytes = rows.first().map(|row| row.bytes).unwrap_or(0);
+    // 排序方向一变第一行就不再是最大值，条形必须按全部行里的最大值换算。
+    let max_bytes = rows.iter().map(|row| row.bytes).max().unwrap_or(0);
     ProcessDisplay {
         rows: rows
             .iter()
@@ -1700,7 +1705,8 @@ fn render_processes(bounds: NSRect) {
             };
             let rows = visible_processes(snapshot, state.filter, state.sort);
             let total = rows.len();
-            let max_bytes = rows.first().map(|row| row.bytes).unwrap_or(0);
+            // 排序方向一变第一行就不再是最大值，条形必须按全部行里的最大值换算。
+            let max_bytes = rows.iter().map(|row| row.bytes).max().unwrap_or(0);
             let shown: Vec<_> = if state.expanded {
                 rows.iter().copied().collect()
             } else {
@@ -2727,36 +2733,38 @@ mod layout_tests {
             ProcessSort::BY_MEMORY
         ));
 
-        // 折叠时第四行不显示：它变了不重绘，展开后才重绘；行数变化则都重绘。
-        let rows = |fourth_bytes: Option<u64>| {
+        // 折叠时第六行不显示：它变了不重绘，展开后才重绘；行数变化则都重绘。
+        let rows = |rest: Option<(i32, u64)>| {
             let mut web: Vec<(i32, u64, &[&str])> = vec![
-                (21, 40 * mib, &["甲"]),
-                (22, 30 * mib, &["乙"]),
-                (23, 20 * mib, &["丙"]),
+                (21, 60 * mib, &["甲"]),
+                (22, 50 * mib, &["乙"]),
+                (23, 40 * mib, &["丙"]),
+                (24, 30 * mib, &["丁"]),
+                (25, 20 * mib, &["戊"]),
             ];
-            if let Some(bytes) = fourth_bytes {
-                web.push((24, bytes, &["丁"]));
+            if let Some((pid, bytes)) = rest {
+                web.push((pid, bytes, &["己"]));
             }
             snapshot_for_test(110, 80 * mib, &web)
         };
-        let four = rows(Some(5 * mib));
-        let fourth_grew = rows(Some(5 * mib + 300 * 1024));
+        let six = rows(Some((26, 5 * mib)));
+        let sixth_grew = rows(Some((26, 6 * mib)));
         assert!(!process_content_changed(
-            Some(&four),
-            &fourth_grew,
+            Some(&six),
+            &sixth_grew,
             ProcessFilter::Web,
             false,
             ProcessSort::BY_MEMORY
         ));
         assert!(process_content_changed(
-            Some(&four),
-            &fourth_grew,
+            Some(&six),
+            &sixth_grew,
             ProcessFilter::Web,
             true,
             ProcessSort::BY_MEMORY
         ));
         assert!(process_content_changed(
-            Some(&four),
+            Some(&six),
             &rows(None),
             ProcessFilter::Web,
             false,
@@ -2765,40 +2773,95 @@ mod layout_tests {
     }
 
     #[test]
+    fn bars_are_scaled_by_the_largest_row_whatever_the_order() {
+        let mib = MIB_FOR_TEST;
+        let snapshot = snapshot_for_test(
+            100,
+            80 * mib,
+            &[(20, 400 * mib, &["大"]), (21, 100 * mib, &["小"])],
+        );
+        let descending = process_display(&snapshot, ProcessFilter::Web, 5, ProcessSort::BY_MEMORY);
+        let ascending = process_display(
+            &snapshot,
+            ProcessFilter::Web,
+            5,
+            ProcessSort::BY_MEMORY.clicked(super::super::model::ProcessSortKey::Memory),
+        );
+        assert_eq!(descending.rows[0].bar, 4096, "最大的一行满格");
+        assert_eq!(descending.rows[1].bar, 1024);
+        assert_eq!(ascending.rows[0].bar, 1024, "升序时第一行不是满格");
+        assert_eq!(ascending.rows[1].bar, 4096);
+    }
+
+    #[test]
+    fn process_columns_give_names_most_of_the_room_without_crushing_bars() {
+        // 数值列不带「· RSS」后缀时是 52pt。
+        for (width, label, bar) in [
+            (263.0, 95.0, 64.0),
+            (280.0, 106.0, 70.0),
+            (440.0, 190.0, 146.0),
+            (519.0, 190.0, 225.0),
+            (520.0, 190.0, 226.0),
+            (526.0, 190.0, 232.0),
+            (1200.0, 260.0, 836.0),
+        ] {
+            let c = columns(width, 52.0);
+            assert!(
+                (c.label_width - label).abs() <= 1.5,
+                "width={width} {:?}",
+                c
+            );
+            assert!((c.bar_width - bar).abs() <= 1.5, "width={width} {:?}", c);
+            // 名称、条形、数值三列不重叠，数值列贴齐内容右缘。
+            assert!(c.bar_x >= c.label_x + c.label_width);
+            assert!(c.value_x >= c.bar_x + c.bar_width);
+            assert!((c.value_x + c.value_width - (width - PAGE_INSET)).abs() < 0.01);
+        }
+        // 最窄处名称列不比改动前窄；条形 64pt，比改动前的 71pt 短但仍能清楚表达比例。
+        assert!(columns(263.0, 52.0).label_width >= 88.0);
+        assert!(columns(263.0, 52.0).bar_width >= 60.0);
+        // 数值列因「· RSS」变宽时，440pt 下名称文字仍有 170pt 以上。
+        assert!(columns(440.0, 85.0).label_width - 10.0 >= 170.0);
+    }
+
+    #[test]
     fn process_layout_counts_follow_rows_filter_and_snapshot_presence() {
         let mib = MIB_FOR_TEST;
         let web: Vec<(i32, u64, &[&str])> = vec![
-            (21, 40 * mib, &["甲"]),
-            (22, 30 * mib, &["乙"]),
-            (23, 20 * mib, &["丙"]),
-            (24, 5 * mib, &["丁"]),
+            (21, 60 * mib, &["甲"]),
+            (22, 50 * mib, &["乙"]),
+            (23, 40 * mib, &["丙"]),
+            (24, 30 * mib, &["丁"]),
+            (25, 20 * mib, &["戊"]),
+            (26, 5 * mib, &["己"]),
         ];
         let snapshot = snapshot_for_test(100, 80 * mib, &web);
         let mut resized = web.clone();
         resized[0].1 += 300 * 1024;
         let same_rows = snapshot_for_test(101, 90 * mib, &resized);
-        let three = snapshot_for_test(102, 80 * mib, &web[..3]);
+        let five = snapshot_for_test(102, 80 * mib, &web[..5]);
 
         assert_eq!(
             process_layout_counts_for(Some(&snapshot), ProcessFilter::Web, false),
-            (3, true)
+            (5, true)
         );
         assert_eq!(
             process_layout_counts_for(Some(&snapshot), ProcessFilter::Web, true),
-            (4, true)
+            (6, true)
         );
         assert_eq!(
             process_layout_counts_for(Some(&snapshot), ProcessFilter::All, false),
-            (3, true)
+            (5, true)
         );
         // 数值变了但行数没变：布局不用动。
         assert_eq!(
             process_layout_counts_for(Some(&same_rows), ProcessFilter::Web, false),
             process_layout_counts_for(Some(&snapshot), ProcessFilter::Web, false)
         );
+        // 恰好 5 行时不出现展开行。
         assert_eq!(
-            process_layout_counts_for(Some(&three), ProcessFilter::Web, false),
-            (3, false)
+            process_layout_counts_for(Some(&five), ProcessFilter::Web, false),
+            (5, false)
         );
         assert_eq!(
             process_layout_counts_for(None, ProcessFilter::Web, false),

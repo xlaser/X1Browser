@@ -22,6 +22,12 @@ const DAYS_PER_MAJOR: u64 = 28;
 /// Chrome / Edge 在 macOS 上的平台段（Apple Silicon 上 Chrome 也报 Intel）
 pub const MAC_PLATFORM: &str = "Macintosh; Intel Mac OS X 10_15_7";
 
+/// Chrome / Edge 在 Windows 上的平台段
+pub const WINDOWS_PLATFORM: &str = "Windows NT 10.0; Win64; x64";
+
+/// 本机平台的 Chrome / Edge 平台段
+pub const PLATFORM: &str = if cfg!(target_os = "macos") { MAC_PLATFORM } else { WINDOWS_PLATFORM };
+
 /// 默认使用系统 WebView 标识的站点（UA 伪装成 Chrome 会让 Cloudflare Turnstile 判失败）
 pub const DEFAULT_SYSTEM_UA_SITES: &str = "atcoder.jp";
 
@@ -167,26 +173,42 @@ pub fn edge_user_agent(platform: &str, major: u32) -> String {
     format!("{chrome} Edg/{major}.0.0.0", chrome = chrome_user_agent(platform, major))
 }
 
-/// Firefox 形态的 UA（macOS 平台段）
+/// Firefox 形态的 UA
 pub fn firefox_user_agent(major: u32) -> String {
-    format!(
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:{major}.0) \
-         Gecko/20100101 Firefox/{major}.0"
-    )
+    if cfg!(target_os = "macos") {
+        format!(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:{major}.0) \
+             Gecko/20100101 Firefox/{major}.0"
+        )
+    } else {
+        format!(
+            "Mozilla/5.0 ({WINDOWS_PLATFORM}; rv:{major}.0) \
+             Gecko/20100101 Firefox/{major}.0"
+        )
+    }
+}
+
+/// 「不伪装」一项的标题：各平台的系统 WebView 不同（macOS 是 Safari/WebKit，Windows 是 Edge WebView2）
+pub fn system_preset_title() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Edge WebView2（不伪装）"
+    } else {
+        "Safari（不伪装）"
+    }
 }
 
 /// 某个预设对应的 UA；None = 不伪装（用系统 WebView 默认的 UA）
 pub fn resolve(preset: Preset, installed: &Installed, today: u64) -> Option<String> {
     match preset {
         Preset::Chrome => {
-            Some(chrome_user_agent(MAC_PLATFORM, latest_chromium_major(installed, today)))
+            Some(chrome_user_agent(PLATFORM, latest_chromium_major(installed, today)))
         }
-        Preset::Edge => Some(edge_user_agent(MAC_PLATFORM, latest_chromium_major(installed, today))),
+        Preset::Edge => Some(edge_user_agent(PLATFORM, latest_chromium_major(installed, today))),
         Preset::Firefox => Some(firefox_user_agent(latest_firefox_major(installed, today))),
         Preset::System => None,
         Preset::Custom(major) => {
             let major = if major == 0 { latest_chromium_major(installed, today) } else { major };
-            Some(chrome_user_agent(MAC_PLATFORM, major))
+            Some(chrome_user_agent(PLATFORM, major))
         }
     }
 }
@@ -198,7 +220,7 @@ pub fn preset_titles(installed: &Installed, today: u64) -> Vec<String> {
         format!("Chrome 稳定版 {chromium}"),
         format!("Edge 稳定版 {chromium}"),
         format!("Firefox 稳定版 {}", latest_firefox_major(installed, today)),
-        "Safari（不伪装）".into(),
+        system_preset_title().to_string(),
         "自定义版本…".into(),
     ]
 }
@@ -261,11 +283,20 @@ mod tests {
              (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
         );
         assert!(edge_user_agent(MAC_PLATFORM, 158).ends_with("Safari/537.36 Edg/158.0.0.0"));
+        // Firefox 的平台段跟着编译目标走
+        let ff_platform = if cfg!(target_os = "macos") {
+            "Macintosh; Intel Mac OS X 10.15"
+        } else {
+            WINDOWS_PLATFORM
+        };
         assert_eq!(
             firefox_user_agent(159),
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:159.0) \
-             Gecko/20100101 Firefox/159.0"
+            format!("Mozilla/5.0 ({ff_platform}; rv:159.0) Gecko/20100101 Firefox/159.0")
         );
+        // 本机平台的 Chrome 标识：Windows 上不能还报 Mac
+        if cfg!(target_os = "windows") {
+            assert!(chrome_user_agent(PLATFORM, 158).contains("(Windows NT 10.0; Win64; x64)"));
+        }
     }
 
     #[test]
@@ -301,7 +332,7 @@ mod tests {
                 "Chrome 稳定版 157",
                 "Edge 稳定版 157",
                 "Firefox 稳定版 159",
-                "Safari（不伪装）",
+                system_preset_title(),
                 "自定义版本…",
             ]
         );

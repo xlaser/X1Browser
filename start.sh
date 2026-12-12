@@ -222,7 +222,7 @@ for arg in "$@"; do
 done
 
 if [ "$(uname -s)" != "Darwin" ]; then
-  echo "本入口目前只支持 macOS；Linux 请用 platform/linux/run.sh" >&2
+  echo "本入口目前只支持 macOS；Linux 请用 platform/linux/run.sh，Windows 请用 ./start-windows.sh" >&2
   exit 1
 fi
 

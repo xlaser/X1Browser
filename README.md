@@ -1,12 +1,12 @@
 # X1Browser
 
-极简 Chromium 内核浏览器 —— 跨平台（macOS / Linux / Windows 预留）。
+极简 Chromium 内核浏览器 —— 跨平台（macOS / Linux / Windows）。
 
 - **内核**：CEF 156（Chromium 156，2026 年版）Rust 绑定（[cef-rs](https://github.com/tauri-apps/cef-rs)，Tauri 官方维护，vendored 于 `vendor/cef-rs`）
 - **架构**：Cargo workspace —— 平台无关核心 `lite-core`（收藏/设置/URL/路径/缓存）+ 各平台原生壳
   - **macOS**（`crates/shell-macos`）：AppKit（objc2）+ CEF **原生窗口模式**，GPU 加速（ANGLE/Metal），WebGL/WebGPU 可用，输入法/视频走 Chromium 原生路径
   - **Linux**（`crates/shell-linux`）：GTK3 + CEF **OSR 离屏渲染**（银河麒麟 V10 SP1 aarch64 验证；XWayland 子窗口嵌入死锁的规避方案）
-  - **Windows**（`crates/shell-windows`）：预留，架构与 macOS 对称（原生 UI + CEF 子 HWND）
+  - **Windows**（`crates/shell-windows`，仅 64 位）：Windows 原生界面（Win32 API + GDI/GDI+，不用界面框架；“Win32”是系统接口的名字，和 32 位无关）+ 系统 **WebView2** 子窗口，架构与 macOS 对称；页面由系统自带的 WebView2 运行时（Chromium 内核）渲染，程序自己不带引擎
 
 ## 平台支持
 
@@ -14,7 +14,7 @@
 |---|---|---|---|
 | macOS | Apple Silicon (arm64) | ✅ | CEF 窗口模式 + GPU |
 | 银河麒麟 V10 SP1 / Ubuntu | aarch64 / x86_64 | ✅（麒麟实测） | GTK3 + OSR |
-| Windows | x64 | 预留 | — |
+| Windows 10 / 11 | x64 | ✅（Win11 实测） | Win32 + 系统 WebView2 |
 
 ## 构建与运行
 
@@ -76,13 +76,48 @@ LITE_HEARTBEAT=1 ./platform/linux/run.sh # 心跳与 browser 创建日志
 构建产物在 `/data/Project/devKits/lite-target`，运行时目录 `dist/`。
 麒麟本机踩坑记录（keyring 卡死、Mali libgbm、XWayland 死锁、IME 桥接等）见 [docs/kylin-notes.md](docs/kylin-notes.md)。
 
+### Windows（10 / 11，x64）
+
+依赖：Rust（MSVC 工具链）、Visual Studio 生成工具（「使用 C++ 的桌面开发」：MSVC、Windows SDK，只要链接器和库）、
+系统的 **WebView2 运行时**（Win11 自带；Win10 随 Edge 一起装）。
+不需要 CEF / Chromium / 界面框架：页面由系统的 WebView2 渲染，界面是 Win32 自绘，
+分发包只有一个 exe 和广告过滤规则，约 6 MB。脚本在 Git Bash 里跑。
+
+最省事的方式是根目录的 `./start-windows.sh`：一个菜单，运行 / 运行调试版 / 构建 / 测试 / 清理都在里面，
+选数字即可。和 macOS 的 `./start.sh` 是同一套设计，只是没有「签名打包发布」（Windows 版没有签名流程）。
+
+```sh
+./start-windows.sh                    # 进入菜单
+./start-windows.sh build              # 不进菜单，直接执行一项后退出；-h 看全部动作
+```
+
+下面的脚本是菜单背后调用的，需要传网址、`--console` 这类选项时可以直接用：
+
+```sh
+platform/windows/run-windows.sh                        # 启动；源码有改动或还没打包时先自动打包
+                                                       # （浏览器还开着时 exe 被占着、打包会失败：这时不打包，用现有产物启动并提示；
+                                                       #   关掉浏览器再运行一次就重新打包）
+platform/windows/run-windows.sh https://www.baidu.com  # 启动并打开指定网址
+platform/windows/run-windows.sh --help                 # --debug / --console / --build-only / --dry-run
+
+# 只打包不启动
+platform/windows/make-dist.sh                          # release（分发用，不带控制台窗口）
+platform/windows/make-dist.sh debug                    # debug（带控制台窗口）
+
+# 不经脚本：cargo run -p shell-windows --release [网址]
+```
+
+打包产物：`target/dist/windows/X1Browser/`（`x1-browser-windows.exe` + `resources/adblock/`），整个目录拷到别的机器上就能运行。
+设置与收藏：`%APPDATA%\X1Browser\`（`settings.ini`、`bookmarks.dat`、加密的 `history.db` / `icons.db` / `cookies.enc`）；
+页面引擎的数据：`%LOCALAPPDATA%\X1Browser\webview2\`。
+
 ## 功能
 
 **通用**（lite-core 共享逻辑）：
 - 收藏夹：☆/★ 收藏当前页，收藏栏左键打开/中键新标签/右键重命名删除；加密存储（XOR+base64 防扫描，非密码学强度）
 - 设置：自动切换新标签、搜索引擎（必应/百度）、主页、缓存模式（隐私/disk）、下载目录、下载前是否询问保存位置
 - 地址栏智能判定：URL 直达 / 搜索词走搜索引擎；内置起始页（零网络请求）
-- 隐私模式（默认）：缓存重启即清（Linux: /dev/shm；macOS: WKWebView 的 nonPersistentDataStore，纯内存零落盘）
+- 隐私模式（默认）：缓存重启即清（Linux: /dev/shm；macOS: WKWebView 的 nonPersistentDataStore，纯内存零落盘；Windows: WebView2 的 InPrivate，只在内存里）
 
 **macOS**：
 - 多标签：切换即时显示不重载、中键关闭、页面链接/弹窗自动开新标签
@@ -101,6 +136,23 @@ LITE_HEARTBEAT=1 ./platform/linux/run.sh # 心跳与 browser 创建日志
 - 内存缓存配额滑块（超限按站点 LRU 驱逐，Cookies/IndexedDB 永不驱逐）、/dev/shm 扩容（pkexec）
 - 快捷键：Ctrl+T/W/L/Q/R/D、Ctrl+±/0、Alt+←/→、F5、F11、Ctrl+Tab
 
+**Windows**（Win32 壳，规则与 macOS 版一致，观感按 Windows 的习惯）：
+- 多标签：切换即时显示不重载、拖拽重排、中键关闭、页面链接/弹窗自动开新标签；标签栏兼作标题栏（右端最小化 / 最大化 / 关闭，空白处拖动窗口、双击缩放），标签太多时横向滚动
+- 快捷键：Ctrl+T/W/L/R/D/H/J、Ctrl+±/0 缩放、Ctrl+Tab / Ctrl+1..9 切换、Alt+←/→、F5（刷新）/ F6（地址栏）/ F11（全屏）
+- 地址栏和设置里的输入框：Ctrl+A 全选、Ctrl+退格 / Ctrl+Delete 删掉光标旁边的一个词（系统的单行输入框自己不认这几个键，壳补上的）
+- 收藏栏：常显，或鼠标移到地址栏上滑出（自动隐藏）；放不下的收进右端「»」菜单
+- 右侧抽屉（图钉固定后页面让位，否则浮在页面上）：历史（搜索、时间范围滑块、批量删除）、收藏（系统右键菜单）、下载、设置、状态统计；
+  拖左缘调宽度时拖的过程中只画一条示意线，松手才改宽度（鼠标每动一下就重排，页面跟不上会拖出影子）
+- 设置：五张卡片（常规 / 缓存与下载 / 浏览器标识 / 广告过滤 / 隐私与性能），下拉和输入框是系统控件；浏览器标识可声明成 Chrome / Edge / Firefox（版本号自动跟上最新稳定版），「兼容站点」名单里的站点仍用系统标识（解决 Cloudflare 验证）
+- 状态：工具栏的仪表盘按钮——浏览器本体和 WebView2 各进程（主进程 / GPU / 辅助 / 沙箱助手 / 页面进程）的专用提交内存，总量趋势图、构成占比、进程排行；开着时 2 秒、关着时 10 秒采样，只重绘变了的那一块。
+  字号比 macOS 版大两档（100% 缩放的 1080p 屏上看得清）；界面文字和图标都按 ClearType 画
+- 广告过滤：复用 uBO/EasyList 的 ABP 规则——每个网络请求发出前先由壳判定，命中的回一个空响应，元素隐藏靠注入样式；四个完整订阅随包分发（离线开箱即用），订阅地址与自定义规则可配置，可手动更新
+- 下载：交给系统 WebView2 下（自带 Cookie、代理、浏览器标识，blob: 也能下），壳只管列表——日期分组、进度与速度、取消、中断后继续、点文件名打开、在资源管理器中显示
+- 网站图标：标签页图标 + 站点图标库（收藏夹 / 收藏栏 / 历史共用，加密存储）
+- 隐私模式（默认）：每个标签的页面数据只在内存里（InPrivate），重启清空；可选「内存模式加密保存 Cookie」，登录态写进 AES-256-CBC+HMAC 加密的 `cookies.enc`
+- 后台标签休眠：长时间没看的后台标签关掉页面、释放内存，切回时重新加载（可关）
+- 网页全屏：页面的 HTML5 全屏收起整个界面（标签栏、工具栏、收藏栏、抽屉、提示），Esc 退出
+
 ## 已知限制
 
 - **H.264/AAC（macOS 已解决）**：CEF 官方二进制因 MPEG-LA 专利许可不含专有编解码器。macOS 版已通过
@@ -112,6 +164,11 @@ LITE_HEARTBEAT=1 ./platform/linux/run.sh # 心跳与 browser 创建日志
 - **Linux CPU 占用偏高**：主进程约 1 核忙等（麒麟 XWayland 与 CEF X 交互的已知问题，详见 kylin-notes）。
 - **Linux GPU**：海思显卡无用户态驱动，走 SwiftShader 软渲染（`--disable-gpu`）；macOS 无此限制。
 - macOS 首版未含：弹性 tab 宽度区间、拖拽重排、配额 LRU 驱逐（后续迭代）。
+- **Windows 页面进程不分标签**：WebView2 只告诉壳有哪些进程（类型 + PID），不告诉哪个进程属于哪个标签，
+  所以状态面板里的页面进程按进程列出，不像 macOS 版那样归到各个标签名下。
+- **Windows 没有安装包和代码签名**：`target/dist/windows/X1Browser/` 是免安装目录，拷走即用；
+  没签名的 exe 从网上下载后首次运行会有 SmartScreen 提示。
+- **Windows 每次启动都是新窗口**：不像 macOS 的 `open` 会切到已经开着的那个。
 
 ## 目录结构
 
@@ -120,11 +177,12 @@ crates/
   lite-core/        平台无关核心（收藏/设置/URL/路径/缓存，含单元测试）
   shell-linux/      Linux 壳（GTK3 + OSR）
   shell-macos/      macOS 壳（AppKit + CEF 窗口模式，主+helper 双二进制）
-  shell-windows/    预留
+  shell-windows/    Windows 壳（Win32 + 系统 WebView2；examples/ 里是各面板的自检）
 vendor/cef-rs/      CEF Rust 绑定（独立 workspace，gitignore，来源见其 README）
 platform/
   macos/            run-macos.sh / 打包资源
   linux/            run.sh / make-dist.sh / sysroot / .desktop
+  windows/          run-windows.sh / make-dist.sh
 cef/                CEF 二进制缓存（gitignore）
 assets/             图标
 docs/               设计文档 / 实施计划 / 麒麟踩坑记录 / 截图
@@ -138,9 +196,39 @@ cargo test -p lite-core -- --test-threads=1   # 核心单元测试（加密往�
 bash tests/start-sh.test.sh                   # start.sh / release.sh 的 dry-run 测试（不联网、不编译）
 ```
 
+### Windows
+
+```sh
+cargo test -p lite-core -p shell-windows --lib   # 两个库的单元测试
+./start-windows.sh test                          # 同上，经由菜单入口
+bash tests/start-windows.test.sh                 # start-windows.sh 的 dry-run 测试（不联网、不编译、不启动浏览器）
+cargo build -p shell-windows --examples          # 自检程序要单独编
+cargo run -p shell-windows --example <名字>      # 跑一趟自检，名字见 crates/shell-windows/examples/
+```
+
+Windows 壳的每个面板都有一趟自检（`crates/shell-windows/examples/*_selftest.rs`），开着隐藏窗口、连本机回环上
+自检自己起的服务器：不上屏、不联网，设置 / 历史 / 页面引擎的数据都指到临时目录，不碰真实的那一份，
+跑完自己收拾干净。退出码 0 = 全部通过。`cookie_persist_selftest` 例外：一个进程里建不出第二份页面引擎，
+所以它分三趟跑（`--write`、`--relaunch`、`--no-backup`），共用一个数据目录，每趟都是真正的全新进程——
+命令写在 `crates/shell-windows/examples/cookie.rs` 的文件头。
+release 版（`cargo build --release -p shell-windows --examples`）跑出来是同一套结果。
+自检给窗口的鼠标、键盘消息是投递 / 发送的，不是真实输入：系统怎么处理真实输入（消息的先后、悬停和「离开」
+通知）只有真窗口上才看得全。碰到「自检全过、真鼠标却不灵」，用调试版带环境变量启动
+（`LITE_LOG_MOUSE=1 ./start-windows.sh` 选「运行（调试版）」），窗口过程收到的鼠标消息会原样打在终端上
+（`=2` 连命中测试、移动也记）。
+想看面板画出来是什么样又不想上屏：`cargo test -p shell-windows --lib -- --ignored render_stats_preview --nocapture`
+（设置是 `render_settings_preview`，图标和文字在各档缩放下是 `render_text_preview`），图存在临时目录；
+跑 `settings_drawer_selftest` 前设 `LITE_SELFTEST_SNAP=<目录>`，会把广告过滤更新出错时抽屉的样子存成图。
+自检不依赖显示器的分辨率和缩放（100%、125% 下结果相同），不要往里写「窗口拉到多少像素高」这类只在一档缩放下成立的数。
+上面通用的后两条（`./start.sh test`、`tests/start-sh.test.sh`）是 macOS 的入口：在 Windows 上 `start.sh` 会被自己的平台检查挡下。
+
 ## 资源占用（Linux release 版实测，麒麟 990）
 
 - 单标签（百度）：约 900 MB RSS / 6 进程
 - 两标签（百度+必应）：约 1540 MB / 8 进程
 - 壳进程（Rust+GTK）：约 240 MB；二进制 0.5 MB（strip）
 - 启动到首页可交互：约 3 秒（含 SwiftShader 预热）
+
+**Windows release 版实测**（Win11，一个起始页标签，广告过滤规则已加载）：约 250 MB 专用提交 / 6 进程——壳 77 MB
+（大部分是广告过滤规则的索引），WebView2 的 GPU / 主进程 / 辅助进程共 142 MB，页面进程 31 MB；
+exe 1.5 MB，分发包 5.9 MB（含四份广告过滤规则）。

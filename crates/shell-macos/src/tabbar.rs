@@ -80,7 +80,7 @@ pub struct Ivars {
 
 const GRIP_W: f64 = 18.0;
 /// 标签从拖动手柄右侧开始（LEFT_INSET 右侧留出红黄绿按钮与手柄）
-const TAB_START: f64 = LEFT_INSET + GRIP_W;
+pub const TAB_START: f64 = LEFT_INSET + GRIP_W;
 const DRAG_THRESHOLD: f64 = 4.0;
 /// 拖出标签栏下缘这么多像素进入撕离待定
 const TEAR_THRESHOLD: f64 = 24.0;
@@ -207,7 +207,7 @@ define_class! {
                 return;
             }
             // 拖出标签栏下缘 → 撕离待定：幽灵小窗跟随，不再条内重排
-            if p.y > TABBAR_H + TEAR_THRESHOLD {
+            if p.y > TABBAR_H + TEAR_THRESHOLD || p.y < -TEAR_THRESHOLD {
                 self.ivars().tear.set(true);
                 self.update_ghost();
                 return;
@@ -237,10 +237,16 @@ define_class! {
             self.hide_ghost();
             NSCursor::arrowCursor().set();
             self.setNeedsDisplay(true);
-            // 栏外松手才撕离；回到栏内松手 = 取消（保留重排结果）
-            if tear && p.y > TABBAR_H {
+            // 栏外松手才撕离（栏下或栏上）；回到栏内松手 = 取消（保留重排结果）
+            if tear && (p.y > TABBAR_H || p.y < 0.0) {
                 if let Some(i) = idx {
-                    self.own_shell().map(|sh| sh.tear_off_tab(i as usize));
+                    let grab = self.ivars().grab_dx.get();
+                    let at = self
+                        .window()
+                        .map(|w| w.convertPointToScreen(event.locationInWindow()));
+                    if let Some(at) = at {
+                        self.own_shell().map(|sh| sh.tear_off_tab(i as usize, grab, at));
+                    }
                 }
             }
         }
@@ -279,7 +285,15 @@ define_class! {
             if let Some(item) = sender {
                 let i = item.tag();
                 if i >= 0 {
-                    self.own_shell().map(|sh| sh.tear_off_tab(i as usize));
+                    let grab = self
+                        .own_shell()
+                        .map(|sh| {
+                            let n = sh.tabs.borrow().len();
+                            tab_width(n, self.bounds().size.width) / 2.0
+                        })
+                        .unwrap_or(100.0);
+                    let at = NSEvent::mouseLocation();
+                    self.own_shell().map(|sh| sh.tear_off_tab(i as usize, grab, at));
                 }
             }
         }

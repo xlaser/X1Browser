@@ -161,6 +161,23 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  let left=shell::all_shells();
  ok &= expect(left.len()==1 && left[0].id!=sh.id, "拖走最后标签后源窗关闭、新窗留存");
 
+ // ---- 向上拖出栏顶也能撕离；新窗标签抓取点落在松手处 ----
+ let cur=shell::all_shells()[0].clone();
+ let at_win=win_pt(&cur,130.0,-40.0);
+ let at_screen=cur.window.convertPointToScreen(at_win);
+ press(&cur,130.0,18.0);
+ drag_to(&cur,130.0,-40.0);
+ release(&cur,130.0,-40.0);
+ pump(0.2);
+ let left=shell::all_shells();
+ ok &= expect(left.len()==1 && left[0].id!=cur.id, "向上拖出栏顶松手也撕离（源窗关闭）");
+ let nw=left[0].clone();
+ // grab_dx = 130 - TAB_START(96) = 34；新窗 tab0 抓取点应等于松手屏幕坐标
+ let f=nw.window.frame();
+ let expect_x=at_screen.x-96.0-34.0;
+ let expect_y=at_screen.y-f.size.height+18.0;
+ ok &= expect((f.origin.x-expect_x).abs()<1.0 && (f.origin.y-expect_y).abs()<1.0, "新窗位置：被拖标签抓取点落在松手处");
+
  if ok { println!("✅ 标签撕离自检全部通过"); std::process::exit(0); }
  println!("❌ 标签撕离自检有失败项"); std::process::exit(1);
 });}

@@ -805,13 +805,6 @@ impl Shell {
         sh
     }
 
-    /// 在指定位置/尺寸建壳并显示（撕离出的新窗口用）
-    pub fn create_at(initial_url: &str, origin: NSPoint, size: NSSize) -> Rc<Shell> {
-        let sh = Shell::build_at(initial_url, origin, size);
-        sh.window.makeKeyAndOrderFront(None);
-        sh
-    }
-
     /// 建好壳但窗口不上屏（给不上屏的自检用）。显示窗口那一步留给 create
     pub fn build(initial_url: &str) -> Rc<Shell> {
         Shell::build_at(initial_url, NSPoint::new(0.0, 0.0), NSSize::new(1200.0, 800.0))
@@ -1093,7 +1086,7 @@ impl Shell {
     /// 把第 idx 个标签撕离成独立窗口：归属/两侧 current 由通用引擎决策，
     /// WKWebView 同实例移交给新窗口（不重载、保页面状态）。
     /// 返回新窗口；页面全屏中拒绝（全屏占用宿主窗口）。
-    pub fn tear_off_tab(&self, idx: usize) -> Option<Rc<Shell>> {
+    pub fn tear_off_tab(&self, idx: usize, grab_dx: f64, at: NSPoint) -> Option<Rc<Shell>> {
         if self
             .window
             .styleMask()
@@ -1125,11 +1118,10 @@ impl Shell {
             self.tabbar.setNeedsDisplay(true);
         }
 
-        // 新窗口：鼠标处、尺寸同源窗；放入标签并接管视图
-        let mouse = objc2_app_kit::NSEvent::mouseLocation();
+        // 新窗口尺寸同源窗；位置稍后用 setFrameOrigin 精确定（contentRect 与
+        // frame 之间有标题栏换算差，直接设 frame 原点最可靠）
         let size = self.window.frame().size;
-        let origin = NSPoint::new(mouse.x - 80.0, mouse.y - 60.0);
-        let sh = Shell::build_at("", origin, size);
+        let sh = Shell::build_at("", NSPoint::new(0.0, 0.0), size);
         sh.tabs.borrow_mut().push(tab.clone());
         if let Some(w) = tab.webview() {
             w.removeFromSuperview();
@@ -1138,8 +1130,29 @@ impl Shell {
         tab.last_active.set(std::time::Instant::now());
         sh.switch_tab(0);
         sh.apply_layout();
+        // 被拖标签的抓取点正好落在松手处：新窗 tab0 左缘 = TAB_START，
+        // 抓取点 = 左缘 + grab_dx；标签栏垂直中心对准鼠标
+        let fh = sh.window.frame().size.height;
+        sh.window.setFrameOrigin(NSPoint::new(
+            at.x - crate::tabbar::TAB_START - grab_dx,
+            at.y - fh + crate::tabbar::TABBAR_H / 2.0,
+        ));
         if self.window.isVisible() {
+            // 强制前端激活：不能被老窗口挡住，否则用户无法判断是否分离成功
             sh.window.makeKeyAndOrderFront(None);
+            sh.window.orderFrontRegardless();
+            objc2_app_kit::NSApp(MainThreadMarker::new().unwrap()).activate();
+            // 事件流结束后再断言一次前端（mouseUp 后续处理可能把老窗压回来）
+            let win = sh.window.clone();
+            let block = block2::RcBlock::new(move |_t: NonNull<objc2_foundation::NSTimer>| {
+                win.makeKeyAndOrderFront(None);
+                win.orderFrontRegardless();
+            });
+            unsafe {
+                objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(
+                    0.05, false, &block,
+                );
+            }
         }
         let _ = dst; // 会话快照仅用于决策，视图状态以壳为准
         Some(sh)

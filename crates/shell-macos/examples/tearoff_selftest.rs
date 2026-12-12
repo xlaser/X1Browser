@@ -24,7 +24,7 @@
 #[path = "../src/tabbar.rs"] mod tabbar;
 
 use objc2::rc::Retained;
-use objc2::{msg_send, MainThreadMarker};
+use objc2::{msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_foundation::{NSString, NSPoint};
 use shell::Shell;
@@ -151,32 +151,49 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  ok &= expect(shell::all_shells().len()==1, "关新窗最后标签只关该窗");
  ok &= expect(shell::all_shells()[0].id==sh.id, "源窗仍在");
 
- // ---- 拖走源窗最后标签：源窗关闭 ----
- sh.close_tab(1); // 关掉 C，源窗只剩 B
- pump(0.1);
- press(&sh, 130.0, 18.0);
- drag_to(&sh, 130.0, 76.0);
- release(&sh, 130.0, 76.0);
+ // ---- 向上拖出栏顶也能撕离（多标签窗）；新窗标签抓取点落在松手处 ----
+ let at_win=win_pt(&sh,130.0,-40.0);
+ let at_screen=sh.window.convertPointToScreen(at_win);
+ press(&sh,130.0,18.0);
+ drag_to(&sh,130.0,-40.0);
+ release(&sh,130.0,-40.0);
  pump(0.2);
- let left=shell::all_shells();
- ok &= expect(left.len()==1 && left[0].id!=sh.id, "拖走最后标签后源窗关闭、新窗留存");
-
- // ---- 向上拖出栏顶也能撕离；新窗标签抓取点落在松手处 ----
- let cur=shell::all_shells()[0].clone();
- let at_win=win_pt(&cur,130.0,-40.0);
- let at_screen=cur.window.convertPointToScreen(at_win);
- press(&cur,130.0,18.0);
- drag_to(&cur,130.0,-40.0);
- release(&cur,130.0,-40.0);
- pump(0.2);
- let left=shell::all_shells();
- ok &= expect(left.len()==1 && left[0].id!=cur.id, "向上拖出栏顶松手也撕离（源窗关闭）");
- let nw=left[0].clone();
+ let shells=shell::all_shells();
+ ok &= expect(shells.len()==2, "向上拖出栏顶松手也撕离");
+ let up_new=shells.iter().find(|s| s.id!=sh.id).cloned().unwrap();
+ ok &= expect(sh.tabs.borrow().len()==1, "源窗剩一个标签");
  // grab_dx = 130 - TAB_START(96) = 34；新窗 tab0 抓取点应等于松手屏幕坐标
- let f=nw.window.frame();
+ let f=up_new.window.frame();
  let expect_x=at_screen.x-96.0-34.0;
  let expect_y=at_screen.y-f.size.height+18.0;
  ok &= expect((f.origin.x-expect_x).abs()<1.0 && (f.origin.y-expect_y).abs()<1.0, "新窗位置：被拖标签抓取点落在松手处");
+
+ // ---- 单标签拖拽 = 拖窗体：不撕离、不关窗，窗口跟随鼠标 ----
+ let cur=sh.clone(); // 源窗此时只有一个标签
+ let n_before=shell::all_shells().len();
+ let origin0=cur.window.frame().origin;
+ let start_win=win_pt(&cur,130.0,18.0);
+ press(&cur,130.0,18.0);
+ drag_to(&cur,130.0,-40.0);
+ drag_to(&cur,160.0,-40.0);
+ let end_win=win_pt(&cur,160.0,-40.0);
+ release(&cur,160.0,-40.0);
+ pump(0.2);
+ ok &= expect(shell::all_shells().len()==n_before, "单标签拖拽不产生新窗口");
+ ok &= expect(shell::all_shells().iter().any(|s| s.id==cur.id), "单标签拖拽不关窗");
+ let o=cur.window.frame().origin;
+ ok &= expect((o.x-(origin0.x+end_win.x-start_win.x)).abs()<1.0
+     && (o.y-(origin0.y+end_win.y-start_win.y)).abs()<1.0, "单标签拖拽窗口跟随鼠标位移");
+
+ // ---- 右键单标签「移到新窗口」：显式意图，源窗关闭 ----
+ let item=objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
+     objc2_app_kit::NSMenuItem::alloc(mtm),
+     &NSString::from_str("移到新窗口"), None, &NSString::from_str(""));
+ item.setTag(0);
+ let _: () = msg_send![&*cur.tabbar, menuTearOff: &*item];
+ pump(0.2);
+ let left=shell::all_shells();
+ ok &= expect(left.len()==n_before && !left.iter().any(|s| s.id==cur.id), "右键单标签移窗：源窗关闭、新窗留存");
 
  if ok { println!("✅ 标签撕离自检全部通过"); std::process::exit(0); }
  println!("❌ 标签撕离自检有失败项"); std::process::exit(1);

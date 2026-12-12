@@ -183,7 +183,7 @@ define_class! {
         unsafe fn mouse_dragged(&self, event: &NSEvent) {
             if let Some((start_mouse, origin)) = self.ivars().win_drag.get() {
                 if let Some(win) = self.window() {
-                    let cur = NSEvent::mouseLocation();
+                    let cur = event.locationInWindow();
                     win.setFrameOrigin(NSPoint::new(
                         origin.x + (cur.x - start_mouse.x),
                         origin.y + (cur.y - start_mouse.y),
@@ -414,10 +414,20 @@ impl TabBar {
                     let _ = self.own_shell().map(|sh| sh.close_tab(i as usize));
                 } else {
                     let n = self.own_shell().map(|sh| sh.tabs.borrow().len()).unwrap_or(0);
-                    let w = tab_width(n, self.bounds().size.width);
-                    self.ivars().grab_dx.set(p.x - (TAB_START + i as f64 * w));
-                    self.ivars().press.set(Some((i, p.x, p.y)));
-                    let _ = self.own_shell().map(|sh| sh.switch_tab(i as usize));
+                    if n == 1 {
+                        // 只有一个标签：拖标签 = 拖窗体（Chrome 语义），不撕离、不关窗
+                        if let Some(win) = self.window() {
+                            // 窗口坐标差与屏幕坐标差平移不变，且不受离屏窗口换算影响
+                            self.ivars()
+                                .win_drag
+                                .set(Some((event.locationInWindow(), win.frame().origin)));
+                        }
+                    } else {
+                        let w = tab_width(n, self.bounds().size.width);
+                        self.ivars().grab_dx.set(p.x - (TAB_START + i as f64 * w));
+                        self.ivars().press.set(Some((i, p.x, p.y)));
+                        let _ = self.own_shell().map(|sh| sh.switch_tab(i as usize));
+                    }
                 }
             }
             Target::Grip | Target::None => {
@@ -429,7 +439,7 @@ impl TabBar {
                     } else {
                         self.ivars()
                             .win_drag
-                            .set(Some((NSEvent::mouseLocation(), win.frame().origin)));
+                            .set(Some((event.locationInWindow(), win.frame().origin)));
                     }
                 }
             }

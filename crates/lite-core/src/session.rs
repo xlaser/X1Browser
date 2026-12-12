@@ -77,6 +77,16 @@ impl WindowSession {
     }
 }
 
+/// 合并后的两侧状态
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MergeOutcome {
+    /// 源窗已无标签（壳应关闭该窗口）
+    pub source_empty: bool,
+    pub source_current: usize,
+    /// 目标窗当前标签 = 合并进来的标签下标
+    pub target_current: usize,
+}
+
 /// 关闭标签后的后续动作
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CloseOutcome {
@@ -272,6 +282,44 @@ impl Engine {
         to.tabs.borrow_mut().push(tab);
         to.current.set(0);
         Some(to)
+    }
+
+    /// 合并：把标签从源窗移入**现有**目标窗的 index 处（Chrome 拼合语义）。
+    /// 合并进来的标签成为目标窗当前标签；源窗 current 修正、可能变空。
+    pub fn merge_tab(
+        &self,
+        tab_id: u64,
+        from_win_id: u64,
+        to_win_id: u64,
+        index: usize,
+    ) -> Option<MergeOutcome> {
+        if from_win_id == to_win_id {
+            return None;
+        }
+        let from = self.window(from_win_id)?;
+        let to = self.window(to_win_id)?;
+        let idx = from.index_of(tab_id)?;
+        let tab = from.tabs.borrow_mut().remove(idx);
+        let cur = from.current.get();
+        let n = from.len();
+        let source_current = if n == 0 {
+            0
+        } else if cur == idx {
+            idx.min(n - 1)
+        } else if idx < cur {
+            cur - 1
+        } else {
+            cur
+        };
+        from.current.set(source_current);
+        let at = index.min(to.len());
+        to.tabs.borrow_mut().insert(at, tab);
+        to.current.set(at);
+        Some(MergeOutcome {
+            source_empty: n == 0,
+            source_current,
+            target_current: at,
+        })
     }
 
     /// 跨窗口按 id 找标签：返回 (窗口, 标签, 下标)
@@ -494,6 +542,44 @@ mod tests {
         e.tear_off(id0, w.id).unwrap();
         assert_eq!(w.current.get(), 1);
         assert_eq!(w.current_tab().unwrap().id, cur_id);
+    }
+
+    #[test]
+    fn merge_moves_tab_and_sets_both_cursors() {
+        let (e, w) = engine_with(3);
+        let to = e.new_window();
+        e.new_tab(&to, "https://target.example/0");
+        e.new_tab(&to, "https://target.example/1");
+        e.switch_tab(&w, 2);
+        let mid_id = w.tab(1).unwrap().id;
+        let out = e.merge_tab(mid_id, w.id, to.id, 1).unwrap();
+        assert!(!out.source_empty);
+        assert_eq!(out.source_current, 1); // 源窗原 current 2，移除下标 1 后修正为 1
+        assert_eq!(out.target_current, 1);
+        assert_eq!(w.len(), 2);
+        assert_eq!(to.len(), 3);
+        assert_eq!(to.tab(1).unwrap().id, mid_id);
+        assert_eq!(to.current.get(), 1);
+        // index 越界 clamp 到末尾
+        let other = w.tab(0).unwrap().id;
+        let out = e.merge_tab(other, w.id, to.id, 99).unwrap();
+        assert_eq!(out.target_current, 3);
+        assert_eq!(to.len(), 4);
+        // 同窗拒绝
+        assert!(e.merge_tab(to.tab(0).unwrap().id, to.id, to.id, 0).is_none());
+    }
+
+    #[test]
+    fn merge_last_tab_empties_source() {
+        let (e, w) = engine_with(1);
+        let to = e.new_window();
+        e.new_tab(&to, "https://target.example/");
+        let id = w.tab(0).unwrap().id;
+        let out = e.merge_tab(id, w.id, to.id, 0).unwrap();
+        assert!(out.source_empty);
+        assert!(w.is_empty());
+        assert_eq!(to.len(), 2);
+        assert_eq!(to.current.get(), 0);
     }
 
     #[test]

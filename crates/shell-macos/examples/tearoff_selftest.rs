@@ -65,6 +65,14 @@ fn drag_to(sh: &Rc<Shell>, x: f64, y: f64) { unsafe {
     let ev = mouse(NSEventType::LeftMouseDragged, sh, win_pt(sh, x, y));
     let _: () = msg_send![&*sh.tabbar, mouseDragged: &*ev];
 } }
+fn drag_to_win(sh: &Rc<Shell>, wp: NSPoint) { unsafe {
+    let ev = mouse(NSEventType::LeftMouseDragged, sh, wp);
+    let _: () = msg_send![&*sh.tabbar, mouseDragged: &*ev];
+} }
+fn release_win(sh: &Rc<Shell>, wp: NSPoint) { unsafe {
+    let ev = mouse(NSEventType::LeftMouseUp, sh, wp);
+    let _: () = msg_send![&*sh.tabbar, mouseUp: &*ev];
+} }
 fn release(sh: &Rc<Shell>, x: f64, y: f64) { unsafe {
     let ev = mouse(NSEventType::LeftMouseUp, sh, win_pt(sh, x, y));
     let _: () = msg_send![&*sh.tabbar, mouseUp: &*ev];
@@ -114,6 +122,9 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  // ---- 拖出栏外松手 → 撕离 ----
  press(&sh, 130.0, 18.0);
  drag_to(&sh, 130.0, 76.0);   // TABBAR_H(36)+24 阈值之外
+ // 撕离待定态：幽灵带页面预览卡（高度 > 单 tab 头）
+ pump(0.3);
+ ok &= expect(sh.tabbar.debug_ghost_height().map(|h| h > 36.0).unwrap_or(false), "撕离待定态幽灵带预览卡");
  release(&sh, 130.0, 76.0);
  pump(0.2);
  let shells=shell::all_shells();
@@ -140,15 +151,37 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  press(&sh, 130.0, 18.0);
  drag_to(&sh, 130.0, 76.0);
  drag_to(&sh, 150.0, 18.0);
+ ok &= expect(sh.tabbar.debug_ghost_height().is_none(), "条内排序不出现预览卡/幽灵");
  release(&sh, 150.0, 18.0);
  pump(0.2);
  ok &= expect(shell::all_shells().len()==before, "回栏松手取消撕离");
 
- // ---- 关新窗最后标签：只关该窗，进程不退 ----
+ // ---- 跨窗拖拽合并：源窗拖标签到别的窗口标签栏松手 ----
+ sh.new_tab(&format!("http://127.0.0.1:{port}/fourth")); // src[B,C,D]
+ pump(0.2);
+ let m_screen=new_sh.window.convertPointToScreen(win_pt(&new_sh,130.0,18.0));
+ let src_wp=sh.window.convertPointFromScreen(m_screen);
+ press(&sh,130.0,18.0);
+ drag_to(&sh,130.0,18.0);
+ drag_to_win(&sh,src_wp);
+ ok &= expect(new_sh.tabbar.merge_hover().is_some(), "拖拽悬停目标窗出现插入指示线状态");
+ let id_b=sh.tabs.borrow()[0].id;
+ release_win(&sh,src_wp);
+ pump(0.2);
+ ok &= expect(new_sh.tabs.borrow().len()==2 && sh.tabs.borrow().len()==2, "合并：目标+1 源-1");
+ ok &= expect(new_sh.tabs.borrow().iter().any(|t| t.id==id_b), "被拖标签进入目标窗");
+ let at=new_sh.current.get();
+ ok &= expect(new_sh.tabs.borrow()[at].id==id_b, "合并进来的标签成为目标窗当前标签");
+ let wv_b=new_sh.tabs.borrow()[at].webview().unwrap();
+ ok &= expect(wv_b.superview().map(|v| std::ptr::eq(Retained::as_ptr(&v), Retained::as_ptr(&new_sh.content))).unwrap_or(false), "合并 WKWebView 同实例移交");
+ ok &= expect(js_number(&new_sh,at,"window.__marker")==42, "合并后页面未重载");
+ ok &= expect(new_sh.tabbar.merge_hover().is_none(), "松手后指示线清除");
+
+ // ---- 关一个标签不关窗（多标签窗）----
+ let n_before=shell::all_shells().len();
  new_sh.close_tab(0);
  pump(0.2);
- ok &= expect(shell::all_shells().len()==1, "关新窗最后标签只关该窗");
- ok &= expect(shell::all_shells()[0].id==sh.id, "源窗仍在");
+ ok &= expect(shell::all_shells().len()==n_before, "多标签窗关一个标签不关窗");
 
  // ---- 向上拖出栏顶也能撕离（多标签窗）；新窗标签抓取点落在松手处 ----
  let at_win=win_pt(&sh,130.0,-40.0);
@@ -158,17 +191,16 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  release(&sh,130.0,-40.0);
  pump(0.2);
  let shells=shell::all_shells();
- ok &= expect(shells.len()==2, "向上拖出栏顶松手也撕离");
- let up_new=shells.iter().find(|s| s.id!=sh.id).cloned().unwrap();
+ ok &= expect(shells.len()==n_before+1, "向上拖出栏顶松手也撕离");
+ let up_new=shells.iter().find(|s| s.id!=sh.id && s.id!=new_sh.id).cloned().unwrap();
  ok &= expect(sh.tabs.borrow().len()==1, "源窗剩一个标签");
- // grab_dx = 130 - TAB_START(96) = 34；新窗 tab0 抓取点应等于松手屏幕坐标
  let f=up_new.window.frame();
  let expect_x=at_screen.x-96.0-34.0;
  let expect_y=at_screen.y-f.size.height+18.0;
  ok &= expect((f.origin.x-expect_x).abs()<1.0 && (f.origin.y-expect_y).abs()<1.0, "新窗位置：被拖标签抓取点落在松手处");
 
- // ---- 单标签拖拽 = 拖窗体：不撕离、不关窗，窗口跟随鼠标 ----
- let cur=sh.clone(); // 源窗此时只有一个标签
+ // ---- 单标签拖拽 = 拖窗体：不撕离、不关窗 ----
+ let cur=sh.clone();
  let n_before=shell::all_shells().len();
  press(&cur,130.0,18.0);
  drag_to(&cur,130.0,-40.0);
@@ -178,15 +210,23 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  ok &= expect(shell::all_shells().len()==n_before, "单标签拖拽不产生新窗口");
  ok &= expect(shell::all_shells().iter().any(|s| s.id==cur.id), "单标签拖拽不关窗");
 
- // ---- 右键单标签「移到新窗口」：显式意图，源窗关闭 ----
+ // ---- 右键单标签「合并到窗口」：整窗并入、源窗关闭 ----
  let item=objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
      objc2_app_kit::NSMenuItem::alloc(mtm),
-     &NSString::from_str("移到新窗口"), None, &NSString::from_str(""));
- item.setTag(0);
- let _: () = msg_send![&*cur.tabbar, menuTearOff: &*item];
+     &NSString::from_str("合并到窗口"), None, &NSString::from_str(""));
+ item.setTag(up_new.id as isize);
+ let _: () = msg_send![&*cur.tabbar, menuMergeInto: &*item];
  pump(0.2);
  let left=shell::all_shells();
- ok &= expect(left.len()==n_before && !left.iter().any(|s| s.id==cur.id), "右键单标签移窗：源窗关闭、新窗留存");
+ ok &= expect(!left.iter().any(|s| s.id==cur.id), "右键单标签合并：源窗关闭");
+ ok &= expect(left.iter().find(|s| s.id==up_new.id).map(|s| s.tabs.borrow().len()).unwrap_or(0)==2, "目标窗接收整窗标签");
+
+ // ---- 关最后标签：只关该窗，进程不退 ----
+ let last=left.iter().find(|s| s.id==new_sh.id).cloned().unwrap();
+ last.close_tab(0);
+ pump(0.2);
+ ok &= expect(!shell::all_shells().iter().any(|s| s.id==new_sh.id), "关最后标签只关该窗");
+ ok &= expect(shell::all_shells().iter().any(|s| s.id==up_new.id), "其它窗仍在");
 
  if ok { println!("✅ 标签撕离自检全部通过"); std::process::exit(0); }
  println!("❌ 标签撕离自检有失败项"); std::process::exit(1);

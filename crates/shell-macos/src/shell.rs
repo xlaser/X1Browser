@@ -1872,6 +1872,63 @@ impl Shell {
         self.switch_tab(next);
     }
 
+    /// 合并：把第 idx 个标签移入现有目标窗的 index 处（Chrome 拼合）。
+    /// 归属/两侧 current 由通用引擎决策；WKWebView 同实例移交不重载。
+    /// 源窗变空则关闭；目标窗成为活动窗。全屏窗拒绝。
+    pub fn merge_tab_into(&self, idx: usize, target_id: u64, index: usize) -> bool {
+        let fs = objc2_app_kit::NSWindowStyleMask::FullScreen;
+        if self.window.styleMask().contains(fs) {
+            return false;
+        }
+        let Some(target) = all_shells().into_iter().find(|s| s.id == target_id) else {
+            return false;
+        };
+        if target.window.styleMask().contains(fs) || target.id == self.id {
+            return false;
+        }
+        let Some(tab) = self.tabs.borrow().get(idx).cloned() else {
+            return false;
+        };
+        let snap = |sh: &Shell| -> Vec<(u64, String)> {
+            sh.tabs
+                .borrow()
+                .iter()
+                .map(|t| (t.id, t.url.borrow().clone()))
+                .collect()
+        };
+        let engine = lite_core::session::Engine::new();
+        let src = engine.window_from(&snap(self), self.current.get());
+        let dst = engine.window_from(&snap(&target), target.current.get());
+        let Some(out) = engine.merge_tab(tab.id, src.id, dst.id, index) else {
+            return false;
+        };
+        // 写回源窗
+        self.tabs.borrow_mut().remove(idx);
+        if out.source_empty {
+            self.dispose();
+            self.window.close();
+        } else {
+            self.switch_tab(out.source_current);
+            self.apply_layout();
+            self.tabbar.setNeedsDisplay(true);
+        }
+        // 写回目标窗 + 视图移交
+        let at = out.target_current;
+        target.tabs.borrow_mut().insert(at, tab.clone());
+        if let Some(w) = tab.webview() {
+            w.removeFromSuperview();
+            target.content.addSubview(&w);
+        }
+        tab.last_active.set(std::time::Instant::now());
+        target.switch_tab(at);
+        target.apply_layout();
+        target.tabbar.setNeedsDisplay(true);
+        if target.window.isVisible() {
+            target.window.makeKeyAndOrderFront(None);
+        }
+        true
+    }
+
     /// 窗口销毁清理（幂等）：停页面、落盘 Cookie、移出注册表。
     /// 关最后标签与用户点红按钮两条路径共用；offscreen 窗口 close()
     /// 不发 willClose 通知，所以不能只依赖通知做清理。

@@ -74,6 +74,12 @@ pub struct Ivars {
     tear: Cell<bool>,
     /// 撕离跟随幽灵（独立小窗，跨窗口可见）
     ghost: RefCell<Option<Retained<objc2_app_kit::NSPanel>>>,
+    /// 合并待定：(目标窗 id, 插入下标)；松手落在别的窗口标签栏上
+    merge_target: Cell<Option<(u64, usize)>>,
+    /// 插入指示线下标（由拖拽源跨窗写入，本窗 render 读取）
+    merge_hover: Cell<Option<usize>>,
+    /// 右键命中的标签下标（子菜单动作取它，子菜单项 tag 是窗口 id）
+    context_idx: Cell<i32>,
 }
 
 const GRIP_W: f64 = 18.0;
@@ -82,6 +88,10 @@ pub const TAB_START: f64 = LEFT_INSET + GRIP_W;
 const DRAG_THRESHOLD: f64 = 4.0;
 /// 拖出标签栏下缘这么多像素进入撕离待定
 const TEAR_THRESHOLD: f64 = 24.0;
+/// 撕离/合并待定态跟随的页面预览卡尺寸
+const PREVIEW_W: f64 = 240.0;
+const PREVIEW_H: f64 = 150.0;
+const GHOST_GAP: f64 = 6.0;
 
 define_class! {
     #[unsafe(super(NSView))]
@@ -157,7 +167,15 @@ define_class! {
             } else {
                 None
             };
-            render(&titles, &icons, current, hover, drag, self.bounds());
+            render(
+                &titles,
+                &icons,
+                current,
+                hover,
+                drag,
+                self.ivars().merge_hover.get(),
+                self.bounds(),
+            );
         }
 
         #[unsafe(method(mouseDown:))]
@@ -194,10 +212,56 @@ define_class! {
             if n == 0 {
                 return;
             }
-            // 拖出标签栏下缘 → 撕离待定：幽灵小窗跟随，不再条内重排
-            if p.y > TABBAR_H + TEAR_THRESHOLD || p.y < -TEAR_THRESHOLD {
+            // 跨窗口合并检测：屏幕点落在别的窗口标签栏上 → 合并待定
+            let own_id = self.own_shell().map(|sh| sh.id).unwrap_or(0);
+            // 事件坐标→屏幕坐标（真机等价于鼠标位置；自检合成事件可驱动）
+            let m = self
+                .window()
+                .map(|w| w.convertPointToScreen(event.locationInWindow()))
+                .unwrap_or_else(|| NSEvent::mouseLocation());
+            let mut hit_target: Option<(u64, usize)> = None;
+            for other in crate::shell::all_shells() {
+                if other.id == own_id {
+                    continue;
+                }
+                let Some(root) = other.window.contentView() else { continue };
+                let wp = other.window.convertPointFromScreen(m);
+                let rp = root.convertPoint_fromView(wp, None);
+                let f = other.tabbar.frame();
+                if rp.x >= f.origin.x
+                    && rp.x < f.origin.x + f.size.width
+                    && rp.y >= f.origin.y
+                    && rp.y < f.origin.y + f.size.height
+                {
+                    let n_other = other.tabs.borrow().len();
+                    hit_target = Some((other.id, drop_index(rp.x, n_other, f.size.width)));
+                    break;
+                }
+            }
+            // 插入指示线状态单一来源：拖拽源每帧先清所有窗再设当前目标
+            for other in crate::shell::all_shells() {
+                other.tabbar.set_merge_hover(None);
+            }
+            if let Some((tid, idx)) = hit_target {
+                if !self.ivars().tear.get() {
+                    self.request_preview();
+                }
+                self.ivars().merge_target.set(Some((tid, idx)));
                 self.ivars().tear.set(true);
-                self.update_ghost();
+                if let Some(t) = crate::shell::all_shells().into_iter().find(|s| s.id == tid) {
+                    t.tabbar.set_merge_hover(Some(idx));
+                }
+                self.update_ghost(m);
+                return;
+            }
+            self.ivars().merge_target.set(None);
+            // 拖出标签栏下缘/上缘 → 撕离待定：幽灵小窗跟随，不再条内重排
+            if p.y > TABBAR_H + TEAR_THRESHOLD || p.y < -TEAR_THRESHOLD {
+                if !self.ivars().tear.get() {
+                    self.request_preview();
+                }
+                self.ivars().tear.set(true);
+                self.update_ghost(m);
                 return;
             }
             if self.ivars().tear.get() {
@@ -215,15 +279,27 @@ define_class! {
         #[unsafe(method(mouseUp:))]
         unsafe fn mouse_up(&self, event: &NSEvent) {
             let tear = self.ivars().tear.get();
+            let merge = self.ivars().merge_target.get();
             let idx = self.ivars().press.get().map(|(i, _, _)| i);
             let p = self.convertPoint_fromView(event.locationInWindow(), None);
             self.ivars().press.set(None);
             self.ivars().dragging.set(false);
-                self.ivars().drag_pos.set(None);
+            self.ivars().drag_pos.set(None);
             self.ivars().tear.set(false);
+            self.ivars().merge_target.set(None);
+            for other in crate::shell::all_shells() {
+                other.tabbar.set_merge_hover(None);
+            }
             self.hide_ghost();
             NSCursor::arrowCursor().set();
             self.setNeedsDisplay(true);
+            // 松手在别的窗口标签栏上 → 合并进去
+            if let Some((tid, at)) = merge {
+                if let Some(i) = idx {
+                    self.own_shell().map(|sh| sh.merge_tab_into(i as usize, tid, at));
+                }
+                return;
+            }
             // 栏外松手才撕离（栏下或栏上）；回到栏内松手 = 取消（保留重排结果）
             if tear && (p.y > TABBAR_H || p.y < 0.0) {
                 if let Some(i) = idx {
@@ -247,6 +323,7 @@ define_class! {
                 let _: () = msg_send![super(self), rightMouseDown: event];
                 return;
             };
+            self.ivars().context_idx.set(i);
             let mtm = MainThreadMarker::new().unwrap();
             let menu = objc2_app_kit::NSMenu::new(mtm);
             let target: &objc2::runtime::AnyObject =
@@ -264,6 +341,34 @@ define_class! {
             };
             mk("移到新窗口", sel!(menuTearOff:));
             mk("关闭标签", sel!(menuCloseTab:));
+            // 合并到窗口（兜底入口，覆盖单标签窗整窗并入）
+            let own_id = self.own_shell().map(|sh| sh.id).unwrap_or(0);
+            let sub = objc2_app_kit::NSMenu::new(mtm);
+            for other in crate::shell::all_shells() {
+                if other.id == own_id {
+                    continue;
+                }
+                let title = other.window.title().to_string();
+                let item = objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
+                    objc2_app_kit::NSMenuItem::alloc(mtm),
+                    &NSString::from_str(if title.is_empty() { "窗口" } else { &title }),
+                    Some(sel!(menuMergeInto:)),
+                    &NSString::from_str(""),
+                );
+                item.setTag(other.id as isize);
+                item.setTarget(Some(target));
+                sub.addItem(&item);
+            }
+            if sub.numberOfItems() > 0 {
+                let mi = objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
+                    objc2_app_kit::NSMenuItem::alloc(mtm),
+                    &NSString::from_str("合并到窗口"),
+                    None,
+                    &NSString::from_str(""),
+                );
+                mi.setSubmenu(Some(&sub));
+                menu.addItem(&mi);
+            }
             objc2_app_kit::NSMenu::popUpContextMenu_withEvent_forView(&menu, event, self);
         }
 
@@ -282,6 +387,20 @@ define_class! {
                     let at = NSEvent::mouseLocation();
                     self.own_shell().map(|sh| sh.tear_off_tab(i as usize, grab, at));
                 }
+            }
+        }
+
+        #[unsafe(method(menuMergeInto:))]
+        unsafe fn menu_merge_into(&self, sender: Option<&objc2_app_kit::NSMenuItem>) {
+            if let Some(item) = sender {
+                let tid = item.tag() as u64;
+                let idx = self.ivars().context_idx.get();
+                let at = crate::shell::all_shells()
+                    .into_iter()
+                    .find(|s| s.id == tid)
+                    .map(|s| s.tabs.borrow().len())
+                    .unwrap_or(0);
+                self.own_shell().map(|sh| sh.merge_tab_into(idx as usize, tid, at));
             }
         }
 
@@ -305,7 +424,7 @@ impl TabBar {
     }
 
     /// 撕离跟随幽灵：独立 borderless 小窗（跨窗口/跨桌面可见），画单个标签
-    fn update_ghost(&self) {
+    fn update_ghost(&self, m: NSPoint) {
         let Some((idx, _, _)) = self.ivars().press.get() else { return };
         let Some((title, icon, w)) = self.own_shell().map(|sh| {
             let tabs = sh.tabs.borrow();
@@ -320,12 +439,13 @@ impl TabBar {
             return;
         };
         let mtm = MainThreadMarker::new().unwrap();
+        let panel_h = TABBAR_H + GHOST_GAP + PREVIEW_H + GHOST_GAP;
         let mut slot = self.ivars().ghost.borrow_mut();
         if slot.is_none() {
             let panel: Retained<objc2_app_kit::NSPanel> = unsafe {
                 msg_send![
                     objc2_app_kit::NSPanel::alloc(mtm),
-                    initWithContentRect: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, TABBAR_H)),
+                    initWithContentRect: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PREVIEW_W, panel_h)),
                     styleMask: objc2_app_kit::NSWindowStyleMask::Borderless
                         | objc2_app_kit::NSWindowStyleMask::NonactivatingPanel,
                     backing: objc2_app_kit::NSBackingStoreType::Buffered,
@@ -338,7 +458,7 @@ impl TabBar {
             panel.setBackgroundColor(Some(&objc2_app_kit::NSColor::clearColor()));
             panel.setHasShadow(true);
             let view = GhostTabView::new(mtm);
-            view.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, TABBAR_H)));
+            view.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PREVIEW_W, panel_h)));
             panel.setContentView(Some(&view));
             *slot = Some(panel);
         }
@@ -347,15 +467,72 @@ impl TabBar {
                 let view: &GhostTabView = unsafe { &*(Retained::as_ptr(&view) as *const GhostTabView) };
                 *view.ivars().title.borrow_mut() = title;
                 *view.ivars().icon.borrow_mut() = icon;
+                view.ivars().tab_w.set(w);
                 view.setNeedsDisplay(true);
             }
-            let m = NSEvent::mouseLocation();
-            panel.setFrameOrigin(NSPoint::new(m.x - self.ivars().grab_dx.get(), m.y - TABBAR_H / 2.0));
+            // tab 头抓取点对准鼠标：预览卡垂在 tab 头下方
+            panel.setFrameOrigin(NSPoint::new(
+                m.x - self.ivars().grab_dx.get() - (PREVIEW_W - w) / 2.0,
+                m.y - (panel_h - TABBAR_H / 2.0),
+            ));
             // 源窗不上屏（自检）时幽灵也不上屏
             if self.window().map(|w| w.isVisible()).unwrap_or(false) {
                 panel.orderFrontRegardless();
             }
         }
+    }
+
+    /// 进入撕离/合并待定态时抓一张页面快照作预览卡（异步；未返回前画占位）
+    fn request_preview(&self) {
+        let Some((idx, _, _)) = self.ivars().press.get() else { return };
+        let Some(wv) = self
+            .own_shell()
+            .and_then(|sh| sh.tabs.borrow().get(idx as usize).cloned())
+            .and_then(|t| t.webview())
+        else {
+            return;
+        };
+        let mtm = MainThreadMarker::new().unwrap();
+        let cfg = unsafe { objc2_web_kit::WKSnapshotConfiguration::new(mtm) };
+        unsafe {
+            cfg.setSnapshotWidth(Some(&objc2_foundation::NSNumber::numberWithDouble(PREVIEW_W)));
+        }
+        let tb: Retained<TabBar> = unsafe { objc2::rc::Retained::retain(self as *const Self as *mut Self) }.unwrap();
+        let block = block2::RcBlock::new(move |img: *mut objc2_app_kit::NSImage, _err: *mut objc2_foundation::NSError| {
+            let image = unsafe { img.as_ref() }.map(|i| unsafe { objc2::rc::Retained::retain(i as *const _ as *mut _) }.unwrap());
+            let slot = tb.ivars().ghost.borrow();
+            if let Some(panel) = slot.as_ref() {
+                if let Some(view) = panel.contentView() {
+                    let view: &GhostTabView = unsafe { &*(Retained::as_ptr(&view) as *const GhostTabView) };
+                    *view.ivars().preview.borrow_mut() = image;
+                    view.setNeedsDisplay(true);
+                }
+            }
+        });
+        unsafe {
+            wv.takeSnapshotWithConfiguration_completionHandler(Some(&cfg), &block);
+        }
+    }
+
+    /// 插入指示线状态（拖拽源跨窗写入）
+    pub fn set_merge_hover(&self, v: Option<usize>) {
+        if self.ivars().merge_hover.get() != v {
+            self.ivars().merge_hover.set(v);
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    pub fn merge_hover(&self) -> Option<usize> {
+        self.ivars().merge_hover.get()
+    }
+
+    /// 自检用：幽灵面板高度（预览卡结构断言）
+    pub fn debug_ghost_height(&self) -> Option<f64> {
+        self.ivars()
+            .ghost
+            .borrow()
+            .as_ref()
+            .map(|p| p.frame().size.height)
     }
 
     fn hide_ghost(&self) {
@@ -373,6 +550,9 @@ impl TabBar {
             grab_dx: Cell::new(0.0),
             tear: Cell::new(false),
             ghost: RefCell::new(None),
+            merge_target: Cell::new(None),
+            merge_hover: Cell::new(None),
+            context_idx: Cell::new(0),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -532,6 +712,7 @@ unsafe fn render(
     current: usize,
     hover: Target,
     drag: Option<(usize, f64, f64)>,
+    merge_hover: Option<usize>,
     bounds: NSRect,
 ) {
     let (ox, oy) = (bounds.origin.x, bounds.origin.y);
@@ -632,6 +813,16 @@ unsafe fn render(
     };
     draw_text("+", ox + TAB_START + n as f64 * w + 12.0, oy + 8.0, 16.0, &plus);
 
+    // 合并插入指示线：外部拖拽悬停时目标槽位边界的蓝色竖线
+    if let Some(mi) = merge_hover {
+        let x = ox + TAB_START + mi as f64 * w;
+        NSColor::systemBlueColor().setFill();
+        NSBezierPath::fillRect(NSRect::new(
+            NSPoint::new(x - 1.0, oy + 4.0),
+            NSSize::new(2.0, TABBAR_H - 8.0),
+        ));
+    }
+
     // 拖动中的标签：跟随鼠标、浮起、带阴影
     if let Some((di, drag_x, grab_dx)) = drag {
         if di < n {
@@ -683,6 +874,10 @@ unsafe fn draw_drag_ghost(title: &str, icon: Option<&NSImage>, rect: NSRect) {
 pub struct GhostIvars {
     title: RefCell<String>,
     icon: RefCell<Option<Retained<NSImage>>>,
+    /// 页面快照预览（异步回调写入；None 画占位）
+    preview: RefCell<Option<Retained<NSImage>>>,
+    /// 被拖标签原宽（tab 头居中用）
+    tab_w: Cell<f64>,
 }
 
 define_class! {
@@ -698,9 +893,51 @@ define_class! {
         }
         #[unsafe(method(drawRect:))]
         unsafe fn draw_rect(&self, _dirty: NSRect) {
+            let b = self.bounds();
             let title = self.ivars().title.borrow().clone();
             let icon = self.ivars().icon.borrow().clone();
-            draw_drag_ghost(&title, icon.as_deref(), self.bounds());
+            let tab_w = self.ivars().tab_w.get().min(b.size.width);
+            // 顶部 tab 头（居中）
+            draw_drag_ghost(
+                &title,
+                icon.as_deref(),
+                NSRect::new(
+                    NSPoint::new((b.size.width - tab_w) / 2.0, 0.0),
+                    NSSize::new(tab_w, TABBAR_H),
+                ),
+            );
+            // 下方页面预览卡：圆角白边 + 快照（未返回前灰色占位）
+            let card = NSRect::new(
+                NSPoint::new(0.0, TABBAR_H + GHOST_GAP),
+                NSSize::new(b.size.width, PREVIEW_H),
+            );
+            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(card, 8.0, 8.0);
+            NSColor::whiteColor().setFill();
+            path.fill();
+            let preview = self.ivars().preview.borrow().clone();
+            match preview {
+                Some(img) => {
+                    img.drawInRect(NSRect::new(
+                        NSPoint::new(card.origin.x + 2.0, card.origin.y + 2.0),
+                        NSSize::new(card.size.width - 4.0, card.size.height - 4.0),
+                    ));
+                }
+                None => {
+                    gray(0.93).setFill();
+                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        NSRect::new(
+                            NSPoint::new(card.origin.x + 2.0, card.origin.y + 2.0),
+                            NSSize::new(card.size.width - 4.0, card.size.height - 4.0),
+                        ),
+                        6.0,
+                        6.0,
+                    )
+                    .fill();
+                }
+            }
+            path.setLineWidth(1.0);
+            gray(0.80).setStroke();
+            path.stroke();
         }
     }
 
@@ -712,6 +949,8 @@ impl GhostTabView {
         let this = GhostTabView::alloc(mtm).set_ivars(GhostIvars {
             title: RefCell::new(String::new()),
             icon: RefCell::new(None),
+            preview: RefCell::new(None),
+            tab_w: Cell::new(0.0),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -1008,7 +1247,7 @@ mod preview {
                 let titles: Vec<String> = titles.iter().map(|s| s.to_string()).collect();
                 let icons = vec![None; titles.len()];
                 let bar = NSRect::new(NSPoint::new(0.0, y0), NSSize::new(w, TABBAR_H));
-                render(&titles, &icons, *current, *hover, *drag, bar);
+                render(&titles, &icons, *current, *hover, *drag, None, bar);
                 // 场景之间的分隔线
                 gray(0.85).setFill();
                 NSBezierPath::fillRect(NSRect::new(

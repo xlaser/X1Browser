@@ -71,6 +71,9 @@ fn release(sh: &Rc<Shell>, x: f64, y: f64) { unsafe {
 } }
 fn press(sh: &Rc<Shell>, x: f64, y: f64) { unsafe {
     let ev = mouse(NSEventType::LeftMouseDown, sh, win_pt(sh, x, y));
+    // 先走窗口事件入口（真实机器路径：sendEvent 里切活动窗），
+    // 不上屏窗口不会把鼠标派发给视图，再手动驱动 tabbar
+    let _: () = msg_send![&*sh.window, sendEvent: &*ev];
     let _: () = msg_send![&*sh.tabbar, mouseDown: &*ev];
 } }
 fn js_number(sh: &Rc<Shell>, idx: usize, expr: &str) -> i64 {
@@ -102,6 +105,7 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  let sh=Shell::build(&url_a);
  if sh.window.isVisible() { println!("❌ 主窗口上屏了"); std::process::exit(2); }
  sh.new_tab(&url_b);
+ sh.new_tab(&format!("http://127.0.0.1:{port}/third"));
  let loaded=wait_until(&sh,10.0,|| !sh.tabs.borrow()[0].loading.get());
  let mut ok=true;
  ok &= expect(loaded, "页面 A 加载完成");
@@ -116,7 +120,7 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  let shells=shell::all_shells();
  ok &= expect(shells.len()==2, "撕离后有两个窗口");
  let new_sh=shells.iter().find(|s| s.id!=sh.id).cloned().unwrap();
- ok &= expect(sh.tabs.borrow().len()==1 && sh.tabs.borrow()[0].url.borrow().as_str()==url_b, "源窗只剩 B");
+ ok &= expect(sh.tabs.borrow().len()==2 && sh.tabs.borrow()[0].url.borrow().as_str()==url_b, "源窗剩 B+C");
  ok &= expect(new_sh.tabs.borrow().len()==1 && new_sh.tabs.borrow()[0].id==id_a, "新窗持有标签 A");
  ok &= expect(new_sh.current.get()==0, "新窗 current=0");
  let wv=new_sh.tabs.borrow()[0].webview().unwrap();
@@ -124,6 +128,13 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  ok &= expect(parent_is_new, "WKWebView 已移交给新窗口内容区");
  ok &= expect(js_number(&new_sh,0,"window.__marker")==42, "移交后页面未重载（JS 标记仍在）");
  ok &= expect(!new_sh.window.isVisible(), "新窗口自检期间不上屏");
+
+ // ---- 点老窗口的另一个标签：切换必须发生在老窗口（活动窗此时是新窗）----
+ press(&sh, 396.0, 18.0);   // 第二个标签中心（TAB_START 96 + 200 + 100）
+ pump(0.1);
+ ok &= expect(sh.current.get()==1, "点老窗口标签 C → 老窗口 current=1");
+ ok &= expect(new_sh.current.get()==0, "新窗口 current 不受老窗口点击影响");
+ ok &= expect(shell::active_shell().map(|s| s.id)==Some(sh.id), "鼠标按下后活动窗已切回老窗口");
 
  // ---- 拖出又回栏内松手 → 取消，不产生新窗口 ----
  let before=shell::all_shells().len();
@@ -141,6 +152,8 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  ok &= expect(shell::all_shells()[0].id==sh.id, "源窗仍在");
 
  // ---- 拖走源窗最后标签：源窗关闭 ----
+ sh.close_tab(1); // 关掉 C，源窗只剩 B
+ pump(0.1);
  press(&sh, 130.0, 18.0);
  drag_to(&sh, 130.0, 76.0);
  release(&sh, 130.0, 76.0);

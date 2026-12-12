@@ -299,6 +299,18 @@ define_class! {
     impl LiteWindow {
         #[unsafe(method(sendEvent:))]
         unsafe fn send_event(&self, event: &objc2_app_kit::NSEvent) {
+            // 鼠标按下即切换活动窗：早于视图处理，也早于 becomeKey 通知，
+            // 保证点老窗口时 with_shell 立刻作用于老窗口
+            if matches!(
+                event.r#type(),
+                NSEventType::LeftMouseDown
+                    | NSEventType::RightMouseDown
+                    | NSEventType::OtherMouseDown
+            ) {
+                if let Some(sh) = shell_for_window(self) {
+                    set_active_window(sh.id);
+                }
+            }
             // 这里经过的是窗口收到的**每一个**事件（各种鼠标、键盘、滚轮…）。
             // 只有 keyDown 才去读 keyCode / charactersIgnoringModifiers：它们对鼠标事件
             // 是非法的，会抛 ObjC 异常，事件随之被吞——曾经因此整个窗口点不动、没有 hover。
@@ -1138,6 +1150,11 @@ impl Shell {
         let mtm = MainThreadMarker::new().unwrap();
         let app = objc2_app_kit::NSApp(mtm);
         let Some(delegate) = app.delegate() else { return };
+        // 窗口 delegate：becomeKey 时切活动窗（sendEvent 之外的兜底路径）。
+        // delegate 静态类型是 dyn NSApplicationDelegate，按 ObjC 消息设置
+        unsafe {
+            let _: () = msg_send![&self.window, setDelegate: &*delegate];
+        }
         unsafe {
             let target: &objc2::runtime::AnyObject = delegate.as_ref();
             self.back.setTarget(Some(target));

@@ -9,7 +9,7 @@ use objc2::{
     runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject},
     sel, MainThreadMarker, MainThreadOnly,
 };
-use objc2_app_kit::{
+use objc2_app_kit::{NSWindowDelegate, 
     NSApp, NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSMenu, NSMenuItem,
     NSView,
 };
@@ -253,6 +253,7 @@ define_class! {
     }
 
     unsafe impl NSObjectProtocol for LiteAppDelegate {}
+    unsafe impl NSWindowDelegate for LiteAppDelegate {}
 
     unsafe impl NSApplicationDelegate for LiteAppDelegate {
         /// 退出前把 Cookie 变化同步落盘（最多等 1 秒）

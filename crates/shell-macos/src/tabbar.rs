@@ -8,7 +8,8 @@
 //! 标签外形是"页签"：顶部两角圆、底部直角。激活标签更高、向两侧微微展开，颜色
 //! 与工具栏相同，和工具栏连成一体；非激活标签矮一截、左右内缩。
 
-use crate::shell::with_shell;
+use crate::shell::{shell_for_window, Shell};
+use std::rc::Rc;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
 use objc2::{
@@ -138,7 +139,7 @@ define_class! {
 
         #[unsafe(method(drawRect:))]
         unsafe fn draw_rect(&self, _rect: NSRect) {
-            let Some((titles, icons, current)) = with_shell(|sh| {
+            let Some((titles, icons, current)) = self.own_shell().map(|sh| {
                 let tabs = sh.tabs.borrow();
                 let titles: Vec<String> = tabs.iter().map(|t| t.title.borrow().clone()).collect();
                 let icons: Vec<Option<Retained<NSImage>>> = tabs
@@ -201,7 +202,7 @@ define_class! {
             }
             self.ivars().drag_pos.set(Some(p));
             self.setNeedsDisplay(true);
-            let n = with_shell(|sh| sh.tabs.borrow().len()).unwrap_or(0);
+            let n = self.own_shell().map(|sh| sh.tabs.borrow().len()).unwrap_or(0);
             if n == 0 {
                 return;
             }
@@ -217,7 +218,7 @@ define_class! {
             }
             let to = drop_index(p.x, n, self.bounds().size.width);
             if to as i32 != from {
-                with_shell(|sh| sh.move_tab(from as usize, to));
+                self.own_shell().map(|sh| sh.move_tab(from as usize, to));
                 self.ivars().press.set(Some((to as i32, sx, sy)));
                 self.setNeedsDisplay(true);
             }
@@ -239,7 +240,7 @@ define_class! {
             // 栏外松手才撕离；回到栏内松手 = 取消（保留重排结果）
             if tear && p.y > TABBAR_H {
                 if let Some(i) = idx {
-                    with_shell(|sh| sh.tear_off_tab(i as usize));
+                    self.own_shell().map(|sh| sh.tear_off_tab(i as usize));
                 }
             }
         }
@@ -248,7 +249,7 @@ define_class! {
         #[unsafe(method(rightMouseDown:))]
         unsafe fn right_mouse_down(&self, event: &NSEvent) {
             let p = self.convertPoint_fromView(event.locationInWindow(), None);
-            let n = with_shell(|sh| sh.tabs.borrow().len()).unwrap_or(0);
+            let n = self.own_shell().map(|sh| sh.tabs.borrow().len()).unwrap_or(0);
             let Target::Tab(i) = target_for(p.x, n, self.bounds().size.width) else {
                 let _: () = msg_send![super(self), rightMouseDown: event];
                 return;
@@ -278,7 +279,7 @@ define_class! {
             if let Some(item) = sender {
                 let i = item.tag();
                 if i >= 0 {
-                    with_shell(|sh| sh.tear_off_tab(i as usize));
+                    self.own_shell().map(|sh| sh.tear_off_tab(i as usize));
                 }
             }
         }
@@ -288,7 +289,7 @@ define_class! {
             if let Some(item) = sender {
                 let i = item.tag();
                 if i >= 0 {
-                    with_shell(|sh| sh.close_tab(i as usize));
+                    self.own_shell().map(|sh| sh.close_tab(i as usize));
                 }
             }
         }
@@ -296,10 +297,16 @@ define_class! {
 }
 
 impl TabBar {
+    /// 本标签栏所属窗口的壳：点老窗口的标签必须作用于老窗口，
+    /// 不能取活动窗（撕离后活动窗是新窗，点击瞬间 becomeKey 通知可能还没到）
+    fn own_shell(&self) -> Option<Rc<Shell>> {
+        self.window().and_then(|w| shell_for_window(&w))
+    }
+
     /// 撕离跟随幽灵：独立 borderless 小窗（跨窗口/跨桌面可见），画单个标签
     fn update_ghost(&self) {
         let Some((idx, _, _)) = self.ivars().press.get() else { return };
-        let Some((title, icon, w)) = with_shell(|sh| {
+        let Some((title, icon, w)) = self.own_shell().map(|sh| {
             let tabs = sh.tabs.borrow();
             let t = tabs.get(idx as usize).cloned()?;
             let title = t.title.borrow().to_string();
@@ -379,24 +386,24 @@ impl TabBar {
         self.ivars().dragging.set(false);
         match self.target_at(p) {
             Target::Plus => {
-                let _ = with_shell(|sh| {
+                let _ = self.own_shell().map(|sh| {
                     let home = sh.prefs.borrow().homepage.clone();
                     sh.new_tab(&home);
                 });
             }
             Target::Close(i) => {
-                let _ = with_shell(|sh| sh.close_tab(i as usize));
+                let _ = self.own_shell().map(|sh| sh.close_tab(i as usize));
             }
             // 中键点标签体也关闭
             Target::Tab(i) => {
                 if middle {
-                    let _ = with_shell(|sh| sh.close_tab(i as usize));
+                    let _ = self.own_shell().map(|sh| sh.close_tab(i as usize));
                 } else {
-                    let n = with_shell(|sh| sh.tabs.borrow().len()).unwrap_or(0);
+                    let n = self.own_shell().map(|sh| sh.tabs.borrow().len()).unwrap_or(0);
                     let w = tab_width(n, self.bounds().size.width);
                     self.ivars().grab_dx.set(p.x - (TAB_START + i as f64 * w));
                     self.ivars().press.set(Some((i, p.x, p.y)));
-                    let _ = with_shell(|sh| sh.switch_tab(i as usize));
+                    let _ = self.own_shell().map(|sh| sh.switch_tab(i as usize));
                 }
             }
             Target::Grip | Target::None => {
@@ -419,7 +426,7 @@ impl TabBar {
 
     /// 点 p（视图坐标）对应的点击目标
     unsafe fn target_at(&self, p: NSPoint) -> Target {
-        let n = with_shell(|sh| sh.tabs.borrow().len()).unwrap_or(0);
+        let n = self.own_shell().map(|sh| sh.tabs.borrow().len()).unwrap_or(0);
         target_for(p.x, n, self.bounds().size.width)
     }
 

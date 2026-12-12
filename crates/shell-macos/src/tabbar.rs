@@ -522,11 +522,14 @@ impl TabBar {
         }
     }
 
+    /// 自检用：插入指示线下标（bin 内 render 直接读 ivars）
+    #[allow(dead_code)]
     pub fn merge_hover(&self) -> Option<usize> {
         self.ivars().merge_hover.get()
     }
 
     /// 自检用：幽灵面板高度（预览卡结构断言）
+    #[allow(dead_code)]
     pub fn debug_ghost_height(&self) -> Option<f64> {
         self.ivars()
             .ghost

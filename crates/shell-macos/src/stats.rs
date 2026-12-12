@@ -245,14 +245,41 @@ struct RedrawCounters {
     process_requests: u64,
 }
 
-thread_local! {
-    static STATS: RefCell<DashboardState> = RefCell::new(DashboardState::default());
-    static WINDOW: RefCell<Option<view::StatsContent>> = const { RefCell::new(None) };
-    static SCHEDULE: RefCell<SamplingSchedule> = RefCell::new(SamplingSchedule::new());
-    static REDRAW_COUNTERS: Cell<RedrawCounters> = Cell::new(RedrawCounters::default());
+/// 每窗一份状态面板实例与采样状态（多窗口抽屉互不抢视图/状态）
+struct StatsPanel {
+    stats: RefCell<DashboardState>,
+    window: RefCell<Option<view::StatsContent>>,
+    schedule: RefCell<SamplingSchedule>,
+    counters: Cell<RedrawCounters>,
     /// 屏幕上最后一次呈现所依据的快照。关闭期间的采样不更新它：下次可见时要和
     /// 「画面上已有的内容」比较，而不是和最后一次采样比较。
-    static PRESENTED: RefCell<Option<StatsSnapshot>> = const { RefCell::new(None) };
+    presented: RefCell<Option<StatsSnapshot>>,
+}
+impl Default for StatsPanel {
+    fn default() -> Self {
+        StatsPanel {
+            stats: RefCell::new(DashboardState::default()),
+            window: RefCell::new(None),
+            schedule: RefCell::new(SamplingSchedule::new()),
+            counters: Cell::new(RedrawCounters::default()),
+            presented: RefCell::new(None),
+        }
+    }
+}
+thread_local! {
+    static PANELS: RefCell<std::collections::HashMap<u64, std::rc::Rc<StatsPanel>>> =
+        RefCell::new(std::collections::HashMap::new());
+    static STATS_CTX: Cell<u64> = const { Cell::new(0) };
+}
+fn ctx_win() -> u64 { STATS_CTX.with(|c| c.get()) }
+pub fn set_context(win: u64) { STATS_CTX.with(|c| c.set(win)); }
+fn active_win() -> u64 { crate::shell::with_shell(|sh| sh.id).unwrap_or(0) }
+fn with_cur<R>(f: impl FnOnce(&StatsPanel) -> R) -> R {
+    let rc = PANELS.with(|m| {
+        let mut m = m.borrow_mut();
+        m.entry(ctx_win()).or_insert_with(|| std::rc::Rc::new(StatsPanel::default())).clone()
+    });
+    f(&rc)
 }
 
 /// 请求重绘进程区并计数。
@@ -262,7 +289,7 @@ fn request_process_redraw(content: &view::StatsContent) {
 }
 
 fn count_redraw(update: impl FnOnce(&mut RedrawCounters)) {
-    REDRAW_COUNTERS.with(|cell| {
+    with_cur(|p| { let cell = &p.counters;
         let mut counters = cell.get();
         update(&mut counters);
         cell.set(counters);
@@ -271,17 +298,17 @@ fn count_redraw(update: impl FnOnce(&mut RedrawCounters)) {
 
 #[doc(hidden)]
 #[allow(dead_code)] // 由不上屏自检使用；主程序无需读取诊断计数。
-pub fn debug_counters() -> (usize, u64) {
-    let samples = STATS.with(|slot| slot.borrow().history.len());
-    let batches = REDRAW_COUNTERS.with(|cell| cell.get().batches);
+fn debug_counters_impl() -> (usize, u64) {
+    let samples = with_cur(|p| p.stats.borrow().history.len());
+    let batches = with_cur(|p| p.counters.get().batches);
     (samples, batches)
 }
 
 /// 依次是总览+趋势、构成、进程的重绘请求数（不含悬停与点击触发的交互重绘）。
 #[doc(hidden)]
 #[allow(dead_code)] // 由不上屏自检使用。
-pub fn debug_redraw_sections() -> (u64, u64, u64) {
-    REDRAW_COUNTERS.with(|cell| {
+fn debug_redraw_sections_impl() -> (u64, u64, u64) {
+    with_cur(|p| { let cell = &p.counters;
         let counters = cell.get();
         (
             counters.summary_trend,
@@ -294,8 +321,8 @@ pub fn debug_redraw_sections() -> (u64, u64, u64) {
 /// 不上屏自检用：四个区段的实际 frame 是否与按当前状态算出的期望值一致。
 #[doc(hidden)]
 #[allow(dead_code)] // 由不上屏自检使用。
-pub fn debug_sections_match_layout() -> bool {
-    WINDOW.with(|slot| {
+fn debug_sections_match_layout_impl() -> bool {
+    with_cur(|p| { let slot = &p.window;
         slot.borrow()
             .as_ref()
             .is_some_and(|content| content.sections_match_layout())
@@ -306,21 +333,26 @@ pub fn debug_sections_match_layout() -> bool {
 /// 不上屏时读不到视图自己的「待重绘」标记，所以用计数来验证交互确实发了请求。
 #[doc(hidden)]
 #[allow(dead_code)] // 由不上屏自检使用。
-pub fn debug_process_redraw_requests() -> u64 {
-    REDRAW_COUNTERS.with(|cell| cell.get().process_requests)
+fn debug_process_redraw_requests_impl() -> u64 {
+    with_cur(|p| p.counters.get().process_requests)
 }
 
 /// 不上屏自检的真实主线程离屏预览入口。
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 #[allow(dead_code)] // 仅由 stats_selftest 的 LITE_STATS_PREVIEW=1 模式调用。
-pub fn render_preview() {
+fn render_preview_impl() {
     view::preview::render();
 }
 
 /// 状态抽屉的内容视图（由 Shell 创建一次）。
+#[allow(dead_code)]
 pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
-    WINDOW.with(|slot| {
+    build_content_for(mtm, active_win())
+}
+pub fn build_content_for(mtm: MainThreadMarker, win: u64) -> Retained<NSView> {
+    set_context(win);
+    with_cur(|p| { let slot = &p.window;
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
             *slot = Some(view::StatsContent::new(mtm));
@@ -330,8 +362,8 @@ pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
 }
 
 /// 只同步区段宽高；拖拽调宽时不重新采样进程数据。
-pub fn update_layout() {
-    WINDOW.with(|slot| {
+fn update_layout_impl() {
+    with_cur(|p| { let slot = &p.window;
         if let Some(content) = slot.borrow().as_ref() {
             content.relayout();
         }
@@ -339,11 +371,11 @@ pub fn update_layout() {
 }
 
 pub(super) fn set_trend_range(range: TrendRange) {
-    if STATS.with(|slot| slot.borrow().trend_range) == range {
+    if with_cur(|p| p.stats.borrow().trend_range) == range {
         return;
     }
-    STATS.with(|slot| slot.borrow_mut().set_trend_range(range));
-    WINDOW.with(|slot| {
+    with_cur(|p| p.stats.borrow_mut().set_trend_range(range));
+    with_cur(|p| { let slot = &p.window;
         if let Some(content) = slot.borrow().as_ref() {
             count_redraw(|counters| counters.summary_trend += 1);
             content.redraw_summary_and_trend();
@@ -352,7 +384,7 @@ pub(super) fn set_trend_range(range: TrendRange) {
 }
 
 pub(super) fn set_trend_hover(x: Option<f64>) {
-    WINDOW.with(|slot| {
+    with_cur(|p| { let slot = &p.window;
         if let Some(content) = slot.borrow().as_ref() {
             content.set_hover(x);
         }
@@ -360,9 +392,9 @@ pub(super) fn set_trend_hover(x: Option<f64>) {
 }
 
 pub(super) fn set_filter(filter: ProcessFilter) {
-    STATS.with(|slot| slot.borrow_mut().set_filter(filter));
+    with_cur(|p| p.stats.borrow_mut().set_filter(filter));
     update_layout();
-    WINDOW.with(|slot| {
+    with_cur(|p| { let slot = &p.window;
         if let Some(content) = slot.borrow().as_ref() {
             request_process_redraw(content);
         }
@@ -370,12 +402,12 @@ pub(super) fn set_filter(filter: ProcessFilter) {
 }
 
 pub(super) fn set_sort(sort: ProcessSort) {
-    if STATS.with(|slot| slot.borrow().sort) == sort {
+    if with_cur(|p| p.stats.borrow().sort) == sort {
         return;
     }
-    STATS.with(|slot| slot.borrow_mut().set_sort(sort));
+    with_cur(|p| p.stats.borrow_mut().set_sort(sort));
     // 行数不变，布局不用动，只重绘进程区。
-    WINDOW.with(|slot| {
+    with_cur(|p| { let slot = &p.window;
         if let Some(content) = slot.borrow().as_ref() {
             request_process_redraw(content);
         }
@@ -383,9 +415,9 @@ pub(super) fn set_sort(sort: ProcessSort) {
 }
 
 pub(super) fn toggle_process_expansion() {
-    STATS.with(|slot| slot.borrow_mut().toggle_expanded());
+    with_cur(|p| p.stats.borrow_mut().toggle_expanded());
     update_layout();
-    WINDOW.with(|slot| {
+    with_cur(|p| { let slot = &p.window;
         if let Some(content) = slot.borrow().as_ref() {
             request_process_redraw(content);
         }
@@ -393,9 +425,9 @@ pub(super) fn toggle_process_expansion() {
 }
 
 /// 由现有 0.3 秒轮询驱动：可见时每 2 秒采样并按变化重绘，不可见时每十秒只采样。
-pub fn tick() {
+fn tick_impl() {
     let visible = with_shell(|sh| !sh.stats_drawer.isHidden()).unwrap_or(false);
-    SCHEDULE.with(|schedule| {
+    with_cur(|p| { let schedule = &p.schedule;
         let mut schedule = schedule.borrow_mut();
         let elapsed = schedule.started_at.elapsed();
         if !due_at(schedule.last_elapsed, elapsed, visible) {
@@ -408,8 +440,8 @@ pub fn tick() {
 }
 
 /// 打开抽屉时立即采样并整幅重排重绘，同时重置统一调度时钟的最近采样点。
-pub fn refresh_data() {
-    SCHEDULE.with(|schedule| {
+fn refresh_data_impl() {
+    with_cur(|p| { let schedule = &p.schedule;
         let mut schedule = schedule.borrow_mut();
         let elapsed = schedule.started_at.elapsed();
         schedule.last_elapsed = Some(elapsed);
@@ -421,16 +453,16 @@ pub fn refresh_data() {
 /// 变化，所以打开时无条件重排并重绘四个区段。
 fn sample_and_maybe_redraw(visible: bool, full: bool) {
     match collect_snapshot() {
-        Ok(snapshot) => STATS.with(|slot| slot.borrow_mut().accept(snapshot)),
-        Err(_) => STATS.with(|slot| slot.borrow_mut().reject_sample()),
+        Ok(snapshot) => with_cur(|p| p.stats.borrow_mut().accept(snapshot)),
+        Err(_) => with_cur(|p| p.stats.borrow_mut().reject_sample()),
     }
     if !visible {
         return;
     }
 
     // 以屏幕上已呈现的快照为基准：显示内容没变的区段不必重绘。
-    let plan = PRESENTED.with(|presented| {
-        STATS.with(|slot| {
+    let plan = with_cur(|p| { let presented = &p.presented;
+        with_cur(|p| { let slot = &p.stats;
             let state = slot.borrow();
             view::plan_section_redraw(
                 presented.borrow().as_ref(),
@@ -442,13 +474,13 @@ fn sample_and_maybe_redraw(visible: bool, full: bool) {
             )
         })
     });
-    PRESENTED.with(|slot| {
-        *slot.borrow_mut() = STATS.with(|slot| slot.borrow().snapshot.clone());
+    with_cur(|p| { let slot = &p.presented;
+        *slot.borrow_mut() = with_cur(|p| p.stats.borrow().snapshot.clone());
     });
     // 每次可见采样都同步一次布局：吸收滚动条出现/消失、抽屉改宽等外部尺寸变化，
     // 也保证首次打开时按真实行数排版。
     update_layout();
-    WINDOW.with(|slot| {
+    with_cur(|p| { let slot = &p.window;
         if let Some(content) = slot.borrow().as_ref() {
             count_redraw(|counters| {
                 counters.batches += 1;
@@ -492,7 +524,7 @@ fn reading_source_name(source: MemorySource) -> &'static str {
 
 /// 自检用：当前报告的文字形式（不上屏、不修改仪表盘历史）。
 #[allow(dead_code)]
-pub fn report_text() -> String {
+fn report_text_impl() -> String {
     match collect_snapshot() {
         Err(error) => format!("[读取失败] {error:?}\n"),
         Ok(snapshot) => {
@@ -556,3 +588,45 @@ mod schedule_tests {
         assert!(due_at(sampled_at_12, Duration::from_secs(22), false));
     }
 }
+
+// ============ 多窗口入口 ============
+#[allow(dead_code)]
+pub fn debug_counters() -> (usize, u64) { set_context(active_win()); debug_counters_impl() }
+#[allow(dead_code)]
+pub fn debug_counters_for(win: u64) -> (usize, u64) { set_context(win); debug_counters_impl() }
+#[allow(dead_code)]
+pub fn debug_redraw_sections() -> (u64, u64, u64) { set_context(active_win()); debug_redraw_sections_impl() }
+#[allow(dead_code)]
+pub fn debug_redraw_sections_for(win: u64) -> (u64, u64, u64) { set_context(win); debug_redraw_sections_impl() }
+#[allow(dead_code)]
+pub fn debug_sections_match_layout() -> bool { set_context(active_win()); debug_sections_match_layout_impl() }
+#[allow(dead_code)]
+pub fn debug_sections_match_layout_for(win: u64) -> bool { set_context(win); debug_sections_match_layout_impl() }
+#[allow(dead_code)]
+pub fn debug_process_redraw_requests() -> u64 { set_context(active_win()); debug_process_redraw_requests_impl() }
+#[allow(dead_code)]
+pub fn debug_process_redraw_requests_for(win: u64) -> u64 { set_context(win); debug_process_redraw_requests_impl() }
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[allow(dead_code)]
+pub fn render_preview() { set_context(active_win()); render_preview_impl(); }
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[allow(dead_code)]
+pub fn render_preview_for(win: u64) { set_context(win); render_preview_impl(); }
+#[allow(dead_code)]
+pub fn update_layout() { set_context(active_win()); update_layout_impl(); }
+#[allow(dead_code)]
+pub fn update_layout_for(win: u64) { set_context(win); update_layout_impl(); }
+#[allow(dead_code)]
+pub fn tick() { set_context(active_win()); tick_impl(); }
+#[allow(dead_code)]
+pub fn tick_for(win: u64) { set_context(win); tick_impl(); }
+#[allow(dead_code)]
+pub fn refresh_data() { set_context(active_win()); refresh_data_impl(); }
+#[allow(dead_code)]
+pub fn refresh_data_for(win: u64) { set_context(win); refresh_data_impl(); }
+#[allow(dead_code)]
+pub fn report_text() -> String { set_context(active_win()); report_text_impl() }
+#[allow(dead_code)]
+pub fn report_text_for(win: u64) -> String { set_context(win); report_text_impl() }

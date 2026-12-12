@@ -992,7 +992,7 @@ fn summary_notice(state: &DashboardState) -> Option<&'static str> {
 fn render_summary(bounds: NSRect) {
     unsafe {
         render_background(bounds);
-        super::STATS.with(|slot| {
+        super::with_cur(|p| { let slot = &p.stats;
             let state = slot.borrow();
             let width = bounds.size.width;
             let mode = LayoutMode::for_width(width);
@@ -1128,7 +1128,7 @@ fn delta_short_label(range: TrendRange, baseline: Baseline) -> String {
 fn render_trend(bounds: NSRect) {
     unsafe {
         render_background(bounds);
-        super::STATS.with(|slot| {
+        super::with_cur(|p| { let slot = &p.stats;
             let state = slot.borrow();
             let width = bounds.size.width;
             let mode = LayoutMode::for_width(width);
@@ -1614,7 +1614,7 @@ impl DashboardState {
 fn render_composition(bounds: NSRect) {
     unsafe {
         render_background(bounds);
-        super::STATS.with(|slot| {
+        super::with_cur(|p| { let slot = &p.stats;
             let state = slot.borrow();
             let width = bounds.size.width;
             let mode = LayoutMode::for_width(width);
@@ -1908,7 +1908,7 @@ fn render_process_footer(width: f64, row_count: usize, can_expand: bool) {
 fn render_processes(bounds: NSRect) {
     unsafe {
         render_background(bounds);
-        super::STATS.with(|slot| {
+        super::with_cur(|p| { let slot = &p.stats;
             let state = slot.borrow();
             let width = bounds.size.width;
             let mode = LayoutMode::for_width(width);
@@ -2115,7 +2115,7 @@ define_class! {
                     super::set_trend_hover(hover);
                 }
                 SectionKind::Processes => {
-                    let tooltip = super::STATS.with(|slot| {
+                    let tooltip = super::with_cur(|p| { let slot = &p.stats;
                         process_tooltip_at(
                             &slot.borrow(),
                             (point.x, point.y),
@@ -2165,7 +2165,7 @@ define_class! {
                     ) {
                         ProcessHit::Filter(filter) => super::set_filter(filter),
                         ProcessHit::Sort(key) => {
-                            super::set_sort(super::STATS.with(|slot| slot.borrow().sort.clicked(key)))
+                            super::set_sort(super::with_cur(|p| p.stats.borrow().sort.clicked(key)))
                         }
                         ProcessHit::ToggleExpanded => super::toggle_process_expansion(),
                         ProcessHit::Row(_) | ProcessHit::None => {}
@@ -2316,7 +2316,7 @@ impl StatsContent {
     /// 鼠标在同一个样本上移动时不重绘趋势区。
     pub fn set_hover(&self, hover_x: Option<f64>) {
         let chart = trend_chart_rect(self.trend.bounds()).size;
-        let changed = super::STATS.with(|slot| slot.borrow_mut().set_hover_target(chart, hover_x));
+        let changed = super::with_cur(|p| p.stats.borrow_mut().set_hover_target(chart, hover_x));
         if changed {
             self.redraw_trend();
         }
@@ -2324,7 +2324,7 @@ impl StatsContent {
 }
 
 fn process_layout_counts() -> (usize, bool) {
-    super::STATS.with(|slot| {
+    super::with_cur(|p| { let slot = &p.stats;
         let state = slot.borrow();
         process_layout_counts_for(state.snapshot.as_ref(), state.filter, state.expanded)
     })
@@ -2637,7 +2637,7 @@ mod layout_tests {
         };
 
         fn assert_state_text_fits(state: DashboardState) {
-            let (row_count, can_expand) = super::super::STATS.with(|slot| {
+            let (row_count, can_expand) = super::super::with_cur(|p| { let slot = &p.stats;
                 *slot.borrow_mut() = state;
                 process_layout_counts()
             });
@@ -3839,7 +3839,7 @@ pub(crate) mod preview {
         path: &str,
         persistent_scroller: bool,
     ) {
-        super::super::STATS.with(|slot| *slot.borrow_mut() = state);
+        super::super::with_cur(|p| *p.stats.borrow_mut() = state);
         let content = StatsContent::new(mtm);
         content.root.setFrame(NSRect::new(
             NSPoint::new(0.0, 0.0),

@@ -53,45 +53,80 @@ enum Item {
     Entry(Entry),
 }
 
+/// 每窗一份面板实例与 UI 状态（多窗口抽屉互不抢视图/状态）
+struct HistPanel {
+    entries: RefCell<Vec<Entry>>,
+    items: RefCell<Vec<Item>>,
+    query: RefCell<String>,
+    list: RefCell<Option<Retained<HistoryList>>>,
+    root: RefCell<Option<Retained<HistoryRoot>>>,
+    scroll: RefCell<Option<Retained<NSScrollView>>>,
+    search: RefCell<Option<Retained<NSSearchField>>>,
+    hover_bar: Cell<Option<BarAction>>,
+    editing: Cell<bool>,
+    selected: RefCell<HashSet<i64>>,
+    unit: Cell<usize>,
+    range_l: [Cell<i32>; 3],
+    range_r: [Cell<i32>; 3],
+    unit_popup: RefCell<Option<Retained<NSPopUpButton>>>,
+    slider: RefCell<Option<Retained<RangeSlider>>>,
+    range_text: RefCell<Option<Retained<NSTextField>>>,
+    cursor_hand: Cell<bool>,
+    cursor_timer: RefCell<Option<Retained<objc2_foundation::NSTimer>>>,
+}
+impl Default for HistPanel {
+    fn default() -> Self {
+        HistPanel {
+            entries: RefCell::new(Vec::new()),
+            items: RefCell::new(Vec::new()),
+            query: RefCell::new(String::new()),
+            list: RefCell::new(None),
+            root: RefCell::new(None),
+            scroll: RefCell::new(None),
+            search: RefCell::new(None),
+            hover_bar: Cell::new(None),
+            editing: Cell::new(false),
+            selected: RefCell::new(HashSet::new()),
+            unit: Cell::new(3),
+            range_l: [Cell::new(0), Cell::new(0), Cell::new(0)],
+            range_r: [Cell::new(24), Cell::new(7), Cell::new(1)],
+            unit_popup: RefCell::new(None),
+            slider: RefCell::new(None),
+            range_text: RefCell::new(None),
+            cursor_hand: Cell::new(false),
+            cursor_timer: RefCell::new(None),
+        }
+    }
+}
 thread_local! {
-    static ENTRIES: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
-    static ITEMS: RefCell<Vec<Item>> = const { RefCell::new(Vec::new()) };
-    static QUERY: RefCell<String> = const { RefCell::new(String::new()) };
-    static LIST: RefCell<Option<Retained<HistoryList>>> = const { RefCell::new(None) };
-    static ROOT: RefCell<Option<Retained<HistoryRoot>>> = const { RefCell::new(None) };
-    static SCROLL: RefCell<Option<Retained<NSScrollView>>> = const { RefCell::new(None) };
-    static SEARCH: RefCell<Option<Retained<NSSearchField>>> = const { RefCell::new(None) };
-    static HOVER_BAR: Cell<Option<BarAction>> = const { Cell::new(None) };
-    /// 批量编辑模式
-    static EDITING: Cell<bool> = const { Cell::new(false) };
-    static SELECTED: RefCell<HashSet<i64>> = RefCell::new(HashSet::new());
-    /// 范围单位：0 小时 / 1 天 / 2 月 / 3 全部（默认全部，与旧版视图一致）
-    static UNIT: Cell<usize> = const { Cell::new(3) };
-    /// 左端=近（距现在 L 个单位，0=现在），右端=远（R 个单位前）。
-    /// 时间轴与阅读直觉一致：左=现在，右=过去；最近访问的记录总在最前。
-    /// 默认 L=0、R=24小时/7天/1个月，即「最近 N」。
-    static RANGE_L: [Cell<i32>; 3] = [Cell::new(0), Cell::new(0), Cell::new(0)];
-    static RANGE_R: [Cell<i32>; 3] = [Cell::new(24), Cell::new(7), Cell::new(1)];
-    static UNIT_POPUP: RefCell<Option<Retained<NSPopUpButton>>> = const { RefCell::new(None) };
-    static SLIDER: RefCell<Option<Retained<RangeSlider>>> = const { RefCell::new(None) };
-    static RANGE_TEXT: RefCell<Option<Retained<NSTextField>>> = const { RefCell::new(None) };
-    /// 列表内光标锁（10ms 一次，压住下面网页的光标）
-    static CURSOR_HAND: Cell<bool> = const { Cell::new(false) };
-    static CURSOR_TIMER: RefCell<Option<Retained<objc2_foundation::NSTimer>>> = const { RefCell::new(None) };
+    static PANELS: RefCell<std::collections::HashMap<u64, std::rc::Rc<HistPanel>>> =
+        RefCell::new(std::collections::HashMap::new());
+    static HIST_CTX: Cell<u64> = const { Cell::new(0) };
+}
+fn ctx_win() -> u64 { HIST_CTX.with(|c| c.get()) }
+pub fn set_context(win: u64) { HIST_CTX.with(|c| c.set(win)); }
+fn active_win() -> u64 { crate::shell::with_shell(|sh| sh.id).unwrap_or(0) }
+fn with_cur<R>(f: impl FnOnce(&HistPanel) -> R) -> R {
+    let rc = PANELS.with(|m| {
+        let mut m = m.borrow_mut();
+        m.entry(ctx_win()).or_insert_with(|| std::rc::Rc::new(HistPanel::default())).clone()
+    });
+    f(&rc)
 }
 
+
 fn set_list_cursor(hand: bool) {
-    CURSOR_HAND.with(|h| h.set(hand));
+    with_cur(|p| p.cursor_hand.set(hand));
     ensure_cursor_timer();
 }
 
 fn ensure_cursor_timer() {
-    CURSOR_TIMER.with(|t| {
+    with_cur(|p| { let t = &p.cursor_timer;
         if t.borrow().is_some() {
             return;
         }
         let block = RcBlock::new(|_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
-            let list = LIST.with(|l| l.borrow().clone());
+            let list = with_cur(|p| p.list.borrow().clone());
             let Some(list) = list else {
                 stop_cursor_timer();
                 return;
@@ -104,7 +139,7 @@ fn ensure_cursor_timer() {
                 crate::drawer::set_resize_cursor();
                 return;
             }
-            let want = if CURSOR_HAND.with(|h| h.get()) {
+            let want = if with_cur(|p| p.cursor_hand.get()) {
                 NSCursor::pointingHandCursor()
             } else {
                 NSCursor::arrowCursor()
@@ -127,7 +162,7 @@ fn ensure_cursor_timer() {
 }
 
 fn stop_cursor_timer() {
-    CURSOR_TIMER.with(|t| {
+    with_cur(|p| { let t = &p.cursor_timer;
         if let Some(timer) = t.borrow_mut().take() {
             timer.invalidate();
         }
@@ -217,7 +252,7 @@ fn bar_hit(p: NSPoint, width: f64, editing: bool) -> Option<BarAction> {
 
 // ---------- 范围状态 ----------
 fn unit() -> usize {
-    UNIT.with(|u| u.get())
+    with_cur(|p| p.unit.get())
 }
 fn unit_max() -> i32 {
     match unit() {
@@ -229,15 +264,15 @@ fn unit_max() -> i32 {
 /// (左端 L, 右端 R)，单位个；L 较早、R 较晚，R=0 即现在
 fn current_range() -> (i32, i32) {
     let u = unit().min(2);
-    (RANGE_L.with(|c| c[u].get()), RANGE_R.with(|c| c[u].get()))
+    (with_cur(|p| p.range_l[u].get()), with_cur(|p| p.range_r[u].get()))
 }
 fn set_left(v: i32) {
     let u = unit().min(2);
-    RANGE_L.with(|c| c[u].set(v));
+    with_cur(|p| p.range_l[u].set(v));
 }
 fn set_right(v: i32) {
     let u = unit().min(2);
-    RANGE_R.with(|c| c[u].set(v));
+    with_cur(|p| p.range_r[u].set(v));
 }
 fn unit_secs() -> i64 {
     match unit() {
@@ -277,17 +312,17 @@ fn range_label() -> String {
 }
 fn sync_range_controls() {
     let u = unit();
-    UNIT_POPUP.with(|p| {
+    with_cur(|p| { let p = &p.unit_popup;
         if let Some(p) = p.borrow().as_ref() {
             p.selectItemAtIndex(u as isize);
         }
     });
-    SLIDER.with(|s| {
+    with_cur(|p| { let s = &p.slider;
         if let Some(sl) = s.borrow().as_ref() {
             sl.setNeedsDisplay(true);
         }
     });
-    RANGE_TEXT.with(|t| {
+    with_cur(|p| { let t = &p.range_text;
         if let Some(t) = t.borrow().as_ref() {
             t.setStringValue(&NSString::from_str(&range_label()));
         }
@@ -295,7 +330,7 @@ fn sync_range_controls() {
 }
 
 fn editing() -> bool {
-    EDITING.with(|e| e.get())
+    with_cur(|p| p.editing.get())
 }
 
 // ---------- 小控件绘制 ----------
@@ -481,7 +516,7 @@ unsafe fn draw_bar(width: f64, hover: Option<BarAction>, bounds: NSRect) {
 
     if editing() {
         // 编辑模式：删除所选（N）+ 完成，不再显示清空/Cookie，窄宽度也不重叠
-        let n = SELECTED.with(|s| s.borrow().len());
+        let n = with_cur(|p| p.selected.borrow().len());
         let bulk = bulk_rect(width);
         let active = hover == Some(BarAction::DeleteSelected) && n > 0;
         if n > 0 {
@@ -584,9 +619,9 @@ unsafe fn draw_list(items: &[Item], hover: Option<i64>, width: f64, bounds: NSRe
     NSColor::whiteColor().setFill();
     NSBezierPath::fillRect(bounds);
     let editing = editing();
-    let selected = SELECTED.with(|s| s.borrow().clone());
+    let selected = with_cur(|p| p.selected.borrow().clone());
     if items.is_empty() {
-        let q = QUERY.with(|q| q.borrow().clone());
+        let q = with_cur(|p| p.query.borrow().clone());
         let msg = if !q.is_empty() {
             "没有匹配的记录。"
         } else if range_bounds(now_ts()).is_some() {
@@ -701,7 +736,7 @@ define_class! {
             let width = self.bounds().size.width;
             draw_bar(
                 width,
-                HOVER_BAR.with(|h| h.get()),
+                with_cur(|p| p.hover_bar.get()),
                 NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, BAR_H)),
             );
             // 范围筛选条底部（浏览模式）
@@ -750,16 +785,16 @@ define_class! {
         unsafe fn mouse_moved(&self, event: &objc2_app_kit::NSEvent) {
             let p = self.convertPoint_fromView(event.locationInWindow(), None);
             let hit = bar_hit(p, self.bounds().size.width, editing());
-            if hit != HOVER_BAR.with(|h| h.get()) {
-                HOVER_BAR.with(|h| h.set(hit));
+            if hit != with_cur(|p| p.hover_bar.get()) {
+                with_cur(|p| p.hover_bar.set(hit));
                 self.setNeedsDisplay(true);
             }
         }
 
         #[unsafe(method(mouseExited:))]
         unsafe fn mouse_exited(&self, _event: &objc2_app_kit::NSEvent) {
-            if HOVER_BAR.with(|h| h.get()).is_some() {
-                HOVER_BAR.with(|h| h.set(None));
+            if with_cur(|p| p.hover_bar.get()).is_some() {
+                with_cur(|p| p.hover_bar.set(None));
                 self.setNeedsDisplay(true);
             }
         }
@@ -779,8 +814,8 @@ define_class! {
         /// 范围单位切换（小时/天/月/全部）
         #[unsafe(method(historyUnit:))]
         unsafe fn unit_action(&self, _sender: Option<&NSPopUpButton>) {
-            UNIT.with(|u| {
-                if let Some(p) = UNIT_POPUP.with(|p| p.borrow().clone()) {
+            with_cur(|p| { let u = &p.unit;
+                if let Some(p) = with_cur(|p| p.unit_popup.borrow().clone()) {
                     u.set(p.indexOfSelectedItem().max(0) as usize);
                 }
             });
@@ -796,7 +831,7 @@ define_class! {
             let text = sender
                 .map(|s| s.stringValue().to_string())
                 .unwrap_or_default();
-            QUERY.with(|q| *q.borrow_mut() = text);
+            with_cur(|p| *p.query.borrow_mut() = text);
             crate::history_panel::refresh();
         }
     }
@@ -814,32 +849,32 @@ impl HistoryRoot {
     fn layout_children(&self) {
         let b = self.bounds();
         let edit = editing();
-        SEARCH.with(|s| {
+        with_cur(|p| { let s = &p.search;
             if let Some(f) = s.borrow().as_ref() {
                 f.setHidden(edit);
                 f.setFrame(search_rect(b.size.width));
             }
         });
-        UNIT_POPUP.with(|p| {
+        with_cur(|p| { let p = &p.unit_popup;
             if let Some(f) = p.borrow().as_ref() {
                 f.setHidden(edit);
                 f.setFrame(unit_rect());
             }
         });
-        SLIDER.with(|s| {
+        with_cur(|p| { let s = &p.slider;
             if let Some(f) = s.borrow().as_ref() {
                 f.setHidden(edit);
                 f.setFrame(slider_rect(b.size.width));
             }
         });
-        RANGE_TEXT.with(|t| {
+        with_cur(|p| { let t = &p.range_text;
             if let Some(f) = t.borrow().as_ref() {
                 f.setHidden(edit);
                 f.setFrame(range_text_rect(b.size.width));
             }
         });
         let top = if edit { BAR_H } else { BAR_H + FILTER_H };
-        SCROLL.with(|s| {
+        with_cur(|p| { let s = &p.scroll;
             if let Some(sc) = s.borrow().as_ref() {
                 sc.setFrame(NSRect::new(
                     NSPoint::new(0.0, top),
@@ -986,7 +1021,7 @@ impl RangeSlider {
         }
         set_left(l);
         set_right(r);
-        RANGE_TEXT.with(|t| {
+        with_cur(|p| { let t = &p.range_text;
             if let Some(t) = t.borrow().as_ref() {
                 t.setStringValue(&NSString::from_str(&range_label()));
             }
@@ -1014,7 +1049,7 @@ define_class! {
 
         #[unsafe(method(drawRect:))]
         unsafe fn draw_rect(&self, dirty: NSRect) {
-            let items = ITEMS.with(|i| i.borrow().clone());
+            let items = with_cur(|p| p.items.borrow().clone());
             draw_list(&items, self.ivars().hover.get(), self.bounds().size.width, self.bounds(), dirty);
         }
 
@@ -1106,7 +1141,7 @@ fn list_point(p: NSPoint) -> NSPoint {
 
 /// 命中哪一条历史（返回 id）
 fn hit_entry(p: NSPoint) -> Option<i64> {
-    let items = ITEMS.with(|i| i.borrow().clone());
+    let items = with_cur(|p| p.items.borrow().clone());
     let mut y = 0.0;
     for item in &items {
         let h = item_height(item);
@@ -1122,7 +1157,7 @@ fn hit_entry(p: NSPoint) -> Option<i64> {
 }
 
 fn hit_entry_full(p: NSPoint) -> Option<(i64, String)> {
-    let items = ITEMS.with(|i| i.borrow().clone());
+    let items = with_cur(|p| p.items.borrow().clone());
     let mut y = 0.0;
     for item in &items {
         let h = item_height(item);
@@ -1149,8 +1184,8 @@ fn open_entry(url: &str) {
 }
 
 /// 站点图标到了：列表重绘（图标按需异步取，取到前先画地球）
-pub fn icons_changed() {
-    LIST.with(|l| {
+fn icons_changed_impl() {
+    with_cur(|p| { let l = &p.list;
         if let Some(list) = l.borrow().as_ref() {
             list.setNeedsDisplay(true);
         }
@@ -1158,17 +1193,17 @@ pub fn icons_changed() {
 }
 
 /// 每次打开抽屉回到浏览模式
-pub fn reset_editing() {
-    EDITING.with(|e| e.set(false));
-    SELECTED.with(|s| s.borrow_mut().clear());
+fn reset_editing_impl() {
+    with_cur(|p| p.editing.set(false));
+    with_cur(|p| p.selected.borrow_mut().clear());
 }
 
 fn toggle_edit() {
-    EDITING.with(|e| e.set(!e.get()));
+    with_cur(|p| p.editing.set(!p.editing.get()));
     if !editing() {
-        SELECTED.with(|s| s.borrow_mut().clear());
+        with_cur(|p| p.selected.borrow_mut().clear());
     }
-    ROOT.with(|r| {
+    with_cur(|p| { let r = &p.root;
         if let Some(root) = r.borrow().as_ref() {
             root.layout_children();
         }
@@ -1177,18 +1212,18 @@ fn toggle_edit() {
 }
 
 fn toggle_select(id: i64) {
-    SELECTED.with(|s| {
+    with_cur(|p| { let s = &p.selected;
         let mut s = s.borrow_mut();
         if !s.remove(&id) {
             s.insert(id);
         }
     });
-    LIST.with(|l| {
+    with_cur(|p| { let l = &p.list;
         if let Some(l) = l.borrow().as_ref() {
             l.setNeedsDisplay(true);
         }
     });
-    ROOT.with(|r| {
+    with_cur(|p| { let r = &p.root;
         if let Some(r) = r.borrow().as_ref() {
             r.setNeedsDisplay(true);
         }
@@ -1196,8 +1231,8 @@ fn toggle_select(id: i64) {
 }
 
 fn toggle_select_all() {
-    let ids: Vec<i64> = ENTRIES.with(|e| e.borrow().iter().map(|e| e.id).collect());
-    SELECTED.with(|s| {
+    let ids: Vec<i64> = with_cur(|p| p.entries.borrow().iter().map(|e| e.id).collect());
+    with_cur(|p| { let s = &p.selected;
         let mut s = s.borrow_mut();
         if !ids.is_empty() && s.len() >= ids.len() {
             s.clear();
@@ -1205,12 +1240,12 @@ fn toggle_select_all() {
             *s = ids.into_iter().collect();
         }
     });
-    LIST.with(|l| {
+    with_cur(|p| { let l = &p.list;
         if let Some(l) = l.borrow().as_ref() {
             l.setNeedsDisplay(true);
         }
     });
-    ROOT.with(|r| {
+    with_cur(|p| { let r = &p.root;
         if let Some(r) = r.borrow().as_ref() {
             r.setNeedsDisplay(true);
         }
@@ -1218,7 +1253,7 @@ fn toggle_select_all() {
 }
 
 fn delete_selected() {
-    let ids: Vec<i64> = SELECTED.with(|s| s.borrow().iter().copied().collect());
+    let ids: Vec<i64> = with_cur(|p| p.selected.borrow().iter().copied().collect());
     if ids.is_empty() {
         return;
     }
@@ -1227,7 +1262,7 @@ fn delete_selected() {
             h.remove_many(&ids);
         }
     });
-    SELECTED.with(|s| s.borrow_mut().clear());
+    with_cur(|p| p.selected.borrow_mut().clear());
     refresh();
     let _ = with_shell(|sh| sh.set_status(Some("✓ 已删除所选记录")));
 }
@@ -1306,8 +1341,8 @@ fn confirm_clear_data() {
 }
 
 /// 重新读取历史并刷新列表（搜索词来自搜索框）
-pub fn refresh() {
-    let query = QUERY.with(|q| q.borrow().clone());
+fn refresh_impl() {
+    let query = with_cur(|p| p.query.borrow().clone());
     let mut entries = with_shell(|sh| {
         sh.history.borrow().as_ref().map(|h| {
             if query.trim().is_empty() {
@@ -1323,16 +1358,16 @@ pub fn refresh() {
     if let Some((lo, hi)) = range_bounds(now_ts()) {
         entries.retain(|e| e.ts >= lo && e.ts <= hi);
     }
-    ENTRIES.with(|e| *e.borrow_mut() = entries.clone());
+    with_cur(|p| *p.entries.borrow_mut() = entries.clone());
     let items = build_items(&entries);
-    ITEMS.with(|i| *i.borrow_mut() = items.clone());
+    with_cur(|p| *p.items.borrow_mut() = items.clone());
     relayout_list();
-    ROOT.with(|r| {
+    with_cur(|p| { let r = &p.root;
         if let Some(root) = r.borrow().as_ref() {
             root.setNeedsDisplay(true);
         }
     });
-    if let Some(search) = SEARCH.with(|s| s.borrow().clone()) {
+    if let Some(search) = with_cur(|p| p.search.borrow().clone()) {
         if search.stringValue().to_string() != query {
             search.setStringValue(&NSString::from_str(&query));
         }
@@ -1340,13 +1375,13 @@ pub fn refresh() {
 }
 
 /// 只同步列表宽高（拖拽调宽/窗口变化时用，不重新查库）
-pub fn relayout_width() {
+fn relayout_width_impl() {
     relayout_list();
 }
 
 fn relayout_list() {
     // 按可视区排版：常驻滚动条占掉的那一条不算在列表宽度里
-    let (w, h) = SCROLL.with(|s| {
+    let (w, h) = with_cur(|p| { let s = &p.scroll;
         s.borrow()
             .as_ref()
             .map(|sc| {
@@ -1355,9 +1390,9 @@ fn relayout_list() {
             })
             .unwrap_or((440.0, 600.0))
     });
-    let total: f64 = ITEMS.with(|i| i.borrow().iter().map(item_height).sum());
+    let total: f64 = with_cur(|p| p.items.borrow().iter().map(item_height).sum());
     let total = total + if editing() { HEADER_H } else { 0.0 };
-    LIST.with(|l| {
+    with_cur(|p| { let l = &p.list;
         if let Some(list) = l.borrow().as_ref() {
             list.setFrame(NSRect::new(
                 NSPoint::new(0.0, 0.0),
@@ -1369,7 +1404,20 @@ fn relayout_list() {
 }
 
 /// 由 Shell 创建一次
+#[allow(dead_code)]
 pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
+    build_content_for(mtm, active_win())
+}
+pub fn build_content_for(mtm: MainThreadMarker, win: u64) -> Retained<NSView> {
+    set_context(win);
+    // 已有实例直接返回（重复创建会覆盖 p.root 使已挂载视图变 stale）
+    let existing = with_cur(|p| p.root.borrow().clone());
+    if let Some(r) = existing {
+        return r.into_super();
+    }
+    build_content_impl(mtm)
+}
+fn build_content_impl(mtm: MainThreadMarker) -> Retained<NSView> {
     let root = HistoryRoot::new(mtm);
     root.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 600.0)));
     root.setAutoresizingMask(
@@ -1388,7 +1436,7 @@ pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
     }
     search.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
     root.addSubview(&search);
-    SEARCH.with(|s| *s.borrow_mut() = Some(search));
+    with_cur(|p| *p.search.borrow_mut() = Some(search));
 
     // 第二行：范围单位（小时/天/月/全部）+ 滑块 + 当前值
     let unit = NSPopUpButton::new(mtm);
@@ -1400,11 +1448,11 @@ pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
         unit.setAction(Some(sel!(historyUnit:)));
     }
     root.addSubview(&unit);
-    UNIT_POPUP.with(|u| *u.borrow_mut() = Some(unit));
+    with_cur(|p| *p.unit_popup.borrow_mut() = Some(unit));
 
     let slider = RangeSlider::new(mtm);
     root.addSubview(&slider);
-    SLIDER.with(|s| *s.borrow_mut() = Some(slider));
+    with_cur(|p| *p.slider.borrow_mut() = Some(slider));
 
     let range_text = NSTextField::new(mtm);
     range_text.setEditable(false);
@@ -1414,7 +1462,7 @@ pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
     let range_color = unsafe { gray(0.45) };
     range_text.setTextColor(Some(&range_color));
     root.addSubview(&range_text);
-    RANGE_TEXT.with(|t| *t.borrow_mut() = Some(range_text));
+    with_cur(|p| *p.range_text.borrow_mut() = Some(range_text));
 
     let scroll = NSScrollView::initWithFrame(
         NSScrollView::alloc(mtm),
@@ -1437,9 +1485,9 @@ pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
     list.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
     scroll.setDocumentView(Some(&list));
 
-    ROOT.with(|r| *r.borrow_mut() = Some(root.clone()));
-    LIST.with(|l| *l.borrow_mut() = Some(list));
-    SCROLL.with(|s| *s.borrow_mut() = Some(scroll));
+    with_cur(|p| *p.root.borrow_mut() = Some(root.clone()));
+    with_cur(|p| *p.list.borrow_mut() = Some(list));
+    with_cur(|p| *p.scroll.borrow_mut() = Some(scroll));
     sync_range_controls();
     root.layout_children();
     refresh();
@@ -1448,36 +1496,36 @@ pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
 
 // ============ 自检接口（examples 用） ============
 #[allow(dead_code)]
-pub fn debug_set_range(u: usize, l: i32, r: i32) {
-    UNIT.with(|c| c.set(u));
+fn debug_set_range_impl(u: usize, l: i32, r: i32) {
+    with_cur(|p| p.unit.set(u));
     set_left(l);
     set_right(r);
     sync_range_controls();
     refresh();
 }
 #[allow(dead_code)]
-pub fn debug_entries() -> Vec<(i64, String)> {
-    ENTRIES.with(|e| e.borrow().iter().map(|e| (e.id, e.url.clone())).collect())
+fn debug_entries_impl() -> Vec<(i64, String)> {
+    with_cur(|p| p.entries.borrow().iter().map(|e| (e.id, e.url.clone())).collect())
 }
 #[allow(dead_code)]
-pub fn debug_select(ids: &[i64]) {
-    SELECTED.with(|s| *s.borrow_mut() = ids.iter().copied().collect());
+fn debug_select_impl(ids: &[i64]) {
+    with_cur(|p| *p.selected.borrow_mut() = ids.iter().copied().collect());
 }
 #[allow(dead_code)]
-pub fn debug_delete_selected() {
+fn debug_delete_selected_impl() {
     delete_selected();
 }
 #[allow(dead_code)]
-pub fn debug_clear_history() {
+fn debug_clear_history_impl() {
     clear_history_now();
 }
 #[allow(dead_code)]
-pub fn debug_editing() -> bool {
+fn debug_editing_impl() -> bool {
     editing()
 }
 /// 自检用：时间列右缘到列表右缘的留白
 #[allow(dead_code)]
-pub fn debug_time_right_pad() -> f64 {
+fn debug_time_right_pad_impl() -> f64 {
     TIME_RIGHT_PAD
 }
 
@@ -1508,8 +1556,8 @@ mod preview {
             ]);
             let items = build_items(&entries);
             for (name, w, edit) in [("browse-440", 440.0, false), ("edit-440", 440.0, true), ("browse-320", 320.0, false)] {
-                EDITING.with(|e| e.set(edit));
-                SELECTED.with(|s| *s.borrow_mut() = [1i64, 2].into_iter().collect());
+                with_cur(|p| p.editing.set(edit));
+                with_cur(|p| *p.selected.borrow_mut() = [1i64, 2].into_iter().collect());
                 let list_h: f64 = items.iter().map(item_height).sum::<f64>() + if edit { HEADER_H } else { 0.0 };
                 let h = BAR_H + FILTER_H + list_h + 10.0;
                 #[allow(deprecated)]
@@ -1518,7 +1566,7 @@ mod preview {
                 image.lockFocusFlipped(true);
                 draw_bar(w, Some(BarAction::ClearData), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, BAR_H)));
                 // 第二行筛选条：白底 + 双拇指区间滑块（前 1~7 天，中间高亮为选中）
-                UNIT.with(|u| u.set(1));
+                with_cur(|p| p.unit.set(1));
                 set_left(1);
                 set_right(7);
                 NSColor::whiteColor().setFill();
@@ -1541,7 +1589,7 @@ mod preview {
                 assert!(png.writeToFile_atomically(&NSString::from_str(&path), true));
                 eprintln!("预览图: {path}");
             }
-            EDITING.with(|e| e.set(false));
+            with_cur(|p| p.editing.set(false));
         });
     }
 }
@@ -1607,21 +1655,21 @@ mod layout_tests {
     #[test]
     fn range_bounds_unit_conversion() {
         let now = 1_000_000_000i64;
-        UNIT.with(|u| u.set(0));
+        with_cur(|p| p.unit.set(0));
         set_left(1);
         set_right(3);
         // 前 1~3 小时（取中间）：[now-3h, now-1h]
         assert_eq!(range_bounds(now), Some((now - 3 * 3600, now - 3600)));
-        UNIT.with(|u| u.set(1));
+        with_cur(|p| p.unit.set(1));
         set_left(0);
         set_right(7);
         // 左端 0 = 现在：等价于「最近 7 天」
         assert_eq!(range_bounds(now), Some((now - 7 * 86_400, now)));
-        UNIT.with(|u| u.set(2));
+        with_cur(|p| p.unit.set(2));
         set_left(1);
         set_right(2);
         assert_eq!(range_bounds(now), Some((now - 60 * 86_400, now - 30 * 86_400)));
-        UNIT.with(|u| u.set(3));
+        with_cur(|p| p.unit.set(3));
         assert_eq!(range_bounds(now), None);
     }
 
@@ -1640,24 +1688,70 @@ mod layout_tests {
 
     #[test]
     fn range_label_is_short_and_never_truncates() {
-        UNIT.with(|u| u.set(0));
+        with_cur(|p| p.unit.set(0));
         set_left(0);
         set_right(24);
         assert_eq!(range_label(), "最近 24 小时");
         set_left(1);
         set_right(5);
         assert_eq!(range_label(), "前 1~5 小时");
-        UNIT.with(|u| u.set(3));
+        with_cur(|p| p.unit.set(3));
         assert_eq!(range_label(), "全部记录");
-        UNIT.with(|u| u.set(0));
+        with_cur(|p| p.unit.set(0));
     }
 
     #[test]
     fn edit_mode_hit_testing_offsets_header_row() {
         // 编辑模式：全选行不命中条目；条目区域要减去 HEADER_H 再命中
         assert!(!editing());
-        UNIT.with(|u| u.set(3)); // 不影响
+        with_cur(|p| p.unit.set(3)); // 不影响
         let p = NSPoint::new(20.0, 5.0);
         assert_eq!(list_point(p), p); // 浏览模式坐标不变
     }
 }
+
+// ============ 多窗口入口：原名作用于活动窗，_for 作用于指定窗 ============
+#[allow(dead_code)]
+pub fn icons_changed() { set_context(active_win()); icons_changed_impl(); }
+#[allow(dead_code)]
+pub fn icons_changed_for(win: u64) { set_context(win); icons_changed_impl(); }
+#[allow(dead_code)]
+pub fn reset_editing() { set_context(active_win()); reset_editing_impl(); }
+#[allow(dead_code)]
+pub fn reset_editing_for(win: u64) { set_context(win); reset_editing_impl(); }
+#[allow(dead_code)]
+pub fn refresh() { set_context(active_win()); refresh_impl(); }
+#[allow(dead_code)]
+pub fn refresh_for(win: u64) { set_context(win); refresh_impl(); }
+#[allow(dead_code)]
+pub fn relayout_width() { set_context(active_win()); relayout_width_impl(); }
+#[allow(dead_code)]
+pub fn relayout_width_for(win: u64) { set_context(win); relayout_width_impl(); }
+#[allow(dead_code)]
+pub fn debug_set_range(u: usize, l: i32, r: i32) { set_context(active_win()); debug_set_range_impl(u, l, r); }
+#[allow(dead_code)]
+pub fn debug_set_range_for(win: u64, u: usize, l: i32, r: i32) { set_context(win); debug_set_range_impl(u, l, r); }
+#[allow(dead_code)]
+pub fn debug_entries() -> Vec<(i64, String)> { set_context(active_win()); debug_entries_impl() }
+#[allow(dead_code)]
+pub fn debug_entries_for(win: u64) -> Vec<(i64, String)> { set_context(win); debug_entries_impl() }
+#[allow(dead_code)]
+pub fn debug_select(ids: &[i64]) { set_context(active_win()); debug_select_impl(ids); }
+#[allow(dead_code)]
+pub fn debug_select_for(win: u64, ids: &[i64]) { set_context(win); debug_select_impl(ids); }
+#[allow(dead_code)]
+pub fn debug_delete_selected() { set_context(active_win()); debug_delete_selected_impl(); }
+#[allow(dead_code)]
+pub fn debug_delete_selected_for(win: u64) { set_context(win); debug_delete_selected_impl(); }
+#[allow(dead_code)]
+pub fn debug_clear_history() { set_context(active_win()); debug_clear_history_impl(); }
+#[allow(dead_code)]
+pub fn debug_clear_history_for(win: u64) { set_context(win); debug_clear_history_impl(); }
+#[allow(dead_code)]
+pub fn debug_editing() -> bool { set_context(active_win()); debug_editing_impl() }
+#[allow(dead_code)]
+pub fn debug_editing_for(win: u64) -> bool { set_context(win); debug_editing_impl() }
+#[allow(dead_code)]
+pub fn debug_time_right_pad() -> f64 { set_context(active_win()); debug_time_right_pad_impl() }
+#[allow(dead_code)]
+pub fn debug_time_right_pad_for(win: u64) -> f64 { set_context(win); debug_time_right_pad_impl() }

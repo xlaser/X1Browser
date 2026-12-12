@@ -58,7 +58,33 @@ struct SettingsWindow {
 }
 
 thread_local! {
-    static SETTINGS: RefCell<Option<SettingsWindow>> = const { RefCell::new(None) };
+    /// 每窗一份设置面板实例与状态（多窗口抽屉互不抢视图/状态）
+    static SETTINGS: RefCell<std::collections::HashMap<u64, std::rc::Rc<RefCell<Option<SettingsWindow>>>>> =
+        RefCell::new(std::collections::HashMap::new());
+    static SETTINGS_CTX: Cell<u64> = const { Cell::new(0) };
+}
+fn ctx_win() -> u64 { SETTINGS_CTX.with(|c| c.get()) }
+pub fn set_context(win: u64) { SETTINGS_CTX.with(|c| c.set(win)); }
+fn active_win() -> u64 { with_shell(|sh| sh.id).unwrap_or(0) }
+fn with_cur<R>(f: impl FnOnce(&Option<SettingsWindow>) -> R) -> R {
+    let rc = SETTINGS.with(|s| {
+        let mut m = s.borrow_mut();
+        m.entry(ctx_win()).or_insert_with(|| std::rc::Rc::new(RefCell::new(None))).clone()
+    });
+    let b = rc.borrow();
+    f(&b)
+}
+fn with_cur_mut<R>(f: impl FnOnce(&mut Option<SettingsWindow>) -> R) -> R {
+    let rc = SETTINGS.with(|s| {
+        let mut m = s.borrow_mut();
+        m.entry(ctx_win()).or_insert_with(|| std::rc::Rc::new(RefCell::new(None))).clone()
+    });
+    let mut b = rc.borrow_mut();
+    f(&mut b)
+}
+fn drawer_hidden() -> bool {
+    crate::shell::all_shells().into_iter().find(|sh| sh.id == ctx_win())
+        .map(|sh| sh.settings_drawer.isHidden()).unwrap_or(true)
 }
 
 /// 下拉里"自定义版本…"的序号
@@ -89,12 +115,11 @@ fn total_mb() -> f64 {
 }
 
 /// 打开设置窗口（已存在则置前并刷新值）
-pub fn refresh_values() {
+fn refresh_values_impl() {
     let mtm = MainThreadMarker::new().unwrap();
     let prefs = with_shell(|sh| sh.prefs.borrow().clone()).unwrap_or_default();
 
-    SETTINGS.with(|s| {
-        let mut slot = s.borrow_mut();
+    with_cur_mut(|slot| {
         if slot.is_none() {
             *slot = Some(build(mtm));
         }
@@ -135,20 +160,24 @@ pub fn refresh_values() {
         sw.bookmark_auto_hide.setState(if prefs.bookmark_bar_auto_hide { 1 } else { 0 });
         sw.whitelist.set_value(&lite_core::whitelist::parse(&prefs.clear_whitelist));
     });
-    update_ua_fields();
-    sync_bm_auto_hide_enabled();
+    update_ua_fields_impl();
+    sync_bm_auto_hide_enabled_impl();
     // 注意：update_slider_label 内部也 s.borrow()，必须在上面 borrow_mut
     // 释放后调用，否则 RefCell 重入借用 panic（经 objc2 → ObjC 异常 → abort）
-    update_slider_label();
-    refresh_adblock_status();
-    relayout_form();
+    update_slider_label_impl();
+    refresh_adblock_status_impl();
+    relayout_form_impl();
 }
 
 /// 设置抽屉的内容视图（由 Shell 创建一次）。
 /// 结构：上方是可滚动的分组表单，下方是固定的按钮栏（不随内容滚动）。
+#[allow(dead_code)]
 pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
-    SETTINGS.with(|s| {
-        let mut slot = s.borrow_mut();
+    build_content_for(mtm, active_win())
+}
+pub fn build_content_for(mtm: MainThreadMarker, win: u64) -> Retained<NSView> {
+    set_context(win);
+    with_cur_mut(|slot| {
         if slot.is_none() {
             *slot = Some(build(mtm));
         }
@@ -157,9 +186,9 @@ pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
 }
 
 /// 滑块拖动时实时更新"X% · Y MB"标签
-pub fn update_slider_label() {
-    SETTINGS.with(|s| {
-        if let Some(sw) = s.borrow().as_ref() {
+fn update_slider_label_impl() {
+    with_cur(|slot| {
+        if let Some(sw) = slot.as_ref() {
             let pct = sw.slider.doubleValue();
             let mb = pct / 100.0 * total_mb();
             let text = if mb >= 1024.0 {
@@ -173,9 +202,9 @@ pub fn update_slider_label() {
 }
 
 /// 下拉切到"自定义版本…"时才显示版本号输入框
-pub fn update_ua_fields() {
-    SETTINGS.with(|s| {
-        if let Some(sw) = s.borrow().as_ref() {
+fn update_ua_fields_impl() {
+    with_cur(|slot| {
+        if let Some(sw) = slot.as_ref() {
             let custom_on = sw.ua.indexOfSelectedItem() == custom_index();
             sw.ua_custom.setHidden(!custom_on);
             if custom_on {
@@ -414,9 +443,9 @@ fn wire_editors(form: &NSView) {
 }
 
 /// 按当前宽度把整张表单重排一遍（打开设置、给编辑框赋值之后调用）
-pub fn relayout_form() {
-    SETTINGS.with(|s| {
-        if let Some(sw) = s.borrow().as_ref() {
+fn relayout_form_impl() {
+    with_cur(|slot| {
+        if let Some(sw) = slot.as_ref() {
             if let Some(form) = sw.scroll.documentView() {
                 let width = form.frame().size.width;
                 layout_form(&form, width);
@@ -464,9 +493,8 @@ impl SettingsFooter {
 /// 自检用：(表单宽, 各卡片宽, 各控件(名字, x, 右缘到卡片右缘的距离))
 /// 右缘距离统一应为 CARD_PAD（14），即所有控件列右缘对齐。
 #[allow(dead_code)]
-pub fn debug_layout() -> (f64, Vec<f64>, Vec<(&'static str, f64, f64)>) {
-    SETTINGS.with(|s| {
-        let slot = s.borrow();
+fn debug_layout_impl() -> (f64, Vec<f64>, Vec<(&'static str, f64, f64)>) {
+    with_cur(|slot| {
         let Some(sw) = slot.as_ref() else {
             return (0.0, Vec::new(), Vec::new());
         };
@@ -501,20 +529,20 @@ pub fn debug_layout() -> (f64, Vec<f64>, Vec<(&'static str, f64, f64)>) {
 
 /// 自检用：切到/离开「自定义版本…」并触发 UA 行重排
 #[allow(dead_code)]
-pub fn debug_select_ua_custom(custom: bool) {
-    SETTINGS.with(|s| {
-        if let Some(sw) = s.borrow().as_ref() {
+fn debug_select_ua_custom_impl(custom: bool) {
+    with_cur(|slot| {
+        if let Some(sw) = slot.as_ref() {
             sw.ua.selectItemAtIndex(if custom { custom_index() } else { 0 });
         }
     });
-    update_ua_fields();
-    sync_bm_auto_hide_enabled();
+    update_ua_fields_impl();
+    sync_bm_auto_hide_enabled_impl();
 }
 
 /// 「显示收藏栏」关掉时，「自动隐藏」无意义 → 禁用
-pub fn sync_bm_auto_hide_enabled() {
-    SETTINGS.with(|s| {
-        if let Some(sw) = s.borrow().as_ref() {
+fn sync_bm_auto_hide_enabled_impl() {
+    with_cur(|slot| {
+        if let Some(sw) = slot.as_ref() {
             sw.bookmark_auto_hide.setEnabled(sw.bookmark_bar.state() == 1);
         }
     });
@@ -522,9 +550,9 @@ pub fn sync_bm_auto_hide_enabled() {
 
 /// 自检用：规则订阅框是否单行不 wrap
 #[allow(dead_code)]
-pub fn debug_subs_single_line() -> (bool, bool) {
-    SETTINGS.with(|s| {
-        s.borrow()
+fn debug_subs_single_line_impl() -> (bool, bool) {
+    with_cur(|slot| {
+        slot
             .as_ref()
             .map(|sw| {
                 let c = sw.adblock_subs.cell();
@@ -539,9 +567,9 @@ pub fn debug_subs_single_line() -> (bool, bool) {
 
 /// 自检用：两个收藏栏开关的 frame（核查同一行、不重叠）
 #[allow(dead_code)]
-pub fn debug_bm_checkboxes() -> (NSRect, NSRect) {
-    SETTINGS.with(|s| {
-        s.borrow()
+fn debug_bm_checkboxes_impl() -> (NSRect, NSRect) {
+    with_cur(|slot| {
+        slot
             .as_ref()
             .map(|sw| (sw.bookmark_bar.frame(), sw.bookmark_auto_hide.frame()))
             .unwrap_or((NSRect::ZERO, NSRect::ZERO))
@@ -550,9 +578,9 @@ pub fn debug_bm_checkboxes() -> (NSRect, NSRect) {
 
 /// 自检用：下载目录输入框的单行/截断设置
 #[allow(dead_code)]
-pub fn debug_download_field() -> (bool, bool, usize, bool) {
-    SETTINGS.with(|s| {
-        s.borrow()
+fn debug_download_field_impl() -> (bool, bool, usize, bool) {
+    with_cur(|slot| {
+        slot
             .as_ref()
             .map(|sw| {
                 let wraps = sw.download_dir.cell().map(|c| c.wraps()).unwrap_or(true);
@@ -574,9 +602,9 @@ pub fn debug_download_field() -> (bool, bool, usize, bool) {
 
 /// 自检用：当前表单（documentView）高度
 #[allow(dead_code)]
-pub fn debug_form_height() -> f64 {
-    SETTINGS.with(|s| {
-        s.borrow()
+fn debug_form_height_impl() -> f64 {
+    with_cur(|slot| {
+        slot
             .as_ref()
             .and_then(|sw| sw.scroll.documentView().map(|v| v.frame().size.height))
             .unwrap_or(0.0)
@@ -585,9 +613,8 @@ pub fn debug_form_height() -> f64 {
 
 /// 自检用：第 n 个站点列表编辑框（按卡片顺序，从 0 数）
 #[allow(dead_code)]
-pub fn debug_site_editor(n: usize) -> Option<Retained<SiteListEditor>> {
-    SETTINGS.with(|s| {
-        let slot = s.borrow();
+fn debug_site_editor_impl(n: usize) -> Option<Retained<SiteListEditor>> {
+    with_cur(|slot| {
         let sw = slot.as_ref()?;
         let form = sw.scroll.documentView()?;
         let mut left = n;
@@ -606,12 +633,10 @@ pub fn debug_site_editor(n: usize) -> Option<Retained<SiteListEditor>> {
 }
 
 /// 选择下载目录（不可手输，点「浏览…」自由选）
-pub fn choose_download_dir() {
+fn choose_download_dir_impl() {
     let Some(mtm) = MainThreadMarker::new() else { return };
-    let current = SETTINGS.with(|s| {
-        s.borrow()
-            .as_ref()
-            .map(|sw| sw.download_dir.stringValue().to_string())
+    let current = with_cur(|slot| {
+        slot.as_ref().map(|sw| sw.download_dir.stringValue().to_string())
     })
     .unwrap_or_default();
     let panel = NSOpenPanel::new(mtm);
@@ -627,8 +652,8 @@ pub fn choose_download_dir() {
     if panel.runModal() == 1 {
         if let Some(url) = panel.URL() {
             if let Some(path) = url.path() {
-                SETTINGS.with(|s| {
-                    if let Some(sw) = s.borrow().as_ref() {
+                with_cur(|slot| {
+                    if let Some(sw) = slot.as_ref() {
                         sw.download_dir.setStringValue(&path);
                     }
                 });
@@ -1152,9 +1177,8 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
 }
 
 /// 保存：读控件 → 更新 Prefs → 写盘 → 关窗
-pub fn save_and_close() {
-    SETTINGS.with(|s| {
-        let slot = s.borrow();
+fn save_and_close_impl() {
+    with_cur(|slot| {
         let Some(sw) = slot.as_ref() else { return };
         // 按钮动作发生时字段编辑器往往还活着：先提交两个尾段，再读取控件。
         sw.ua_sites.commit_editing();
@@ -1245,13 +1269,12 @@ pub fn close() {
 // ============ 广告过滤 ============
 
 /// 刷新设置窗口里的广告过滤状态（设置窗口没开着时无操作；由 0.3 秒轮询调用）
-pub fn refresh_adblock_status() {
+fn refresh_adblock_status_impl() {
     // 设置抽屉关着就不刷（0.3s 轮询里被调用，别给不可见 UI 做功）
-    if with_shell(|sh| sh.settings_drawer.isHidden()).unwrap_or(true) {
+    if drawer_hidden() {
         return;
     }
-    SETTINGS.with(|s| {
-        let slot = s.borrow();
+    with_cur(|slot| {
         let Some(sw) = slot.as_ref() else { return };
         let (count, updated, error, running) = crate::adblock::status();
         let text = if running {
@@ -1274,10 +1297,8 @@ pub fn refresh_adblock_status() {
 
 /// 当前的订阅地址：优先用设置窗口输入框里尚未保存的值
 fn current_subscriptions() -> String {
-    let from_ui = SETTINGS.with(|s| {
-        s.borrow()
-            .as_ref()
-            .map(|sw| sw.adblock_subs.stringValue().to_string())
+    let from_ui = with_cur(|slot| {
+        slot.as_ref().map(|sw| sw.adblock_subs.stringValue().to_string())
     });
     if let Some(v) = from_ui {
         if !v.trim().is_empty() {
@@ -1288,17 +1309,17 @@ fn current_subscriptions() -> String {
 }
 
 /// 手动更新规则：订阅地址（输入框/设置）+ 自定义规则文件 → 后台下载并转换
-pub fn update_adblock() {
+fn update_adblock_impl() {
     let subs = current_subscriptions();
     let custom =
         std::fs::read_to_string(lite_core::paths::config_dir().join("adblock/custom.txt"))
             .unwrap_or_default();
     crate::adblock::update(&subs, &custom);
-    refresh_adblock_status();
+    refresh_adblock_status_impl();
 }
 
 /// 用系统默认编辑器打开自定义规则文件（不存在则创建一个带说明的空文件）
-pub fn edit_custom_rules() {
+fn edit_custom_rules_impl() {
     let dir = lite_core::paths::config_dir().join("adblock");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("custom.txt");
@@ -1352,3 +1373,73 @@ mod tests {
         assert_eq!(stack_cards(&[], &[], &[]), (Vec::new(), FORM_TOP));
     }
 }
+
+// ============ 多窗口入口：原名作用于活动窗，_for 作用于指定窗 ============
+#[allow(dead_code)]
+pub fn refresh_values() { set_context(active_win()); refresh_values_impl(); }
+#[allow(dead_code)]
+pub fn refresh_values_for(win: u64) { set_context(win); refresh_values_impl(); }
+#[allow(dead_code)]
+pub fn update_slider_label() { set_context(active_win()); update_slider_label_impl(); }
+#[allow(dead_code)]
+pub fn update_slider_label_for(win: u64) { set_context(win); update_slider_label_impl(); }
+#[allow(dead_code)]
+pub fn update_ua_fields() { set_context(active_win()); update_ua_fields_impl(); }
+#[allow(dead_code)]
+pub fn update_ua_fields_for(win: u64) { set_context(win); update_ua_fields_impl(); }
+#[allow(dead_code)]
+pub fn relayout_form() { set_context(active_win()); relayout_form_impl(); }
+#[allow(dead_code)]
+pub fn relayout_form_for(win: u64) { set_context(win); relayout_form_impl(); }
+#[allow(dead_code)]
+pub fn sync_bm_auto_hide_enabled() { set_context(active_win()); sync_bm_auto_hide_enabled_impl(); }
+#[allow(dead_code)]
+pub fn sync_bm_auto_hide_enabled_for(win: u64) { set_context(win); sync_bm_auto_hide_enabled_impl(); }
+#[allow(dead_code)]
+pub fn choose_download_dir() { set_context(active_win()); choose_download_dir_impl(); }
+#[allow(dead_code)]
+pub fn choose_download_dir_for(win: u64) { set_context(win); choose_download_dir_impl(); }
+#[allow(dead_code)]
+pub fn save_and_close() { set_context(active_win()); save_and_close_impl(); }
+#[allow(dead_code)]
+pub fn save_and_close_for(win: u64) { set_context(win); save_and_close_impl(); }
+#[allow(dead_code)]
+pub fn refresh_adblock_status() { set_context(active_win()); refresh_adblock_status_impl(); }
+#[allow(dead_code)]
+pub fn refresh_adblock_status_for(win: u64) { set_context(win); refresh_adblock_status_impl(); }
+#[allow(dead_code)]
+pub fn update_adblock() { set_context(active_win()); update_adblock_impl(); }
+#[allow(dead_code)]
+pub fn update_adblock_for(win: u64) { set_context(win); update_adblock_impl(); }
+#[allow(dead_code)]
+pub fn edit_custom_rules() { set_context(active_win()); edit_custom_rules_impl(); }
+#[allow(dead_code)]
+pub fn edit_custom_rules_for(win: u64) { set_context(win); edit_custom_rules_impl(); }
+#[allow(dead_code)]
+pub fn debug_layout() -> (f64, Vec<f64>, Vec<(&'static str, f64, f64)>) { set_context(active_win()); debug_layout_impl() }
+#[allow(dead_code)]
+pub fn debug_layout_for(win: u64) -> (f64, Vec<f64>, Vec<(&'static str, f64, f64)>) { set_context(win); debug_layout_impl() }
+#[allow(dead_code)]
+pub fn debug_select_ua_custom(custom: bool) { set_context(active_win()); debug_select_ua_custom_impl(custom); }
+#[allow(dead_code)]
+pub fn debug_select_ua_custom_for(win: u64, custom: bool) { set_context(win); debug_select_ua_custom_impl(custom); }
+#[allow(dead_code)]
+pub fn debug_subs_single_line() -> (bool, bool) { set_context(active_win()); debug_subs_single_line_impl() }
+#[allow(dead_code)]
+pub fn debug_subs_single_line_for(win: u64) -> (bool, bool) { set_context(win); debug_subs_single_line_impl() }
+#[allow(dead_code)]
+pub fn debug_bm_checkboxes() -> (NSRect, NSRect) { set_context(active_win()); debug_bm_checkboxes_impl() }
+#[allow(dead_code)]
+pub fn debug_bm_checkboxes_for(win: u64) -> (NSRect, NSRect) { set_context(win); debug_bm_checkboxes_impl() }
+#[allow(dead_code)]
+pub fn debug_download_field() -> (bool, bool, usize, bool) { set_context(active_win()); debug_download_field_impl() }
+#[allow(dead_code)]
+pub fn debug_download_field_for(win: u64) -> (bool, bool, usize, bool) { set_context(win); debug_download_field_impl() }
+#[allow(dead_code)]
+pub fn debug_form_height() -> f64 { set_context(active_win()); debug_form_height_impl() }
+#[allow(dead_code)]
+pub fn debug_form_height_for(win: u64) -> f64 { set_context(win); debug_form_height_impl() }
+#[allow(dead_code)]
+pub fn debug_site_editor(n: usize) -> Option<Retained<SiteListEditor>> { set_context(active_win()); debug_site_editor_impl(n) }
+#[allow(dead_code)]
+pub fn debug_site_editor_for(win: u64, n: usize) -> Option<Retained<SiteListEditor>> { set_context(win); debug_site_editor_impl(n) }

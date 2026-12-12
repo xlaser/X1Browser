@@ -56,33 +56,62 @@ enum BarAction {
     ToggleEdit,
 }
 
+/// 每窗一份面板实例与 UI 状态（多窗口抽屉互不抢视图/状态）
+struct BmPanel {
+    selected: RefCell<HashSet<String>>,
+    list: RefCell<Option<Retained<BookmarksList>>>,
+    root: RefCell<Option<Retained<BookmarksRoot>>>,
+    scroll: RefCell<Option<Retained<NSScrollView>>>,
+    hover_bar: Cell<Option<BarAction>>,
+    editing: Cell<bool>,
+    context_url: RefCell<String>,
+    cursor_hand: Cell<bool>,
+    cursor_timer: RefCell<Option<Retained<objc2_foundation::NSTimer>>>,
+}
+impl Default for BmPanel {
+    fn default() -> Self {
+        BmPanel {
+            selected: RefCell::new(HashSet::new()),
+            list: RefCell::new(None),
+            root: RefCell::new(None),
+            scroll: RefCell::new(None),
+            hover_bar: Cell::new(None),
+            editing: Cell::new(false),
+            context_url: RefCell::new(String::new()),
+            cursor_hand: Cell::new(false),
+            cursor_timer: RefCell::new(None),
+        }
+    }
+}
 thread_local! {
-    static SELECTED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    static LIST: RefCell<Option<Retained<BookmarksList>>> = const { RefCell::new(None) };
-    static ROOT: RefCell<Option<Retained<BookmarksRoot>>> = const { RefCell::new(None) };
-    static SCROLL: RefCell<Option<Retained<NSScrollView>>> = const { RefCell::new(None) };
-    static HOVER_BAR: Cell<Option<BarAction>> = const { Cell::new(None) };
-    /// 编辑模式（默认关闭：单纯浏览/点击打开）
-    static EDITING: Cell<bool> = const { Cell::new(false) };
-    /// 右键菜单当前作用的收藏 URL
-    static CONTEXT_URL: RefCell<String> = RefCell::new(String::new());
-    /// 列表内光标锁（10ms 一次，压住下面网页的光标）
-    static CURSOR_HAND: Cell<bool> = const { Cell::new(false) };
-    static CURSOR_TIMER: RefCell<Option<Retained<objc2_foundation::NSTimer>>> = const { RefCell::new(None) };
+    static PANELS: RefCell<std::collections::HashMap<u64, std::rc::Rc<BmPanel>>> =
+        RefCell::new(std::collections::HashMap::new());
+    static BM_CTX: Cell<u64> = const { Cell::new(0) };
+}
+fn ctx_win() -> u64 { BM_CTX.with(|c| c.get()) }
+pub fn set_context(win: u64) { BM_CTX.with(|c| c.set(win)); }
+fn active_win() -> u64 { crate::shell::with_shell(|sh| sh.id).unwrap_or(0) }
+fn with_cur<R>(f: impl FnOnce(&BmPanel) -> R) -> R {
+    let rc = PANELS.with(|m| {
+        let mut m = m.borrow_mut();
+        m.entry(ctx_win()).or_insert_with(|| std::rc::Rc::new(BmPanel::default())).clone()
+    });
+    f(&rc)
 }
 
+
 fn set_list_cursor(hand: bool) {
-    CURSOR_HAND.with(|h| h.set(hand));
+    with_cur(|p| p.cursor_hand.set(hand));
     ensure_cursor_timer();
 }
 
 fn ensure_cursor_timer() {
-    CURSOR_TIMER.with(|t| {
+    with_cur(|p| { let t = &p.cursor_timer;
         if t.borrow().is_some() {
             return;
         }
         let block = RcBlock::new(|_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
-            let list = LIST.with(|l| l.borrow().clone());
+            let list = with_cur(|p| p.list.borrow().clone());
             let Some(list) = list else {
                 stop_cursor_timer();
                 return;
@@ -95,7 +124,7 @@ fn ensure_cursor_timer() {
                 crate::drawer::set_resize_cursor();
                 return;
             }
-            let want = if CURSOR_HAND.with(|h| h.get()) {
+            let want = if with_cur(|p| p.cursor_hand.get()) {
                 NSCursor::pointingHandCursor()
             } else {
                 NSCursor::arrowCursor()
@@ -118,7 +147,7 @@ fn ensure_cursor_timer() {
 }
 
 fn stop_cursor_timer() {
-    CURSOR_TIMER.with(|t| {
+    with_cur(|p| { let t = &p.cursor_timer;
         if let Some(timer) = t.borrow_mut().take() {
             timer.invalidate();
         }
@@ -126,7 +155,7 @@ fn stop_cursor_timer() {
 }
 
 fn editing() -> bool {
-    EDITING.with(|e| e.get())
+    with_cur(|p| p.editing.get())
 }
 
 fn rows() -> Vec<Bookmark> {
@@ -600,8 +629,8 @@ define_class! {
         #[unsafe(method(drawRect:))]
         unsafe fn draw_rect(&self, _dirty: NSRect) {
             let width = self.bounds().size.width;
-            let selected_count = SELECTED.with(|s| s.borrow().len());
-            let hover = HOVER_BAR.with(|h| h.get());
+            let selected_count = with_cur(|p| p.selected.borrow().len());
+            let hover = with_cur(|p| p.hover_bar.get());
             render_bar(
                 width,
                 selected_count,
@@ -636,8 +665,8 @@ define_class! {
         unsafe fn mouse_moved(&self, event: &objc2_app_kit::NSEvent) {
             let p = self.convertPoint_fromView(event.locationInWindow(), None);
             let hit = bar_hit(p, self.bounds().size.width, editing());
-            if hit != HOVER_BAR.with(|h| h.get()) {
-                HOVER_BAR.with(|h| h.set(hit));
+            if hit != with_cur(|p| p.hover_bar.get()) {
+                with_cur(|p| p.hover_bar.set(hit));
                 self.setNeedsDisplay(true);
             }
             crate::shell::set_cursor_after_event(hit.is_some());
@@ -645,8 +674,8 @@ define_class! {
 
         #[unsafe(method(mouseExited:))]
         unsafe fn mouse_exited(&self, _event: &objc2_app_kit::NSEvent) {
-            if HOVER_BAR.with(|h| h.get()).is_some() {
-                HOVER_BAR.with(|h| h.set(None));
+            if with_cur(|p| p.hover_bar.get()).is_some() {
+                with_cur(|p| p.hover_bar.set(None));
                 self.setNeedsDisplay(true);
             }
         }
@@ -693,7 +722,7 @@ define_class! {
         #[unsafe(method(drawRect:))]
         unsafe fn draw_rect(&self, _dirty: NSRect) {
             let rows = rows();
-            let selected = SELECTED.with(|s| s.borrow().clone());
+            let selected = with_cur(|p| p.selected.borrow().clone());
             render_list(
                 &rows,
                 &selected,
@@ -784,7 +813,7 @@ define_class! {
             }
             let row = (y / ROW_H).floor() as usize;
             let Some(b) = rows.get(row) else { return };
-            CONTEXT_URL.with(|u| *u.borrow_mut() = b.url.clone());
+            with_cur(|p| *p.context_url.borrow_mut() = b.url.clone());
 
             let mtm = MainThreadMarker::new().unwrap();
             let menu = objc2_app_kit::NSMenu::new(mtm);
@@ -820,7 +849,7 @@ define_class! {
 
         #[unsafe(method(editContextBookmark:))]
         unsafe fn edit_context_bookmark(&self, _sender: Option<&objc2::runtime::AnyObject>) {
-            let url = CONTEXT_URL.with(|u| u.borrow().clone());
+            let url = with_cur(|p| p.context_url.borrow().clone());
             let _ = with_shell(|sh| {
                 let items = sh.bookmarks.all();
                 if let Some(idx) = items.iter().position(|b| b.url == url) {
@@ -831,13 +860,13 @@ define_class! {
 
         #[unsafe(method(openContextNewTab:))]
         unsafe fn open_context_new_tab(&self, _sender: Option<&objc2::runtime::AnyObject>) {
-            let url = CONTEXT_URL.with(|u| u.borrow().clone());
+            let url = with_cur(|p| p.context_url.borrow().clone());
             crate::bookmarks_panel::row_action(&url, RowAction::OpenNewTab);
         }
 
         #[unsafe(method(openContextHere:))]
         unsafe fn open_context_here(&self, _sender: Option<&objc2::runtime::AnyObject>) {
-            let url = CONTEXT_URL.with(|u| u.borrow().clone());
+            let url = with_cur(|p| p.context_url.borrow().clone());
             let _ = with_shell(|sh| {
                 sh.open_url(&url, false);
                 if !sh.drawer_pinned.get() {
@@ -887,7 +916,7 @@ fn row_action(url: &str, action: RowAction) {
             return;
         }
         RowAction::Check => {
-            SELECTED.with(|s| {
+            with_cur(|p| { let s = &p.selected;
                 let mut s = s.borrow_mut();
                 if !s.remove(url) {
                     s.insert(url.to_string());
@@ -920,7 +949,7 @@ fn row_action(url: &str, action: RowAction) {
                 sh.refresh_bookmark_bar();
                 sh.update_star();
             });
-            SELECTED.with(|s| s.borrow_mut().remove(url));
+            with_cur(|p| p.selected.borrow_mut().remove(url));
         }
     }
     refresh();
@@ -932,7 +961,7 @@ fn add_current() {
 }
 
 fn delete_selected() {
-    let urls: Vec<String> = SELECTED.with(|s| s.borrow().iter().cloned().collect());
+    let urls: Vec<String> = with_cur(|p| p.selected.borrow().iter().cloned().collect());
     if urls.is_empty() {
         return;
     }
@@ -941,7 +970,7 @@ fn delete_selected() {
         sh.refresh_bookmark_bar();
         sh.update_star();
     });
-    SELECTED.with(|s| s.borrow_mut().clear());
+    with_cur(|p| p.selected.borrow_mut().clear());
     refresh();
 }
 
@@ -952,8 +981,8 @@ fn toggle_all() {
     }
     let all = rows
         .iter()
-        .all(|b| SELECTED.with(|s| s.borrow().contains(&b.url)));
-    SELECTED.with(|s| {
+        .all(|b| with_cur(|p| p.selected.borrow().contains(&b.url)));
+    with_cur(|p| { let s = &p.selected;
         let mut s = s.borrow_mut();
         if all {
             s.clear();
@@ -967,26 +996,26 @@ fn toggle_all() {
 }
 
 fn toggle_edit() {
-    EDITING.with(|e| e.set(!e.get()));
+    with_cur(|p| p.editing.set(!p.editing.get()));
     if !editing() {
-        SELECTED.with(|s| s.borrow_mut().clear());
+        with_cur(|p| p.selected.borrow_mut().clear());
     }
     refresh();
 }
 
 /// 每次打开收藏抽屉都回到浏览模式
-pub fn reset_editing() {
-    EDITING.with(|e| e.set(false));
-    SELECTED.with(|s| s.borrow_mut().clear());
+fn reset_editing_impl() {
+    with_cur(|p| p.editing.set(false));
+    with_cur(|p| p.selected.borrow_mut().clear());
 }
 
 /// 收藏列表变化后刷新高度与内容
-pub fn refresh() {
+fn refresh_impl() {
     let n = rows().len();
-    LIST.with(|l| {
+    with_cur(|p| { let l = &p.list;
         if let Some(list) = l.borrow().as_ref() {
             // 按可视区排版：常驻滚动条占掉的那一条不算在列表宽度里
-            let (w, h) = SCROLL.with(|s| {
+            let (w, h) = with_cur(|p| { let s = &p.scroll;
                 s.borrow()
                     .as_ref()
                     .map(|sc| {
@@ -1004,7 +1033,7 @@ pub fn refresh() {
             list.setNeedsDisplay(true);
         }
     });
-    ROOT.with(|r| {
+    with_cur(|p| { let r = &p.root;
         if let Some(root) = r.borrow().as_ref() {
             root.setNeedsDisplay(true);
         }
@@ -1012,8 +1041,8 @@ pub fn refresh() {
 }
 
 /// 站点图标到了：列表重绘（图标按需异步取，取到前先画地球）
-pub fn icons_changed() {
-    LIST.with(|l| {
+fn icons_changed_impl() {
+    with_cur(|p| { let l = &p.list;
         if let Some(list) = l.borrow().as_ref() {
             list.setNeedsDisplay(true);
         }
@@ -1021,14 +1050,14 @@ pub fn icons_changed() {
 }
 
 /// 只同步列表宽度（拖拽调宽时用，避免重复构造行数据）
-pub fn relayout_width() {
-    let w = SCROLL.with(|s| {
+fn relayout_width_impl() {
+    let w = with_cur(|p| { let s = &p.scroll;
         s.borrow()
             .as_ref()
             .map(|sc| crate::drawer::visible_size(sc).width)
             .unwrap_or(440.0)
     });
-    LIST.with(|l| {
+    with_cur(|p| { let l = &p.list;
         if let Some(list) = l.borrow().as_ref() {
             let f = list.frame();
             if (f.size.width - w).abs() > 0.5 {
@@ -1040,7 +1069,20 @@ pub fn relayout_width() {
 }
 
 /// 由 Shell 创建一次：返回收藏抽屉的内容视图
+#[allow(dead_code)]
 pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
+    build_content_for(mtm, active_win())
+}
+pub fn build_content_for(mtm: MainThreadMarker, win: u64) -> Retained<NSView> {
+    set_context(win);
+    // 已有实例直接返回（重复创建会覆盖 p.root 使已挂载视图变 stale）
+    let existing = with_cur(|p| p.root.borrow().clone());
+    if let Some(r) = existing {
+        return r.into_super();
+    }
+    build_content_impl(mtm)
+}
+fn build_content_impl(mtm: MainThreadMarker) -> Retained<NSView> {
     {
         let root = BookmarksRoot::new(mtm);
         root.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 600.0)));
@@ -1070,9 +1112,9 @@ pub fn build_content(mtm: MainThreadMarker) -> Retained<NSView> {
         list.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
         scroll.setDocumentView(Some(&list));
 
-        ROOT.with(|r| *r.borrow_mut() = Some(root.clone()));
-        LIST.with(|l| *l.borrow_mut() = Some(list));
-        SCROLL.with(|sc| *sc.borrow_mut() = Some(scroll));
+        with_cur(|p| *p.root.borrow_mut() = Some(root.clone()));
+        with_cur(|p| *p.list.borrow_mut() = Some(list));
+        with_cur(|p| *p.scroll.borrow_mut() = Some(scroll));
         refresh();
         root.into_super()
     }
@@ -1255,3 +1297,21 @@ mod hit_tests {
         assert!(row_hit(p, &rows, 440.0, true).is_some());
     }
 }
+
+// ============ 多窗口入口：原名作用于活动窗，_for 作用于指定窗 ============
+#[allow(dead_code)]
+pub fn reset_editing() { set_context(active_win()); reset_editing_impl(); }
+#[allow(dead_code)]
+pub fn reset_editing_for(win: u64) { set_context(win); reset_editing_impl(); }
+#[allow(dead_code)]
+pub fn refresh() { set_context(active_win()); refresh_impl(); }
+#[allow(dead_code)]
+pub fn refresh_for(win: u64) { set_context(win); refresh_impl(); }
+#[allow(dead_code)]
+pub fn icons_changed() { set_context(active_win()); icons_changed_impl(); }
+#[allow(dead_code)]
+pub fn icons_changed_for(win: u64) { set_context(win); icons_changed_impl(); }
+#[allow(dead_code)]
+pub fn relayout_width() { set_context(active_win()); relayout_width_impl(); }
+#[allow(dead_code)]
+pub fn relayout_width_for(win: u64) { set_context(win); relayout_width_impl(); }

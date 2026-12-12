@@ -813,6 +813,12 @@ impl Shell {
     pub fn build_at(initial_url: &str, origin: NSPoint, size: NSSize) -> Rc<Shell> {
         let mtm = MainThreadMarker::new().unwrap();
         let prefs = Prefs::load();
+        let window_id = NEXT_WINDOW_ID.with(|n| {
+            let id = n.get();
+            n.set(id + 1);
+            id
+        });
+
         let (w, h) = (size.width, size.height);
 
         // data store：隐私模式纯内存零落盘（进程级共享，多窗口同登录态）；磁盘模式保留登录态
@@ -964,7 +970,7 @@ impl Shell {
                 NSSize::new(crate::drawer::DRAWER_W, h - cy),
             ));
             settings_drawer.setHidden(true);
-            let settings_content = crate::settings::build_content(mtm);
+            let settings_content = crate::settings::build_content_for(mtm, window_id);
             settings_drawer.set_content(&settings_content);
             root.addSubview(&settings_drawer);
 
@@ -974,7 +980,7 @@ impl Shell {
                 NSSize::new(crate::drawer::DRAWER_W, h - cy),
             ));
             stats_drawer.setHidden(true);
-            let stats_content = crate::stats::build_content(mtm);
+            let stats_content = crate::stats::build_content_for(mtm, window_id);
             stats_drawer.set_content(&stats_content);
             root.addSubview(&stats_drawer);
 
@@ -984,7 +990,7 @@ impl Shell {
                 NSSize::new(crate::drawer::DRAWER_W, h - cy),
             ));
             bookmarks_drawer.setHidden(true);
-            let bookmarks_content = crate::bookmarks_panel::build_content(mtm);
+            let bookmarks_content = crate::bookmarks_panel::build_content_for(mtm, window_id);
             bookmarks_drawer.set_content(&bookmarks_content);
             root.addSubview(&bookmarks_drawer);
 
@@ -994,7 +1000,7 @@ impl Shell {
                 NSSize::new(crate::drawer::DRAWER_W, h - cy),
             ));
             history_drawer.setHidden(true);
-            let history_content = crate::history_panel::build_content(mtm);
+            let history_content = crate::history_panel::build_content_for(mtm, window_id);
             history_drawer.set_content(&history_content);
             root.addSubview(&history_drawer);
 
@@ -1021,11 +1027,6 @@ impl Shell {
         } else {
             None
         };
-        let window_id = NEXT_WINDOW_ID.with(|n| {
-            let id = n.get();
-            n.set(id + 1);
-            id
-        });
         let sh = Rc::new(Shell {
             id: window_id,
             window,
@@ -1548,8 +1549,8 @@ impl Shell {
         self.apply_layout();
         match kind {
             crate::drawer::Drawer::Downloads => crate::download_panel::relayout_width(),
-            crate::drawer::Drawer::Bookmarks => crate::bookmarks_panel::relayout_width(),
-            crate::drawer::Drawer::History => crate::history_panel::relayout_width(),
+            crate::drawer::Drawer::Bookmarks => crate::bookmarks_panel::relayout_width_for(self.id),
+            crate::drawer::Drawer::History => crate::history_panel::relayout_width_for(self.id),
             crate::drawer::Drawer::Stats => crate::stats::update_layout(),
             // 设置页由 SettingsRoot 的布局回调 + autoresizing 适配宽度
             crate::drawer::Drawer::Settings => {}
@@ -1583,17 +1584,17 @@ impl Shell {
             }
             crate::drawer::Drawer::Bookmarks => {
                 self.bookmarks_drawer.setHidden(false);
-                crate::bookmarks_panel::reset_editing();
-                crate::bookmarks_panel::refresh();
+                crate::bookmarks_panel::reset_editing_for(self.id);
+                crate::bookmarks_panel::refresh_for(self.id);
             }
             crate::drawer::Drawer::History => {
                 self.history_drawer.setHidden(false);
-                crate::history_panel::reset_editing();
-                crate::history_panel::refresh();
+                crate::history_panel::reset_editing_for(self.id);
+                crate::history_panel::refresh_for(self.id);
             }
             crate::drawer::Drawer::Settings => {
                 self.settings_drawer.setHidden(false);
-                crate::settings::refresh_values();
+                crate::settings::refresh_values_for(self.id);
             }
             crate::drawer::Drawer::Stats => {
                 self.stats_drawer.setHidden(false);
@@ -2166,7 +2167,7 @@ impl Shell {
         }
         // 广告过滤：后台转换/下载完成后在这里编译并挂载
         crate::adblock::poll();
-        crate::settings::refresh_adblock_status();
+        crate::settings::refresh_adblock_status_for(self.id);
         // 标题晚于 didFinish 到达时，补写历史标题（History 去重）。
         // 只补当前这条记录，不因为切换标签就把旧页面重新记一遍。
         if !t.loading.get() {
@@ -2992,7 +2993,7 @@ impl Shell {
             Ok(()) => {
                 self.refresh_bookmark_bar();
                 self.update_star();
-                crate::bookmarks_panel::refresh();
+                crate::bookmarks_panel::refresh_for(self.id);
             }
             Err(msg) => {
                 let warn = objc2_app_kit::NSAlert::new(mtm);

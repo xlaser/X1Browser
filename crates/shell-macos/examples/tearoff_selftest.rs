@@ -139,6 +139,16 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  ok &= expect(js_number(&new_sh,0,"window.__marker")==42, "移交后页面未重载（JS 标记仍在）");
  ok &= expect(!new_sh.window.isVisible(), "新窗口自检期间不上屏");
 
+ // ---- 两窗抽屉面板独立实例（多窗口单例抢视图 bug 回归）----
+ let st1=settings::build_content_for(mtm, sh.id);
+ let st2=settings::build_content_for(mtm, new_sh.id);
+ ok &= expect(!std::ptr::eq(Retained::as_ptr(&st1), Retained::as_ptr(&st2)), "两窗设置面板是独立实例");
+ ok &= expect(st1.superview().is_some() && st2.superview().is_some(), "两窗设置面板各自挂在本窗抽屉");
+ let h1=history_panel::build_content_for(mtm, sh.id);
+ let h2=history_panel::build_content_for(mtm, new_sh.id);
+ ok &= expect(!std::ptr::eq(Retained::as_ptr(&h1), Retained::as_ptr(&h2)), "两窗历史面板是独立实例");
+ ok &= expect(h1.superview().is_some() && h2.superview().is_some(), "两窗历史面板各自挂在本窗抽屉");
+
  // ---- 点老窗口的另一个标签：切换必须发生在老窗口（活动窗此时是新窗）----
  press(&sh, 396.0, 18.0);   // 第二个标签中心（TAB_START 96 + 200 + 100）
  pump(0.1);

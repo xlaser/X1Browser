@@ -312,6 +312,14 @@ define_class! {
 }
 
 impl TabBar {
+    /// 是否正在跟踪一次按下/拖拽序列（sendEvent 据此转发 dragged/up）
+    pub fn is_tracking(&self) -> bool {
+        self.ivars().press.get().is_some()
+            || self.ivars().dragging.get()
+            || self.ivars().win_drag.get().is_some()
+            || self.ivars().tear.get()
+    }
+
     /// 本标签栏所属窗口的壳：点老窗口的标签必须作用于老窗口，
     /// 不能取活动窗（撕离后活动窗是新窗，点击瞬间 becomeKey 通知可能还没到）
     fn own_shell(&self) -> Option<Rc<Shell>> {

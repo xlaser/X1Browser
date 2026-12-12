@@ -396,6 +396,64 @@ define_class! {
                     });
                 }
             }
+            // 标签栏区域（透明标题栏）：movable=true 时 AppKit 会在标题栏区域
+            // 截走 mouseDown 直接发起系统窗体拖拽，标签栏收不到事件（排序/撕离
+            // 全丢）。这里把标签栏区域的按下/拖拽序列直接转发给标签栏，绕过系统
+            // 拦截；窗体拖动由标签栏在空白/单标签处显式 performWindowDragWithEvent
+            // 走原生循环。多标签拖拽期间 dragged/up 也转发，保证序列完整。
+            let ty = event.r#type();
+            if let Some(sh) = shell_for_window(self) {
+                let tb = sh.tabbar.clone();
+                let forward_down = matches!(
+                    ty,
+                    NSEventType::LeftMouseDown
+                        | NSEventType::RightMouseDown
+                        | NSEventType::OtherMouseDown
+                );
+                let forward_track =
+                    matches!(ty, NSEventType::LeftMouseDragged | NSEventType::LeftMouseUp)
+                        && tb.is_tracking();
+                if forward_down || forward_track {
+                    let p = event.locationInWindow();
+                    let in_bar = if forward_track {
+                        true
+                    } else {
+                        let root = self.contentView();
+                        root.map(|r| {
+                            let rp = r.convertPoint_fromView(p, None);
+                            let f = tb.frame();
+                            rp.x >= f.origin.x
+                                && rp.x < f.origin.x + f.size.width
+                                && rp.y >= f.origin.y
+                                && rp.y < f.origin.y + f.size.height
+                        })
+                        .unwrap_or(false)
+                    };
+                    if in_bar {
+                        if forward_down && self.isVisible() {
+                            self.makeKeyAndOrderFront(None);
+                        }
+                        match ty {
+                            NSEventType::LeftMouseDown => {
+                                let _: () = msg_send![&*tb, mouseDown: event];
+                            }
+                            NSEventType::RightMouseDown => {
+                                let _: () = msg_send![&*tb, rightMouseDown: event];
+                            }
+                            NSEventType::OtherMouseDown => {
+                                let _: () = msg_send![&*tb, otherMouseDown: event];
+                            }
+                            NSEventType::LeftMouseDragged => {
+                                let _: () = msg_send![&*tb, mouseDragged: event];
+                            }
+                            _ => {
+                                let _: () = msg_send![&*tb, mouseUp: event];
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
             let _: () = msg_send![super(self), sendEvent: event];
         }
     }

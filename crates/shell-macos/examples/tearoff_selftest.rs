@@ -63,18 +63,16 @@ fn win_pt(sh: &Rc<Shell>, x: f64, y: f64) -> NSPoint {
 }
 fn drag_to(sh: &Rc<Shell>, x: f64, y: f64) { unsafe {
     let ev = mouse(NSEventType::LeftMouseDragged, sh, win_pt(sh, x, y));
-    let _: () = msg_send![&*sh.tabbar, mouseDragged: &*ev];
+    let _: () = msg_send![&*sh.window, sendEvent: &*ev];
 } }
 fn release(sh: &Rc<Shell>, x: f64, y: f64) { unsafe {
     let ev = mouse(NSEventType::LeftMouseUp, sh, win_pt(sh, x, y));
-    let _: () = msg_send![&*sh.tabbar, mouseUp: &*ev];
+    let _: () = msg_send![&*sh.window, sendEvent: &*ev];
 } }
 fn press(sh: &Rc<Shell>, x: f64, y: f64) { unsafe {
     let ev = mouse(NSEventType::LeftMouseDown, sh, win_pt(sh, x, y));
-    // 先走窗口事件入口（真实机器路径：sendEvent 里切活动窗），
-    // 不上屏窗口不会把鼠标派发给视图，再手动驱动 tabbar
+    // 走窗口事件入口：sendEvent 切活动窗并把标签栏区域按下转发给 tabbar
     let _: () = msg_send![&*sh.window, sendEvent: &*ev];
-    let _: () = msg_send![&*sh.tabbar, mouseDown: &*ev];
 } }
 fn js_number(sh: &Rc<Shell>, idx: usize, expr: &str) -> i64 {
     let w = sh.tabs.borrow()[idx].webview().unwrap();

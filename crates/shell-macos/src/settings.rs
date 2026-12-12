@@ -520,6 +520,23 @@ pub fn sync_bm_auto_hide_enabled() {
     });
 }
 
+/// 自检用：规则订阅框是否单行不 wrap
+#[allow(dead_code)]
+pub fn debug_subs_single_line() -> (bool, bool) {
+    SETTINGS.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map(|sw| {
+                let c = sw.adblock_subs.cell();
+                (
+                    c.as_ref().map(|c| c.wraps()).unwrap_or(true),
+                    c.as_ref().map(|c| c.usesSingleLineMode()).unwrap_or(false),
+                )
+            })
+            .unwrap_or((true, false))
+    })
+}
+
 /// 自检用：两个收藏栏开关的 frame（核查同一行、不重叠）
 #[allow(dead_code)]
 pub fn debug_bm_checkboxes() -> (NSRect, NSRect) {
@@ -757,6 +774,11 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         let homepage = NSTextField::new(mtm);
         homepage.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X, y + 1.0), NSSize::new(CARD_CTRL_W, 24.0)));
         homepage.setPlaceholderString(Some(&NSString::from_str("about:start 或任意网址")));
+        if let Some(cell) = homepage.cell() {
+            cell.setWraps(false);
+            cell.setUsesSingleLineMode(true);
+            cell.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingHead);
+        }
         homepage.setTag(TAG_FILL);
         g.addSubview(&homepage);
         y += 36.0;
@@ -918,6 +940,12 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         g.addSubview(&sub_label);
         let adblock_subs = NSTextField::new(mtm);
         adblock_subs.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X, y + 1.0), NSSize::new(CARD_CTRL_W, 24.0)));
+        // 单行不自动换行：长地址截头露尾，点进去可移动光标看全（同下载目录）
+        if let Some(cell) = adblock_subs.cell() {
+            cell.setWraps(false);
+            cell.setUsesSingleLineMode(true);
+            cell.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingHead);
+        }
         adblock_subs.setTag(TAG_FILL);
         g.addSubview(&adblock_subs);
         y += 34.0;

@@ -112,6 +112,14 @@ define_class! {
             Bool::NO
         }
 
+        /// 不活跃窗口的首次点击也要进 handle_click：默认 NO 时首击只被
+        /// AppKit 用于激活窗口，mouseDown 不送达视图 → 按下即拖拖不动，
+        /// 必须松开再点一次。YES 后首击即设 press，可直接拖拽/撕离。
+        #[unsafe(method(acceptsFirstMouse:))]
+        unsafe fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> Bool {
+            Bool::YES
+        }
+
         /// 整个标签栏一个 tracking area（含 MouseMoved，用于 hover）
         #[unsafe(method(updateTrackingAreas))]
         unsafe fn update_tracking_areas(&self) {

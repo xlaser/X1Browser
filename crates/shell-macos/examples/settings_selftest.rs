@@ -200,6 +200,11 @@ fn main() {
             }
         }
 
+        // 规则订阅框：单行、不自动换行
+        let (wraps, single) = settings::debug_subs_single_line();
+        println!("规则订阅：wraps={wraps} single={single}");
+        ok &= !wraps && single;
+
         // 收藏栏两个开关：同一行、不重叠、不越出卡片
         let (cb1, cb2) = settings::debug_bm_checkboxes();
         println!("显示收藏栏={cb1:?} 自动隐藏={cb2:?}");

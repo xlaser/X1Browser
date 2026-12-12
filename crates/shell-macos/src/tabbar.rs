@@ -10,8 +10,9 @@
 
 use crate::shell::with_shell;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
+use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
 use objc2::{
+    sel,
     define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::{
@@ -70,12 +71,18 @@ pub struct Ivars {
     drag_pos: Cell<Option<NSPoint>>,
     /// 按下点相对标签左边缘的偏移
     grab_dx: Cell<f64>,
+    /// 撕离待定：拖出标签栏下方阈值，松手在栏外即成独立窗口
+    tear: Cell<bool>,
+    /// 撕离跟随幽灵（独立小窗，跨窗口可见）
+    ghost: RefCell<Option<Retained<objc2_app_kit::NSPanel>>>,
 }
 
 const GRIP_W: f64 = 18.0;
 /// 标签从拖动手柄右侧开始（LEFT_INSET 右侧留出红黄绿按钮与手柄）
 const TAB_START: f64 = LEFT_INSET + GRIP_W;
 const DRAG_THRESHOLD: f64 = 4.0;
+/// 拖出标签栏下缘这么多像素进入撕离待定
+const TEAR_THRESHOLD: f64 = 24.0;
 
 define_class! {
     #[unsafe(super(NSView))]
@@ -141,7 +148,7 @@ define_class! {
                 (titles, icons, sh.current.get())
             }) else { return };
             let hover = self.current_target();
-            let drag = if self.ivars().dragging.get() {
+            let drag = if self.ivars().dragging.get() && !self.ivars().tear.get() {
                 self.ivars().press.get().and_then(|(i, _, _)| {
                     self.ivars()
                         .drag_pos
@@ -198,6 +205,16 @@ define_class! {
             if n == 0 {
                 return;
             }
+            // 拖出标签栏下缘 → 撕离待定：幽灵小窗跟随，不再条内重排
+            if p.y > TABBAR_H + TEAR_THRESHOLD {
+                self.ivars().tear.set(true);
+                self.update_ghost();
+                return;
+            }
+            if self.ivars().tear.get() {
+                self.ivars().tear.set(false);
+                self.hide_ghost();
+            }
             let to = drop_index(p.x, n, self.bounds().size.width);
             if to as i32 != from {
                 with_shell(|sh| sh.move_tab(from as usize, to));
@@ -207,18 +224,138 @@ define_class! {
         }
 
         #[unsafe(method(mouseUp:))]
-        unsafe fn mouse_up(&self, _event: &NSEvent) {
+        unsafe fn mouse_up(&self, event: &NSEvent) {
+            let tear = self.ivars().tear.get();
+            let idx = self.ivars().press.get().map(|(i, _, _)| i);
+            let p = self.convertPoint_fromView(event.locationInWindow(), None);
             self.ivars().press.set(None);
             self.ivars().dragging.set(false);
             self.ivars().win_drag.set(None);
             self.ivars().drag_pos.set(None);
+            self.ivars().tear.set(false);
+            self.hide_ghost();
             NSCursor::arrowCursor().set();
             self.setNeedsDisplay(true);
+            // 栏外松手才撕离；回到栏内松手 = 取消（保留重排结果）
+            if tear && p.y > TABBAR_H {
+                if let Some(i) = idx {
+                    with_shell(|sh| sh.tear_off_tab(i as usize));
+                }
+            }
+        }
+
+        /// 右键标签：移到新窗口 / 关闭
+        #[unsafe(method(rightMouseDown:))]
+        unsafe fn right_mouse_down(&self, event: &NSEvent) {
+            let p = self.convertPoint_fromView(event.locationInWindow(), None);
+            let n = with_shell(|sh| sh.tabs.borrow().len()).unwrap_or(0);
+            let Target::Tab(i) = target_for(p.x, n, self.bounds().size.width) else {
+                let _: () = msg_send![super(self), rightMouseDown: event];
+                return;
+            };
+            let mtm = MainThreadMarker::new().unwrap();
+            let menu = objc2_app_kit::NSMenu::new(mtm);
+            let target: &objc2::runtime::AnyObject =
+                &*(self as *const Self as *const objc2::runtime::AnyObject);
+            let mk = |title: &str, action: objc2::runtime::Sel| {
+                let item = objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
+                    objc2_app_kit::NSMenuItem::alloc(mtm),
+                    &NSString::from_str(title),
+                    Some(action),
+                    &NSString::from_str(""),
+                );
+                item.setTag(i as isize);
+                item.setTarget(Some(target));
+                menu.addItem(&item);
+            };
+            mk("移到新窗口", sel!(menuTearOff:));
+            mk("关闭标签", sel!(menuCloseTab:));
+            objc2_app_kit::NSMenu::popUpContextMenu_withEvent_forView(&menu, event, self);
+        }
+
+        #[unsafe(method(menuTearOff:))]
+        unsafe fn menu_tear_off(&self, sender: Option<&objc2_app_kit::NSMenuItem>) {
+            if let Some(item) = sender {
+                let i = item.tag();
+                if i >= 0 {
+                    with_shell(|sh| sh.tear_off_tab(i as usize));
+                }
+            }
+        }
+
+        #[unsafe(method(menuCloseTab:))]
+        unsafe fn menu_close_tab(&self, sender: Option<&objc2_app_kit::NSMenuItem>) {
+            if let Some(item) = sender {
+                let i = item.tag();
+                if i >= 0 {
+                    with_shell(|sh| sh.close_tab(i as usize));
+                }
+            }
         }
     }
 }
 
 impl TabBar {
+    /// 撕离跟随幽灵：独立 borderless 小窗（跨窗口/跨桌面可见），画单个标签
+    fn update_ghost(&self) {
+        let Some((idx, _, _)) = self.ivars().press.get() else { return };
+        let Some((title, icon, w)) = with_shell(|sh| {
+            let tabs = sh.tabs.borrow();
+            let t = tabs.get(idx as usize).cloned()?;
+            let title = t.title.borrow().to_string();
+            let icon = t.favicon.borrow().as_ref().cloned();
+            let w = tab_width(tabs.len(), self.bounds().size.width);
+            Some((title, icon, w))
+        })
+        .flatten()
+        else {
+            return;
+        };
+        let mtm = MainThreadMarker::new().unwrap();
+        let mut slot = self.ivars().ghost.borrow_mut();
+        if slot.is_none() {
+            let panel: Retained<objc2_app_kit::NSPanel> = unsafe {
+                msg_send![
+                    objc2_app_kit::NSPanel::alloc(mtm),
+                    initWithContentRect: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, TABBAR_H)),
+                    styleMask: objc2_app_kit::NSWindowStyleMask::Borderless
+                        | objc2_app_kit::NSWindowStyleMask::NonactivatingPanel,
+                    backing: objc2_app_kit::NSBackingStoreType::Buffered,
+                    defer: false,
+                ]
+            };
+            panel.setLevel(objc2_app_kit::NSFloatingWindowLevel);
+            panel.setIgnoresMouseEvents(true);
+            panel.setOpaque(false);
+            panel.setBackgroundColor(Some(&objc2_app_kit::NSColor::clearColor()));
+            panel.setHasShadow(true);
+            let view = GhostTabView::new(mtm);
+            view.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, TABBAR_H)));
+            panel.setContentView(Some(&view));
+            *slot = Some(panel);
+        }
+        if let Some(panel) = slot.as_ref() {
+            if let Some(view) = panel.contentView() {
+                let view: &GhostTabView = unsafe { &*(Retained::as_ptr(&view) as *const GhostTabView) };
+                *view.ivars().title.borrow_mut() = title;
+                *view.ivars().icon.borrow_mut() = icon;
+                view.setNeedsDisplay(true);
+            }
+            let m = NSEvent::mouseLocation();
+            panel.setFrameOrigin(NSPoint::new(m.x - self.ivars().grab_dx.get(), m.y - TABBAR_H / 2.0));
+            // 源窗不上屏（自检）时幽灵也不上屏
+            if self.window().map(|w| w.isVisible()).unwrap_or(false) {
+                panel.orderFrontRegardless();
+            }
+        }
+    }
+
+    fn hide_ghost(&self) {
+        if let Some(panel) = self.ivars().ghost.borrow_mut().take() {
+            panel.orderOut(None);
+        }
+    }
+
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = TabBar::alloc(mtm).set_ivars(Ivars {
             target: Cell::new(Target::None),
@@ -227,6 +364,8 @@ impl TabBar {
             win_drag: Cell::new(None),
             drag_pos: Cell::new(None),
             grab_dx: Cell::new(0.0),
+            tear: Cell::new(false),
+            ghost: RefCell::new(None),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -477,47 +616,85 @@ unsafe fn render(
     // 拖动中的标签：跟随鼠标、浮起、带阴影
     if let Some((di, drag_x, grab_dx)) = drag {
         if di < n {
-            let x = drag_x - grab_dx;
             let rect = NSRect::new(
-                NSPoint::new(x, oy + 1.0),
+                NSPoint::new(drag_x - grab_dx, oy + 1.0),
                 NSSize::new(w, TABBAR_H - 1.0),
             );
-            // 阴影
-            let shadow = NSRect::new(
-                NSPoint::new(rect.origin.x + 1.0, rect.origin.y + 2.0),
-                rect.size,
-            );
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.1, 0.12, 0.18, 0.18).setFill();
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(shadow, 8.0, 8.0).fill();
-            // 标签本体
-            NSColor::colorWithSRGBRed_green_blue_alpha(CHROME_BG.0, CHROME_BG.1, CHROME_BG.2, 0.97)
-                .setFill();
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 8.0, 8.0).fill();
-            let title = &titles[di];
-            let (title_offset, max_chars) = title_metrics(w, 0.0);
-            draw_favicon(
-                icons.get(di).and_then(|icon| icon.as_deref()),
-                NSRect::new(
-                    NSPoint::new(
-                        rect.origin.x + TEXT_INSET,
-                        rect.origin.y + (rect.size.height - ICON_SIZE) / 2.0,
-                    ),
-                    NSSize::new(ICON_SIZE, ICON_SIZE),
-                ),
-            );
-            let shown: String = if title.is_empty() {
-                "新标签页".into()
-            } else {
-                title.chars().take(max_chars).collect()
-            };
-            draw_text(
-                &shown,
-                rect.origin.x + title_offset,
-                rect.origin.y + (rect.size.height - 15.0) / 2.0,
-                12.0,
-                &rgb(TITLE_ACTIVE),
-            );
+            draw_drag_ghost(&titles[di], icons.get(di).and_then(|i| i.as_deref()), rect);
         }
+    }
+}
+
+/// 单个浮起标签（条内拖拽幽灵与撕离跟随小窗共用）
+unsafe fn draw_drag_ghost(title: &str, icon: Option<&NSImage>, rect: NSRect) {
+    let shadow = NSRect::new(
+        NSPoint::new(rect.origin.x + 1.0, rect.origin.y + 2.0),
+        rect.size,
+    );
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.1, 0.12, 0.18, 0.18).setFill();
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(shadow, 8.0, 8.0).fill();
+    NSColor::colorWithSRGBRed_green_blue_alpha(CHROME_BG.0, CHROME_BG.1, CHROME_BG.2, 0.97).setFill();
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 8.0, 8.0).fill();
+    let (title_offset, max_chars) = title_metrics(rect.size.width, 0.0);
+    draw_favicon(
+        icon,
+        NSRect::new(
+            NSPoint::new(
+                rect.origin.x + TEXT_INSET,
+                rect.origin.y + (rect.size.height - ICON_SIZE) / 2.0,
+            ),
+            NSSize::new(ICON_SIZE, ICON_SIZE),
+        ),
+    );
+    let shown: String = if title.is_empty() {
+        "新标签页".into()
+    } else {
+        title.chars().take(max_chars).collect()
+    };
+    draw_text(
+        &shown,
+        rect.origin.x + title_offset,
+        rect.origin.y + (rect.size.height - 15.0) / 2.0,
+        12.0,
+        &rgb(TITLE_ACTIVE),
+    );
+}
+
+/// 撕离跟随小窗的内容视图：只画一个浮起标签
+pub struct GhostIvars {
+    title: RefCell<String>,
+    icon: RefCell<Option<Retained<NSImage>>>,
+}
+
+define_class! {
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = GhostIvars]
+    struct GhostTabView;
+
+    impl GhostTabView {
+        #[unsafe(method(isFlipped))]
+        unsafe fn is_flipped(&self) -> Bool {
+            Bool::YES
+        }
+        #[unsafe(method(drawRect:))]
+        unsafe fn draw_rect(&self, _dirty: NSRect) {
+            let title = self.ivars().title.borrow().clone();
+            let icon = self.ivars().icon.borrow().clone();
+            draw_drag_ghost(&title, icon.as_deref(), self.bounds());
+        }
+    }
+
+    unsafe impl NSObjectProtocol for GhostTabView {}
+}
+
+impl GhostTabView {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = GhostTabView::alloc(mtm).set_ivars(GhostIvars {
+            title: RefCell::new(String::new()),
+            icon: RefCell::new(None),
+        });
+        unsafe { msg_send![super(this), init] }
     }
 }
 

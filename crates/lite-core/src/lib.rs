@@ -14,6 +14,7 @@ pub mod icons;
 pub mod paths;
 pub mod prefs;
 pub mod secure;
+pub mod session;
 pub mod site_list;
 pub mod sqlite;
 pub mod ua;

@@ -211,17 +211,29 @@ define_class! {
             crate::settings::update_ua_fields();
         }
 
-        /// 窗口尺寸变化：抽屉固定时内容区要让出/收回空间
+        /// 窗口尺寸变化：抽屉固定时内容区要让出/收回空间（按通知所属窗口）
         #[unsafe(method(liteWindowDidResize:))]
-        unsafe fn lite_window_did_resize(&self, _notification: Option<&AnyObject>) {
-            with_shell(|sh| sh.apply_layout());
+        unsafe fn lite_window_did_resize(&self, notification: Option<&AnyObject>) {
+            if let Some(sh) = shell_for_notification(notification) {
+                sh.apply_layout();
+            }
         }
 
-        /// 主窗口被关掉 = 退出应用。否则应用会留在 dock 里，成了一个点不开的图标
+        /// 窗口成为 key：活动窗切换（面板/菜单命令随之作用于该窗）
+        #[unsafe(method(windowDidBecomeKey:))]
+        unsafe fn window_did_become_key(&self, notification: &objc2_foundation::NSNotification) {
+            if let Some(sh) = shell_for_notification(Some(notification.as_ref())) {
+                crate::shell::set_active_window(sh.id);
+            }
+        }
+
+        /// 关一个窗口 = 停掉它的页面并移出注册表；最后一个窗口由
+        /// applicationShouldTerminateAfterLastWindowClosed 收尾退出
         #[unsafe(method(liteWindowWillClose:))]
-        unsafe fn lite_window_will_close(&self, _notification: Option<&AnyObject>) {
-            let mtm = MainThreadMarker::new().unwrap();
-            NSApp(mtm).terminate(None);
+        unsafe fn lite_window_will_close(&self, notification: Option<&AnyObject>) {
+            if let Some(sh) = shell_for_notification(notification) {
+                sh.dispose();
+            }
         }
 
         /// 状态轮询（0.3s）：读 WKWebView 的 title/url/进度/前进后退同步 UI
@@ -233,7 +245,10 @@ define_class! {
 
         #[unsafe(method(litePoll:))]
         unsafe fn lite_poll(&self, _sender: Option<&AnyObject>) {
-            with_shell(|sh| sh.poll_current());
+            // 每个窗口各自轮询（后台窗口的标题/进度也要更新）
+            for sh in crate::shell::all_shells() {
+                sh.poll_current();
+            }
         }
     }
 
@@ -263,9 +278,9 @@ define_class! {
 
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         unsafe fn application_should_handle_reopen(&self, _sender: &NSApplication, _has_visible_windows: Bool) -> Bool {
-            with_shell(|sh| {
+            if let Some(sh) = crate::shell::all_shells().last() {
                 sh.window.makeKeyAndOrderFront(None);
-            });
+            }
             Bool::NO
         }
 
@@ -281,6 +296,16 @@ impl LiteAppDelegate {
         let this = LiteAppDelegate::alloc(mtm).set_ivars(());
         unsafe { msg_send![super(this), init] }
     }
+}
+
+/// NSWindow 通知的 object 是窗口本身；据此找所属 Shell（多窗口分发）
+unsafe fn shell_for_notification(
+    notification: Option<&AnyObject>,
+) -> Option<std::rc::Rc<crate::shell::Shell>> {
+    let n = notification?;
+    let obj: Option<&AnyObject> = msg_send![n, object];
+    let win: &objc2_app_kit::NSWindow = obj?.downcast_ref()?;
+    crate::shell::shell_for_window(win)
 }
 
 pub fn setup_application() {

@@ -102,6 +102,8 @@ impl Tab {
 }
 
 pub struct Shell {
+    /// 窗口稳定 ID（注册表/活动窗分发用）
+    pub id: u64,
     pub window: Retained<NSWindow>,
     pub tabbar: Retained<TabBar>,
     /// 内容区容器（WKWebView 的父视图）
@@ -164,11 +166,74 @@ pub struct Shell {
 }
 
 thread_local! {
-    pub static SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+    /// 多窗口注册表：每个窗口一个 Shell；with_shell 取活动窗口
+    static WINDOWS: RefCell<Vec<Rc<Shell>>> = RefCell::new(Vec::new());
+    static ACTIVE: Cell<u64> = const { Cell::new(0) };
+    static NEXT_WINDOW_ID: Cell<u64> = const { Cell::new(1) };
+    /// 进程级共享的内存模式 data store：多窗口共享登录态/缓存（浏览器语义）
+    static MEMORY_STORE: RefCell<Option<Retained<WKWebsiteDataStore>>> = const { RefCell::new(None) };
+    /// 收藏全进程一份：任一窗口增删，其它窗口的收藏栏刷新即可见
+    static GLOBAL_BOOKMARKS: RefCell<Option<Rc<Bookmarks>>> = const { RefCell::new(None) };
+    /// 全局鼠标监听只装一次，按事件所属窗口分发
+    static BM_MONITOR: RefCell<Option<Retained<objc2::runtime::AnyObject>>> = const { RefCell::new(None) };
 }
 
+/// 全部窗口（后台窗口的轮询/回调用）
+pub fn all_shells() -> Vec<Rc<Shell>> {
+    WINDOWS.with(|w| w.borrow().clone())
+}
+
+/// 活动窗口的 Shell；没有活动记录时取最近一个
+pub fn active_shell() -> Option<Rc<Shell>> {
+    WINDOWS.with(|w| {
+        let ws = w.borrow();
+        let active = ACTIVE.with(|a| a.get());
+        ws.iter()
+            .find(|s| s.id == active)
+            .cloned()
+            .or_else(|| ws.last().cloned())
+    })
+}
+
+/// 面板/工具栏/菜单命令作用于活动窗口。
+/// 注意：先 clone 出 Rc 再调闭包——闭包内可能关窗/改注册表，不能持有借用。
 pub fn with_shell<R>(f: impl FnOnce(&Shell) -> R) -> Option<R> {
-    SHELL.with(|s| s.borrow().as_deref().map(f))
+    active_shell().map(|sh| f(&sh))
+}
+
+pub fn set_active_window(id: u64) {
+    ACTIVE.with(|a| a.set(id));
+}
+
+pub fn shell_for_window(win: &NSWindow) -> Option<Rc<Shell>> {
+    let p = win as *const NSWindow;
+    WINDOWS.with(|w| {
+        w.borrow()
+            .iter()
+            .find(|s| std::ptr::eq(Retained::as_ptr(&s.window), p))
+            .cloned()
+    })
+}
+
+/// 后台窗口的页面回调不能误投活动窗：按 webview 跨窗定位所属 Shell
+pub fn shell_for_webview(wv: &WKWebView) -> Option<Rc<Shell>> {
+    all_shells()
+        .into_iter()
+        .find(|sh| sh.tab_for_webview(wv).is_some())
+}
+
+pub fn with_shell_for_webview<R>(wv: &WKWebView, f: impl FnOnce(&Shell) -> R) -> Option<R> {
+    shell_for_webview(wv).map(|sh| f(&sh))
+}
+
+fn register_shell(sh: &Rc<Shell>) {
+    WINDOWS.with(|w| w.borrow_mut().push(sh.clone()));
+    set_active_window(sh.id);
+}
+
+/// 窗口关闭：移出注册表（页面已由 shutdown_pages 停掉）
+pub fn unregister_shell(id: u64) {
+    WINDOWS.with(|w| w.borrow_mut().retain(|s| s.id != id));
 }
 
 /// 读某个已安装应用的真实版本（/Applications 或 ~/Applications 下的 `<app>.app`）；
@@ -241,7 +306,7 @@ define_class! {
             if event.r#type() == NSEventType::KeyDown {
                 let chars = event.charactersIgnoringModifiers().map(|s| s.to_string());
                 if is_cmd_w(event.modifierFlags(), chars.as_deref(), event.keyCode()) {
-                    with_shell(|sh| sh.close_current_tab());
+                    shell_for_window(self).map(|sh| sh.close_current_tab());
                     return;
                 }
             }
@@ -258,14 +323,14 @@ define_class! {
                     | NSEventType::ScrollWheel
             ) {
                 let p = event.locationInWindow();
-                if with_shell(|sh| sh.click_guard(p)).unwrap_or(false) {
+                if shell_for_window(self).map(|sh| sh.click_guard(p)).unwrap_or(false) {
                     return;
                 }
             }
             // 任一抽屉显示且没固定时，点页面其它区域就收起（三个工具按钮交给它们自己切换）
             if event.r#type() == NSEventType::LeftMouseDown {
                 let p = event.locationInWindow();
-                let hide = with_shell(|sh| {
+                let hide = shell_for_window(self).map(|sh| {
                     if sh.drawer_pinned.get() || !sh.any_drawer_visible() {
                         return false;
                     }
@@ -309,7 +374,7 @@ define_class! {
                 })
                 .unwrap_or(false);
                 if hide {
-                    with_shell(|sh| {
+                    shell_for_window(self).map(|sh| {
                         sh.download_drawer.setHidden(true);
                         sh.bookmarks_drawer.setHidden(true);
                         sh.history_drawer.setHidden(true);
@@ -728,15 +793,32 @@ impl Shell {
         sh
     }
 
+    /// 在指定位置/尺寸建壳并显示（撕离出的新窗口用）
+    pub fn create_at(initial_url: &str, origin: NSPoint, size: NSSize) -> Rc<Shell> {
+        let sh = Shell::build_at(initial_url, origin, size);
+        sh.window.makeKeyAndOrderFront(None);
+        sh
+    }
+
     /// 建好壳但窗口不上屏（给不上屏的自检用）。显示窗口那一步留给 create
     pub fn build(initial_url: &str) -> Rc<Shell> {
+        Shell::build_at(initial_url, NSPoint::new(0.0, 0.0), NSSize::new(1200.0, 800.0))
+    }
+
+    pub fn build_at(initial_url: &str, origin: NSPoint, size: NSSize) -> Rc<Shell> {
         let mtm = MainThreadMarker::new().unwrap();
         let prefs = Prefs::load();
-        let (w, h) = (1200.0, 800.0);
+        let (w, h) = (size.width, size.height);
 
-        // data store：隐私模式纯内存零落盘；磁盘模式保留登录态
+        // data store：隐私模式纯内存零落盘（进程级共享，多窗口同登录态）；磁盘模式保留登录态
         let data_store = if prefs.cache_backend == "memory" {
-            unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) }
+            MEMORY_STORE.with(|m| {
+                let mut slot = m.borrow_mut();
+                slot.get_or_insert_with(|| unsafe {
+                    WKWebsiteDataStore::nonPersistentDataStore(mtm)
+                })
+                .clone()
+            })
         } else {
             unsafe { WKWebsiteDataStore::defaultDataStore(mtm) }
         };
@@ -745,7 +827,7 @@ impl Shell {
             // 子类不自动继承父类的构造方法，按 Objective-C 的写法直接调同一个构造器
             let window: Retained<LiteWindow> = msg_send![
                 super(LiteWindow::alloc(mtm).set_ivars(())),
-                initWithContentRect: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)),
+                initWithContentRect: NSRect::new(origin, NSSize::new(w, h)),
                 styleMask: NSWindowStyleMask::Titled
                     | NSWindowStyleMask::Closable
                     | NSWindowStyleMask::Miniaturizable
@@ -930,7 +1012,13 @@ impl Shell {
         } else {
             None
         };
+        let window_id = NEXT_WINDOW_ID.with(|n| {
+            let id = n.get();
+            n.set(id + 1);
+            id
+        });
         let sh = Rc::new(Shell {
+            id: window_id,
             window,
             tabbar,
             content,
@@ -960,7 +1048,9 @@ impl Shell {
             bm_timer: RefCell::new(None),
             bm_monitor: RefCell::new(None),
             status,
-            bookmarks: Bookmarks::new(),
+            bookmarks: GLOBAL_BOOKMARKS.with(|b| {
+                b.borrow_mut().get_or_insert_with(Bookmarks::new).clone()
+            }),
             history: RefCell::new(history),
             last_recorded: RefCell::new((String::new(), String::new())),
             tabs: RefCell::new(Vec::new()),
@@ -969,7 +1059,7 @@ impl Shell {
             data_store,
             poll_timer: RefCell::new(None),
         });
-        SHELL.with(|s| *s.borrow_mut() = Some(sh.clone()));
+        register_shell(&sh);
 
         // 内存缓存模式下把上次加密保存的 Cookie 灌回去，再开始加载页面
         crate::cookies::import_blocking(&sh.data_store);
@@ -980,9 +1070,67 @@ impl Shell {
         sh.apply_layout();
         sh.refresh_bookmark_bar();
         crate::adblock::init();
-        sh.new_tab(initial_url);
+        // 空 url = 撕离出的空壳：标签由移交方放入，不新建
+        if !initial_url.is_empty() {
+            sh.new_tab(initial_url);
+        }
         sh.start_polling();
         sh
+    }
+
+    /// 把第 idx 个标签撕离成独立窗口：归属/两侧 current 由通用引擎决策，
+    /// WKWebView 同实例移交给新窗口（不重载、保页面状态）。
+    /// 返回新窗口；页面全屏中拒绝（全屏占用宿主窗口）。
+    pub fn tear_off_tab(&self, idx: usize) -> Option<Rc<Shell>> {
+        if self
+            .window
+            .styleMask()
+            .contains(objc2_app_kit::NSWindowStyleMask::FullScreen)
+        {
+            return None;
+        }
+        let tab = self.tabs.borrow().get(idx).cloned()?;
+        let snapshot: Vec<(u64, String)> = self
+            .tabs
+            .borrow()
+            .iter()
+            .map(|t| (t.id, t.url.borrow().clone()))
+            .collect();
+        let engine = lite_core::session::Engine::new();
+        let src = engine.window_from(&snapshot, self.current.get());
+        let dst = engine.tear_off(tab.id, src.id)?;
+
+        // 写回源窗：移除标签 + 引擎修正后的 current
+        self.tabs.borrow_mut().remove(idx);
+        let src_cur = src.current.get();
+        if self.tabs.borrow().is_empty() {
+            // 最后一个标签被拖走：源窗关闭（注册表收尾）
+            self.dispose();
+            self.window.close();
+        } else {
+            self.switch_tab(src_cur);
+            self.apply_layout();
+            self.tabbar.setNeedsDisplay(true);
+        }
+
+        // 新窗口：鼠标处、尺寸同源窗；放入标签并接管视图
+        let mouse = objc2_app_kit::NSEvent::mouseLocation();
+        let size = self.window.frame().size;
+        let origin = NSPoint::new(mouse.x - 80.0, mouse.y - 60.0);
+        let sh = Shell::build_at("", origin, size);
+        sh.tabs.borrow_mut().push(tab.clone());
+        if let Some(w) = tab.webview() {
+            w.removeFromSuperview();
+            sh.content.addSubview(&w);
+        }
+        tab.last_active.set(std::time::Instant::now());
+        sh.switch_tab(0);
+        sh.apply_layout();
+        if self.window.isVisible() {
+            sh.window.makeKeyAndOrderFront(None);
+        }
+        let _ = dst; // 会话快照仅用于决策，视图状态以壳为准
+        Some(sh)
     }
 
     /// 工具栏/地址栏 target 指向 NSApp.delegate()
@@ -1674,12 +1822,45 @@ impl Shell {
         let tabs = self.tabs.borrow();
         if tabs.is_empty() {
             drop(tabs);
-            objc2_app_kit::NSApp(MainThreadMarker::new().unwrap()).terminate(None);
+            // 多窗口：关本窗而不是退进程；若这是最后一个窗口则退出应用
+            // （与红按钮路径的 ShouldTerminateAfterLastWindowClosed 语义一致，
+            // 且不依赖 delegate 在场——exit_selftest 的子进程不装 delegate）
+            self.dispose();
+            if all_shells().is_empty() {
+                objc2_app_kit::NSApp(MainThreadMarker::new().unwrap()).terminate(None);
+            } else {
+                self.window.close();
+            }
             return;
         }
         let next = idx.min(tabs.len() - 1);
         drop(tabs);
         self.switch_tab(next);
+    }
+
+    /// 窗口销毁清理（幂等）：停页面、落盘 Cookie、移出注册表。
+    /// 关最后标签与用户点红按钮两条路径共用；offscreen 窗口 close()
+    /// 不发 willClose 通知，所以不能只依赖通知做清理。
+    pub fn dispose(&self) {
+        self.shutdown_pages();
+        self.tabs.borrow_mut().clear();
+        crate::cookies::flush_blocking(&self.data_store);
+        unregister_shell(self.id);
+    }
+
+    /// 窗口关闭时停掉它全部标签的页面（后台窗口的音视频不能继续播）
+    pub fn shutdown_pages(&self) {
+        let tabs: Vec<Rc<Tab>> = self.tabs.borrow().clone();
+        for t in tabs {
+            if let Some(w) = t.webview() {
+                unsafe {
+                    w.setNavigationDelegate(None);
+                    w.stopLoading();
+                    w.removeFromSuperview();
+                    Self::shut_down_page(&w);
+                }
+            }
+        }
     }
 
     /// 关掉一个标签的页面。
@@ -2016,11 +2197,18 @@ impl Shell {
 
     /// 本地鼠标移动监听：不依赖窗口子视图（鼠标在网页上也能收到）
     pub fn install_bm_monitor(&self) {
+        // 监听是进程级的：只装一次，按事件所属窗口分发（多窗口各自调度收藏栏）
+        if BM_MONITOR.with(|m| m.borrow().is_some()) {
+            return;
+        }
         let block = block2::RcBlock::new(|event: NonNull<objc2_app_kit::NSEvent>| {
             let e = unsafe { event.as_ref() };
             if e.r#type() == NSEventType::MouseMoved {
                 let p = e.locationInWindow();
-                with_shell(|sh| sh.note_mouse_position(p));
+                let mtm = MainThreadMarker::new().unwrap();
+                if let Some(win) = e.window(mtm) {
+                    shell_for_window(&win).map(|sh| sh.note_mouse_position(p));
+                }
             }
             event.as_ptr()
         });
@@ -2030,7 +2218,8 @@ impl Shell {
                 &block,
             )
         };
-        *self.bm_monitor.borrow_mut() = token;
+        *self.bm_monitor.borrow_mut() = token.clone();
+        BM_MONITOR.with(|m| *m.borrow_mut() = token);
     }
 
     /// 根据鼠标位置决定收藏栏展开/保持/计划收起
@@ -2194,8 +2383,9 @@ impl Shell {
         if self.bm_timer.borrow().is_some() {
             return;
         }
-        let block = block2::RcBlock::new(|_timer: NonNull<objc2_foundation::NSTimer>| {
-            with_shell(|sh| sh.tick_bookmark_bar_anim());
+        let win = self.window.clone();
+        let block = block2::RcBlock::new(move |_timer: NonNull<objc2_foundation::NSTimer>| {
+            shell_for_window(&win).map(|sh| sh.tick_bookmark_bar_anim());
         });
         let timer = unsafe {
             objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(

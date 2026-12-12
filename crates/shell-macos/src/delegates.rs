@@ -8,7 +8,7 @@
 //! 新标签——洛谷首页的闸门页 window.open("/", "_self") 因此被当成了地址栏输入"/"，变成搜索
 //! （examples/window_open_selftest.rs 守着这条路）。
 
-use crate::shell::with_shell;
+use crate::shell::with_shell_for_webview;
 use block2::DynBlock;
 use objc2::{
     define_class, msg_send,
@@ -40,7 +40,7 @@ define_class! {
     impl LiteNavDelegate {
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
         unsafe fn did_start(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
-            with_shell(|sh| {
+            with_shell_for_webview(web_view, |sh| {
                 if let Some(t) = sh.tab_for_webview(web_view) {
                     t.loading.set(true);
                 }
@@ -50,7 +50,7 @@ define_class! {
         /// 主框架提交：立即同步地址栏（点击收藏、重定向都不会再停在旧地址）
         #[unsafe(method(webView:didCommitNavigation:))]
         unsafe fn did_commit(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
-            with_shell(|sh| {
+            with_shell_for_webview(web_view, |sh| {
                 sh.sync_url_now(web_view);
                 if let Some(t) = sh.tab_for_webview(web_view) {
                     crate::favicon::reset(&t, web_view);
@@ -61,7 +61,7 @@ define_class! {
 
         #[unsafe(method(webView:didFinishNavigation:))]
         unsafe fn did_finish(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
-            with_shell(|sh| {
+            with_shell_for_webview(web_view, |sh| {
                 if let Some(t) = sh.tab_for_webview(web_view) {
                     t.loading.set(false);
                     // 导航完成：记录到加密历史（内部页/重复访问由 History 自己过滤）
@@ -78,7 +78,7 @@ define_class! {
             _navigation: Option<&WKNavigation>,
             error: &NSError,
         ) {
-            with_shell(|sh| {
+            with_shell_for_webview(web_view, |sh| {
                 if let Some(t) = sh.tab_for_webview(web_view) {
                     t.loading.set(false);
                 }
@@ -135,7 +135,7 @@ define_class! {
                     .map(|s| s.to_string())
                     .unwrap_or_default();
                 if !url.is_empty() {
-                    with_shell(|sh| {
+                    with_shell_for_webview(web_view, |sh| {
                         sh.apply_ua_for_navigation(web_view, &url);
                         if !action.shouldPerformDownload() {
                             crate::adblock::init();
@@ -209,7 +209,7 @@ define_class! {
         #[unsafe(method(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
         unsafe fn create_web_view(
             &self,
-            _web_view: &WKWebView,
+            web_view: &WKWebView,
             configuration: &WKWebViewConfiguration,
             navigation_action: &WKNavigationAction,
             _window_features: &WKWindowFeatures,
@@ -220,7 +220,7 @@ define_class! {
                 .and_then(|u| u.absoluteString())
                 .map(|s| s.to_string())
                 .unwrap_or_default();
-            with_shell(|sh| sh.new_tab_for_navigation(configuration, &url))
+            with_shell_for_webview(web_view, |sh| sh.new_tab_for_navigation(configuration, &url))
                 .map(Retained::autorelease_ptr)
                 .unwrap_or(std::ptr::null_mut())
         }

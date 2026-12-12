@@ -181,6 +181,7 @@ define_class! {
         /// 左键拖拽：在标签上拖动时重排标签
         #[unsafe(method(mouseDragged:))]
         unsafe fn mouse_dragged(&self, event: &NSEvent) {
+            // 手动窗体拖动仅离屏自检走（真机走 performWindowDragWithEvent 原生循环）
             if let Some((start_mouse, origin)) = self.ivars().win_drag.get() {
                 if let Some(win) = self.window() {
                     let cur = event.locationInWindow();
@@ -415,12 +416,18 @@ impl TabBar {
                 } else {
                     let n = self.own_shell().map(|sh| sh.tabs.borrow().len()).unwrap_or(0);
                     if n == 1 {
-                        // 只有一个标签：拖标签 = 拖窗体（Chrome 语义），不撕离、不关窗
+                        // 只有一个标签：拖标签 = 拖窗体（Chrome 语义），不撕离、不关窗。
+                        // 真机走系统原生拖拽循环（平滑、带贴靠/调度集成）；手动
+                        // setFrameOrigin 的坐标会随窗口移动形成反馈振荡→剧烈抖动。
+                        // 离屏（自检）系统拖拽循环无法驱动，保留手动路径。
                         if let Some(win) = self.window() {
-                            // 窗口坐标差与屏幕坐标差平移不变，且不受离屏窗口换算影响
-                            self.ivars()
-                                .win_drag
-                                .set(Some((event.locationInWindow(), win.frame().origin)));
+                            if win.isVisible() {
+                                win.performWindowDragWithEvent(event);
+                            } else {
+                                self.ivars()
+                                    .win_drag
+                                    .set(Some((event.locationInWindow(), win.frame().origin)));
+                            }
                         }
                     } else {
                         let w = tab_width(n, self.bounds().size.width);
@@ -436,6 +443,8 @@ impl TabBar {
                 if let Some(win) = self.window() {
                     if event.clickCount() == 2 {
                         win.zoom(None);
+                    } else if win.isVisible() {
+                        win.performWindowDragWithEvent(event);
                     } else {
                         self.ivars()
                             .win_drag

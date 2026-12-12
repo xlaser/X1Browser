@@ -857,9 +857,12 @@ impl Shell {
             window.setTitlebarAppearsTransparent(true);
             window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
             window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
-            // 禁止 AppKit 在透明标题栏区域自动拖动窗口：标签拖拽排序必须由 TabBar
-            // 自己处理；窗口拖动由 TabBar 的空白/手柄区域用鼠标位移手动实现。
-            window.setMovable(false);
+            // 标签拖拽排序/撕离由 TabBar 自己处理（视图 mouseDownCanMoveWindow=NO
+            // 挡住系统自动拖动）；窗体拖动由 TabBar 显式 performWindowDragWithEvent
+            // 走系统原生拖拽循环。
+            // 允许原生窗体拖动（performWindowDragWithEvent 走系统拖拽循环，平滑不抖）；
+            // 标签栏视图 mouseDownCanMoveWindow=NO 防止系统抢走标签拖拽/撕离
+            window.setMovable(true);
             window.center();
 
             let root = FlippedView::new(mtm);

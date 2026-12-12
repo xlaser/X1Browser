@@ -21,13 +21,15 @@ use objc2_app_kit::{
     NSForegroundColorAttributeName, NSImage, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSStringDrawing,
 };
-use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSDictionary, NSCopying, NSPoint, NSRect, NSSize, NSString};
 use std::cell::{Cell, RefCell};
 
 pub const TABBAR_H: f64 = 36.0;
 /// 左侧留给窗口红黄绿按钮的宽度（三个按钮约占 x 7–61）
 const LEFT_INSET: f64 = 78.0;
 const PLUS_W: f64 = 36.0;
+/// 溢出收纳按钮（Chrome 式 chevron）宽度
+const CHEVRON_W: f64 = 28.0;
 const CLOSE_W: f64 = 22.0;
 const ICON_SIZE: f64 = 16.0;
 const ICON_GAP: f64 = 6.0;
@@ -54,6 +56,8 @@ pub enum Target {
     Grip,
     /// 尾随 "+"
     Plus,
+    /// 溢出收纳 chevron（隐藏标签下拉菜单）
+    Chevron,
     /// 第 i 个标签的关闭 ×
     Close(i32),
     /// 第 i 个标签的标签体
@@ -80,6 +84,8 @@ pub struct Ivars {
     merge_hover: Cell<Option<usize>>,
     /// 右键命中的标签下标（子菜单动作取它，子菜单项 tag 是窗口 id）
     context_idx: Cell<i32>,
+    /// 可见窗起始下标（溢出时滚动偏移；render 自动归一化含 current）
+    scroll: Cell<usize>,
 }
 
 const GRIP_W: f64 = 18.0;
@@ -175,6 +181,8 @@ define_class! {
             } else {
                 None
             };
+            self.sync_scroll();
+            let sc = self.ivars().scroll.get();
             render(
                 &titles,
                 &icons,
@@ -182,6 +190,7 @@ define_class! {
                 hover,
                 drag,
                 self.ivars().merge_hover.get(),
+                sc,
                 self.bounds(),
             );
         }
@@ -242,7 +251,7 @@ define_class! {
                     && rp.y < f.origin.y + f.size.height
                 {
                     let n_other = other.tabs.borrow().len();
-                    hit_target = Some((other.id, drop_index(rp.x, n_other, f.size.width)));
+                    hit_target = Some((other.id, drop_index(rp.x, n_other, f.size.width, other.tabbar.scroll_get())));
                     break;
                 }
             }
@@ -276,7 +285,7 @@ define_class! {
                 self.ivars().tear.set(false);
                 self.hide_ghost();
             }
-            let to = drop_index(p.x, n, self.bounds().size.width);
+            let to = drop_index(p.x, n, self.bounds().size.width, self.ivars().scroll.get());
             if to as i32 != from {
                 self.own_shell().map(|sh| sh.move_tab(from as usize, to));
                 self.ivars().press.set(Some((to as i32, sx, sy)));
@@ -327,7 +336,7 @@ define_class! {
         unsafe fn right_mouse_down(&self, event: &NSEvent) {
             let p = self.convertPoint_fromView(event.locationInWindow(), None);
             let n = self.own_shell().map(|sh| sh.tabs.borrow().len()).unwrap_or(0);
-            let Target::Tab(i) = target_for(p.x, n, self.bounds().size.width) else {
+            let Target::Tab(i) = target_for(p.x, n, self.bounds().size.width, self.ivars().scroll.get()) else {
                 let _: () = msg_send![super(self), rightMouseDown: event];
                 return;
             };
@@ -409,6 +418,17 @@ define_class! {
                     .map(|s| s.tabs.borrow().len())
                     .unwrap_or(0);
                 self.own_shell().map(|sh| sh.merge_tab_into(idx as usize, tid, at));
+            }
+        }
+
+        /// 溢出菜单选中：切换到该标签（render 会自动把它滚进可见范围）
+        #[unsafe(method(overflowSelect:))]
+        unsafe fn overflow_select(&self, sender: Option<&objc2_app_kit::NSMenuItem>) {
+            if let Some(item) = sender {
+                let i = item.tag();
+                if i >= 0 {
+                    self.own_shell().map(|sh| sh.switch_tab(i as usize));
+                }
             }
         }
 
@@ -530,6 +550,41 @@ impl TabBar {
         }
     }
 
+    /// 归一化滚动偏移（含 current）；render 与自检共用
+    pub fn sync_scroll(&self) {
+        let (n, current) = self.own_shell().map(|sh| (sh.tabs.borrow().len(), sh.current.get())).unwrap_or((0,0));
+        let lay = tab_layout(n, self.bounds().size.width);
+        let sc = normalize_scroll(n, lay.visible, current, self.ivars().scroll.get());
+        self.ivars().scroll.set(sc);
+    }
+
+    /// 可见窗起始下标（跨窗合并命中判定用）
+    pub fn scroll_get(&self) -> usize {
+        self.ivars().scroll.get()
+    }
+
+    /// 自检用：(宽度, 可见数, 是否溢出, 滚动偏移)
+    #[allow(dead_code)]
+    pub fn debug_tab_layout(&self) -> (f64, usize, bool, usize) {
+        let n = self.own_shell().map(|sh| sh.tabs.borrow().len()).unwrap_or(0);
+        let lay = tab_layout(n, self.bounds().size.width);
+        (lay.w, lay.visible, lay.overflow, self.ivars().scroll.get())
+    }
+
+    /// 自检用：溢出菜单（不弹出，避免模态阻塞）
+    #[allow(dead_code)]
+    pub fn debug_overflow_menu(&self) -> Retained<objc2_app_kit::NSMenu> {
+        let (titles, icons) = self.own_shell().map(|sh| {
+            let tabs = sh.tabs.borrow();
+            (
+                tabs.iter().map(|t| t.title.borrow().clone()).collect::<Vec<String>>(),
+                tabs.iter().map(|t| t.favicon.borrow().clone()).collect::<Vec<Option<Retained<NSImage>>>>(),
+            )
+        }).unwrap_or_default();
+        let lay = tab_layout(titles.len(), self.bounds().size.width);
+        build_overflow_menu(MainThreadMarker::new().unwrap(), &titles, &icons, self.ivars().scroll.get(), lay.visible)
+    }
+
     /// 自检用：插入指示线下标（bin 内 render 直接读 ivars）
     #[allow(dead_code)]
     pub fn merge_hover(&self) -> Option<usize> {
@@ -564,6 +619,7 @@ impl TabBar {
             merge_target: Cell::new(None),
             merge_hover: Cell::new(None),
             context_idx: Cell::new(0),
+            scroll: Cell::new(0),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -581,6 +637,19 @@ impl TabBar {
                     let home = sh.prefs.borrow().homepage.clone();
                     sh.new_tab(&home);
                 });
+            }
+            Target::Chevron => {
+                let (titles, icons) = self.own_shell().map(|sh| {
+                    let tabs = sh.tabs.borrow();
+                    (
+                        tabs.iter().map(|t| t.title.borrow().clone()).collect::<Vec<String>>(),
+                        tabs.iter().map(|t| t.favicon.borrow().clone()).collect::<Vec<Option<Retained<NSImage>>>>(),
+                    )
+                }).unwrap_or_default();
+                let lay = tab_layout(titles.len(), self.bounds().size.width);
+                let sc = self.ivars().scroll.get();
+                let menu = build_overflow_menu(MainThreadMarker::new().unwrap(), &titles, &icons, sc, lay.visible);
+                objc2_app_kit::NSMenu::popUpContextMenu_withEvent_forView(&menu, event, self);
             }
             Target::Close(i) => {
                 let _ = self.own_shell().map(|sh| sh.close_tab(i as usize));
@@ -604,8 +673,9 @@ impl TabBar {
                             }
                         }
                     } else {
-                        let w = tab_width(n, self.bounds().size.width);
-                        self.ivars().grab_dx.set(p.x - (TAB_START + i as f64 * w));
+                        let lay = tab_layout(n, self.bounds().size.width);
+                        let sc = self.ivars().scroll.get();
+                        self.ivars().grab_dx.set(p.x - (TAB_START + (i as usize - sc) as f64 * lay.w));
                         self.ivars().press.set(Some((i, p.x, p.y)));
                         let _ = self.own_shell().map(|sh| sh.switch_tab(i as usize));
                     }
@@ -630,7 +700,7 @@ impl TabBar {
     /// 点 p（视图坐标）对应的点击目标
     unsafe fn target_at(&self, p: NSPoint) -> Target {
         let n = self.own_shell().map(|sh| sh.tabs.borrow().len()).unwrap_or(0);
-        target_for(p.x, n, self.bounds().size.width)
+        target_for(p.x, n, self.bounds().size.width, self.ivars().scroll.get())
     }
 
     /// 鼠标实时位置 → hover 目标，并写回缓存。视图未入窗口 / 鼠标在栏外 → None
@@ -724,6 +794,7 @@ unsafe fn render(
     hover: Target,
     drag: Option<(usize, f64, f64)>,
     merge_hover: Option<usize>,
+    scroll: usize,
     bounds: NSRect,
 ) {
     let (ox, oy) = (bounds.origin.x, bounds.origin.y);
@@ -753,15 +824,18 @@ unsafe fn render(
     }
 
     let n = titles.len();
-    let w = tab_width(n, bounds.size.width);
-    for (i, title) in titles.iter().enumerate() {
+    let lay = tab_layout(n, bounds.size.width);
+    let w = lay.w;
+    let end = (scroll + lay.visible).min(n);
+    for i in scroll..end {
+        let title = &titles[i];
         if drag.map(|(d, _, _)| d) == Some(i) {
             continue; // 被拖的标签画在最上层，原位留空
         }
         let active = i == current;
         let on_tab = matches!(hover, Target::Tab(j) | Target::Close(j) if j == i as i32);
         let s = shape(active);
-        let x = ox + TAB_START + i as f64 * w;
+        let x = ox + TAB_START + (i - scroll) as f64 * w;
         // 页签底色：激活 = 工具栏色；非激活悬停提亮；其余浅灰
         let color = if active {
             rgb(CHROME_BG)
@@ -816,22 +890,38 @@ unsafe fn render(
             &close,
         );
     }
+    // 溢出收纳 chevron（Chrome 式 »）：悬停提亮底
+    if lay.overflow {
+        if hover == Target::Chevron {
+            rgb(TAB_HOVER).setFill();
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                NSRect::new(NSPoint::new(ox + lay.chevron_x + 2.0, oy + 6.0), NSSize::new(CHEVRON_W - 4.0, TABBAR_H - 10.0)),
+                6.0, 6.0,
+            ).fill();
+        }
+        let cc = if hover == Target::Chevron { NSColor::systemBlueColor() } else { gray(0.4) };
+        draw_text("»", ox + lay.chevron_x + 8.0, oy + 7.0, 16.0, &cc);
+    }
     // "+"：悬停变系统蓝
     let plus = if hover == Target::Plus {
         NSColor::systemBlueColor()
     } else {
         gray(0.4)
     };
-    draw_text("+", ox + TAB_START + n as f64 * w + 12.0, oy + 8.0, 16.0, &plus);
+    draw_text("+", ox + lay.plus_x + 12.0, oy + 8.0, 16.0, &plus);
 
     // 合并插入指示线：外部拖拽悬停时目标槽位边界的蓝色竖线
     if let Some(mi) = merge_hover {
-        let x = ox + TAB_START + mi as f64 * w;
+        if mi < scroll || mi >= end {
+            // 指示线在可见范围外不画
+        } else {
+        let x = ox + TAB_START + (mi - scroll) as f64 * w;
         NSColor::systemBlueColor().setFill();
         NSBezierPath::fillRect(NSRect::new(
             NSPoint::new(x - 1.0, oy + 4.0),
             NSSize::new(2.0, TABBAR_H - 8.0),
         ));
+        }
     }
 
     // 拖动中的标签：跟随鼠标、浮起、带阴影
@@ -1009,51 +1099,133 @@ pub(crate) fn default_favicon() -> Retained<NSImage> {
 }
 
 /// 标签宽度：n×max ≤ 可用（扣除左侧按钮位和 +）→ 全用 max；否则均分 clamp[min,max]
-fn tab_width(n: usize, total: f64) -> f64 {
+/// 溢出标签下拉菜单（Chrome 式）：列出可见范围外的标签；NSMenu 超高时
+/// 原生自动出滚动箭头，不会超出屏幕下端。
+fn build_overflow_menu(
+    mtm: MainThreadMarker,
+    titles: &[String],
+    icons: &[Option<Retained<NSImage>>],
+    scroll: usize,
+    visible: usize,
+) -> Retained<objc2_app_kit::NSMenu> {
+    let menu = objc2_app_kit::NSMenu::new(mtm);
+    let n = titles.len();
+    let end = (scroll + visible).min(n);
+    unsafe {
+    for i in 0..n {
+        if i >= scroll && i < end {
+            continue;
+        }
+        let title = if titles[i].is_empty() { "新标签页".to_string() } else { titles[i].clone() };
+        let item = objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
+            objc2_app_kit::NSMenuItem::alloc(mtm),
+            &NSString::from_str(&title),
+            Some(sel!(overflowSelect:)),
+            &NSString::from_str(""),
+        );
+        item.setTag(i as isize);
+        if let Some(icon) = icons.get(i).and_then(|x| x.as_ref()) {
+            let img = icon.copy();
+            img.setSize(NSSize::new(16.0, 16.0));
+            item.setImage(Some(&img));
+        }
+        menu.addItem(&item);
+    }
+    }
+    menu
+}
+
+/// 标签条布局：可见数/宽度/溢出/chevron 与 plus 位置。
+/// 装得下就均分（clamp 到 TAB_MIN..TAB_MAX）；装不下时可见标签用最小宽度，
+/// 其余收进 chevron 菜单——标签不会无限变窄，也不会被窗体右端截断。
+#[derive(Clone, Copy, Debug)]
+struct TabLayout {
+    w: f64,
+    visible: usize,
+    overflow: bool,
+    chevron_x: f64,
+    plus_x: f64,
+}
+fn tab_layout(n: usize, total: f64) -> TabLayout {
+    let avail0 = (total - TAB_START - PLUS_W).max(TAB_MIN);
     if n == 0 {
-        return TAB_MAX;
+        return TabLayout { w: TAB_MAX, visible: 0, overflow: false, chevron_x: TAB_START, plus_x: TAB_START };
     }
-    let avail = (total - TAB_START - PLUS_W).max(TAB_MIN);
-    if n as f64 * TAB_MAX <= avail {
-        TAB_MAX
-    } else {
-        (avail / n as f64).clamp(TAB_MIN, TAB_MAX)
+    if avail0 / n as f64 >= TAB_MIN {
+        let w = (avail0 / n as f64).clamp(TAB_MIN, TAB_MAX);
+        let end = TAB_START + n as f64 * w;
+        return TabLayout { w, visible: n, overflow: false, chevron_x: end, plus_x: end };
     }
+    let avail1 = (avail0 - CHEVRON_W).max(TAB_MIN);
+    let visible = ((avail1 / TAB_MIN) as usize).max(1).min(n);
+    let w = (avail1 / visible as f64).clamp(TAB_MIN, TAB_MAX);
+    let chevron_x = TAB_START + visible as f64 * w;
+    TabLayout { w, visible, overflow: true, chevron_x, plus_x: chevron_x + CHEVRON_W }
+}
+fn tab_width(n: usize, total: f64) -> f64 {
+    tab_layout(n, total).w
+}
+/// 滚动偏移归一化： clamp 到 [0, n-visible] 且保证 current 可见
+fn normalize_scroll(n: usize, visible: usize, current: usize, scroll: usize) -> usize {
+    if n <= visible {
+        return 0;
+    }
+    let max = n - visible;
+    let mut s = scroll.min(max);
+    if current < s {
+        s = current;
+    } else if current >= s + visible {
+        s = current - visible + 1;
+    }
+    s.min(max)
 }
 
 /// 拖拽时 x 对应要插入的标签槽位（0..n-1）
-fn drop_index(x: f64, n: usize, total: f64) -> usize {
+fn drop_index(x: f64, n: usize, total: f64, scroll: usize) -> usize {
     if n == 0 {
         return 0;
     }
+    let lay = tab_layout(n, total);
     let x = x - TAB_START;
     if x <= 0.0 {
-        return 0;
+        return scroll;
     }
-    let w = tab_width(n, total);
-    ((x / w) as usize).min(n - 1)
+    let local = ((x / lay.w) as usize).min(lay.visible.saturating_sub(1));
+    (scroll + local).min(n - 1)
 }
 
 /// 横坐标 x 处的点击目标：n 个标签、标签栏总宽 total。点击与 hover 共用同一套命中判定
-fn target_for(x: f64, n: usize, total: f64) -> Target {
+/// 自检用：命中判定公开入口
+#[allow(dead_code)]
+pub fn target_for_pub(x: f64, n: usize, total: f64, scroll: usize) -> Target {
+    target_for(x, n, total, scroll)
+}
+
+fn target_for(x: f64, n: usize, total: f64, scroll: usize) -> Target {
     if x >= LEFT_INSET && x < TAB_START {
         return Target::Grip;
+    }
+    let lay = tab_layout(n, total);
+    if lay.overflow && x >= lay.chevron_x && x < lay.chevron_x + CHEVRON_W {
+        return Target::Chevron;
+    }
+    if x >= lay.plus_x && x <= lay.plus_x + PLUS_W {
+        return Target::Plus;
     }
     let x = x - TAB_START;
     // `as i32` 向零截断，-0.5 会变成 0，所以越界判断必须放在截断之前
     if x < 0.0 {
         return Target::None;
     }
-    let w = tab_width(n, total);
-    let plus_x = n as f64 * w;
-    if x >= plus_x && x <= plus_x + PLUS_W {
-        return Target::Plus;
+    let local = (x / lay.w) as i32;
+    if local >= lay.visible as i32 {
+        return Target::None;
     }
-    let idx = (x / w) as i32;
+    let idx = scroll as i32 + local;
     if idx >= n as i32 {
         return Target::None;
     }
-    let close_x = (idx as f64 + 1.0) * w - CLOSE_W;
+    let close_x = (local as f64 + 1.0) * lay.w - CLOSE_W;
     if x >= close_x {
         Target::Close(idx)
     } else {
@@ -1258,7 +1430,7 @@ mod preview {
                 let titles: Vec<String> = titles.iter().map(|s| s.to_string()).collect();
                 let icons = vec![None; titles.len()];
                 let bar = NSRect::new(NSPoint::new(0.0, y0), NSSize::new(w, TABBAR_H));
-                render(&titles, &icons, *current, *hover, *drag, None, bar);
+                render(&titles, &icons, *current, *hover, *drag, None, 0, bar);
                 // 场景之间的分隔线
                 gray(0.85).setFill();
                 NSBezierPath::fillRect(NSRect::new(

@@ -66,8 +66,6 @@ pub struct Ivars {
     press: Cell<Option<(i32, f64, f64)>>,
     /// 是否已越过拖拽阈值
     dragging: Cell<bool>,
-    /// 窗口拖动：(按下时鼠标屏幕坐标, 窗口原点)
-    win_drag: Cell<Option<(NSPoint, NSPoint)>>,
     /// 拖动中标签的当前鼠标位置
     drag_pos: Cell<Option<NSPoint>>,
     /// 按下点相对标签左边缘的偏移
@@ -181,17 +179,6 @@ define_class! {
         /// 左键拖拽：在标签上拖动时重排标签
         #[unsafe(method(mouseDragged:))]
         unsafe fn mouse_dragged(&self, event: &NSEvent) {
-            // 手动窗体拖动仅离屏自检走（真机走 performWindowDragWithEvent 原生循环）
-            if let Some((start_mouse, origin)) = self.ivars().win_drag.get() {
-                if let Some(win) = self.window() {
-                    let cur = event.locationInWindow();
-                    win.setFrameOrigin(NSPoint::new(
-                        origin.x + (cur.x - start_mouse.x),
-                        origin.y + (cur.y - start_mouse.y),
-                    ));
-                }
-                return;
-            }
             let Some((from, sx, sy)) = self.ivars().press.get() else { return };
             let p = self.convertPoint_fromView(event.locationInWindow(), None);
             if !self.ivars().dragging.get() {
@@ -232,8 +219,7 @@ define_class! {
             let p = self.convertPoint_fromView(event.locationInWindow(), None);
             self.ivars().press.set(None);
             self.ivars().dragging.set(false);
-            self.ivars().win_drag.set(None);
-            self.ivars().drag_pos.set(None);
+                self.ivars().drag_pos.set(None);
             self.ivars().tear.set(false);
             self.hide_ghost();
             NSCursor::arrowCursor().set();
@@ -312,14 +298,6 @@ define_class! {
 }
 
 impl TabBar {
-    /// 是否正在跟踪一次按下/拖拽序列（sendEvent 据此转发 dragged/up）
-    pub fn is_tracking(&self) -> bool {
-        self.ivars().press.get().is_some()
-            || self.ivars().dragging.get()
-            || self.ivars().win_drag.get().is_some()
-            || self.ivars().tear.get()
-    }
-
     /// 本标签栏所属窗口的壳：点老窗口的标签必须作用于老窗口，
     /// 不能取活动窗（撕离后活动窗是新窗，点击瞬间 becomeKey 通知可能还没到）
     fn own_shell(&self) -> Option<Rc<Shell>> {
@@ -391,7 +369,6 @@ impl TabBar {
             target: Cell::new(Target::None),
             press: Cell::new(None),
             dragging: Cell::new(false),
-            win_drag: Cell::new(None),
             drag_pos: Cell::new(None),
             grab_dx: Cell::new(0.0),
             tear: Cell::new(false),
@@ -429,12 +406,10 @@ impl TabBar {
                         // setFrameOrigin 的坐标会随窗口移动形成反馈振荡→剧烈抖动。
                         // 离屏（自检）系统拖拽循环无法驱动，保留手动路径。
                         if let Some(win) = self.window() {
+                            // 原生系统拖拽循环（movable=false 下仍可用，探针验证）；
+                            // 离屏自检无法驱动系统循环，不驱动窗体拖动
                             if win.isVisible() {
                                 win.performWindowDragWithEvent(event);
-                            } else {
-                                self.ivars()
-                                    .win_drag
-                                    .set(Some((event.locationInWindow(), win.frame().origin)));
                             }
                         }
                     } else {
@@ -453,10 +428,6 @@ impl TabBar {
                         win.zoom(None);
                     } else if win.isVisible() {
                         win.performWindowDragWithEvent(event);
-                    } else {
-                        self.ivars()
-                            .win_drag
-                            .set(Some((event.locationInWindow(), win.frame().origin)));
                     }
                 }
             }

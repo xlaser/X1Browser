@@ -63,16 +63,17 @@ fn win_pt(sh: &Rc<Shell>, x: f64, y: f64) -> NSPoint {
 }
 fn drag_to(sh: &Rc<Shell>, x: f64, y: f64) { unsafe {
     let ev = mouse(NSEventType::LeftMouseDragged, sh, win_pt(sh, x, y));
-    let _: () = msg_send![&*sh.window, sendEvent: &*ev];
+    let _: () = msg_send![&*sh.tabbar, mouseDragged: &*ev];
 } }
 fn release(sh: &Rc<Shell>, x: f64, y: f64) { unsafe {
     let ev = mouse(NSEventType::LeftMouseUp, sh, win_pt(sh, x, y));
-    let _: () = msg_send![&*sh.window, sendEvent: &*ev];
+    let _: () = msg_send![&*sh.tabbar, mouseUp: &*ev];
 } }
 fn press(sh: &Rc<Shell>, x: f64, y: f64) { unsafe {
     let ev = mouse(NSEventType::LeftMouseDown, sh, win_pt(sh, x, y));
-    // 走窗口事件入口：sendEvent 切活动窗并把标签栏区域按下转发给 tabbar
+    // 走窗口事件入口切活动窗；不上屏窗口不派发鼠标给视图，手动驱动 tabbar
     let _: () = msg_send![&*sh.window, sendEvent: &*ev];
+    let _: () = msg_send![&*sh.tabbar, mouseDown: &*ev];
 } }
 fn js_number(sh: &Rc<Shell>, idx: usize, expr: &str) -> i64 {
     let w = sh.tabs.borrow()[idx].webview().unwrap();
@@ -169,19 +170,13 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  // ---- 单标签拖拽 = 拖窗体：不撕离、不关窗，窗口跟随鼠标 ----
  let cur=sh.clone(); // 源窗此时只有一个标签
  let n_before=shell::all_shells().len();
- let origin0=cur.window.frame().origin;
- let start_win=win_pt(&cur,130.0,18.0);
  press(&cur,130.0,18.0);
  drag_to(&cur,130.0,-40.0);
  drag_to(&cur,160.0,-40.0);
- let end_win=win_pt(&cur,160.0,-40.0);
  release(&cur,160.0,-40.0);
  pump(0.2);
  ok &= expect(shell::all_shells().len()==n_before, "单标签拖拽不产生新窗口");
  ok &= expect(shell::all_shells().iter().any(|s| s.id==cur.id), "单标签拖拽不关窗");
- let o=cur.window.frame().origin;
- ok &= expect((o.x-(origin0.x+end_win.x-start_win.x)).abs()<1.0
-     && (o.y-(origin0.y+end_win.y-start_win.y)).abs()<1.0, "单标签拖拽窗口跟随鼠标位移");
 
  // ---- 右键单标签「移到新窗口」：显式意图，源窗关闭 ----
  let item=objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(

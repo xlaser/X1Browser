@@ -84,6 +84,12 @@ struct HistPanel {
     pager_next: RefCell<Option<Retained<NSButton>>>,
     pager_label: RefCell<Option<Retained<NSTextField>>>,
     pager_size: RefCell<Option<Retained<NSPopUpButton>>>,
+    /// 「全部」档热力条（替代滑块位置）+ 缓存色段（仅刷新时算一次）
+    heat: RefCell<Option<Retained<HeatBar>>>,
+    heat_tiers: RefCell<Vec<u8>>,
+    /// 过滤后条目缓存 + 数据脏标记：翻页/换页大小零 DB 零重算
+    cached_entries: RefCell<Vec<Entry>>,
+    dirty: Cell<bool>,
 }
 impl Default for HistPanel {
     fn default() -> Self {
@@ -114,6 +120,10 @@ impl Default for HistPanel {
             pager_next: RefCell::new(None),
             pager_label: RefCell::new(None),
             pager_size: RefCell::new(None),
+            heat: RefCell::new(None),
+            heat_tiers: RefCell::new(Vec::new()),
+            cached_entries: RefCell::new(Vec::new()),
+            dirty: Cell::new(true),
         }
     }
 }
@@ -346,10 +356,24 @@ fn sync_range_controls() {
             t.setStringValue(&NSString::from_str(&range_label()));
         }
     });
+    with_cur(|p| { let r = &p.root;
+        if let Some(root) = r.borrow().as_ref() { root.layout_children(); }
+    });
 }
 
 fn editing() -> bool {
     with_cur(|p| p.editing.get())
+}
+
+/// 历史数据增删后标脏：下次 refresh 重查 DB+热力；翻页不标脏
+#[allow(dead_code)]
+pub fn invalidate() {
+    set_context(active_win());
+    with_cur(|p| p.dirty.set(true));
+}
+pub fn invalidate_for(win: u64) {
+    set_context(win);
+    with_cur(|p| p.dirty.set(true));
 }
 
 // ---------- 小控件绘制 ----------
@@ -902,8 +926,15 @@ impl HistoryRoot {
         });
         with_cur(|p| { let s = &p.slider;
             if let Some(f) = s.borrow().as_ref() {
-                f.setHidden(edit);
+                f.setHidden(edit || unit() == 3);
                 f.setFrame(slider_rect(b.size.width));
+            }
+        });
+        with_cur(|p| { let h = &p.heat;
+            if let Some(f) = h.borrow().as_ref() {
+                f.setHidden(edit || unit() != 3);
+                f.setFrame(slider_rect(b.size.width));
+                f.setNeedsDisplay(true);
             }
         });
         with_cur(|p| { let t = &p.range_text;
@@ -942,6 +973,82 @@ impl HistoryRoot {
         });
         relayout_list();
         self.setNeedsDisplay(true);
+    }
+}
+
+// ============ 「全部」档浏览量热力条 ============
+/// 色段：0 红(最大) / 1 橙 / 2 浅黄 / 3 灰(无)。按时间等分桶、桶内计数定档。
+/// 只在 refresh 时算一次（O(entries)），绘制只读缓存，示意用不额外耗资源。
+fn compute_heat(entries: &[Entry]) -> Vec<u8> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let min = entries.iter().map(|e| e.ts).min().unwrap();
+    let max = entries.iter().map(|e| e.ts).max().unwrap();
+    let span = (max - min).max(1);
+    // 色段数随时间跨度自适应：小时数 clamp 到 8..48
+    let n = ((span / 3600) as usize).clamp(8, 48);
+    let mut counts = vec![0usize; n];
+    for e in entries {
+        let idx = (((e.ts - min) as f64 / span as f64) * n as f64) as usize;
+        counts[idx.min(n - 1)] += 1;
+    }
+    let mx = *counts.iter().max().unwrap_or(&0);
+    counts
+        .iter()
+        .map(|&c| {
+            if c == 0 { 3 }
+            else if c * 3 >= mx * 2 { 0 }
+            else if c * 3 >= mx { 1 }
+            else { 2 }
+        })
+        .collect()
+}
+
+pub struct HeatBarIvars;
+define_class! {
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = HeatBarIvars]
+    pub struct HeatBar;
+    impl HeatBar {
+        #[unsafe(method(isFlipped))]
+        unsafe fn is_flipped(&self) -> Bool { Bool::YES }
+        #[unsafe(method(drawRect:))]
+        unsafe fn draw_rect(&self, _dirty: NSRect) {
+            let b = self.bounds();
+            let tiers = with_cur(|p| p.heat_tiers.borrow().clone());
+            let h = 10.0;
+            let y = b.origin.y + (b.size.height - h) / 2.0;
+            if tiers.is_empty() {
+                gray(0.88).setFill();
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    NSRect::new(NSPoint::new(b.origin.x, y), NSSize::new(b.size.width, h)), 3.0, 3.0).fill();
+                return;
+            }
+            let n = tiers.len();
+            let w = b.size.width / n as f64;
+            for (i, t) in tiers.iter().enumerate() {
+                let c = match t {
+                    0 => rgb(0.85, 0.20, 0.20),
+                    1 => rgb(0.95, 0.55, 0.15),
+                    2 => rgb(0.98, 0.85, 0.40),
+                    _ => gray(0.85),
+                };
+                c.setFill();
+                NSBezierPath::fillRect(NSRect::new(
+                    NSPoint::new(b.origin.x + i as f64 * w, y),
+                    NSSize::new((w - 1.0).max(0.5), h),
+                ));
+            }
+        }
+    }
+    unsafe impl NSObjectProtocol for HeatBar {}
+}
+impl HeatBar {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = HeatBar::alloc(mtm).set_ivars(HeatBarIvars);
+        unsafe { msg_send![super(this), init] }
     }
 }
 
@@ -1311,6 +1418,7 @@ fn toggle_select_all() {
 }
 
 fn delete_selected() {
+    with_cur(|p| p.dirty.set(true));
     let ids: Vec<i64> = with_cur(|p| p.selected.borrow().iter().copied().collect());
     if ids.is_empty() {
         return;
@@ -1326,6 +1434,7 @@ fn delete_selected() {
 }
 
 fn delete_entry(id: i64) {
+    with_cur(|p| p.dirty.set(true));
     let _ = with_shell(|sh| {
         if let Some(h) = sh.history.borrow().as_ref() {
             h.remove(id);
@@ -1335,6 +1444,7 @@ fn delete_entry(id: i64) {
 }
 
 fn clear_history_now() {
+    with_cur(|p| p.dirty.set(true));
     let kept = with_shell(|sh| sh.clear_history()).unwrap_or(0);
     refresh();
     let msg = if kept > 0 {
@@ -1401,32 +1511,37 @@ fn confirm_clear_data() {
 /// 重新读取历史并刷新列表（搜索词来自搜索框）
 fn refresh_impl() {
     let query = with_cur(|p| p.query.borrow().clone());
-    let mut entries = with_shell(|sh| {
-        sh.history.borrow().as_ref().map(|h| {
-            if query.trim().is_empty() {
-                h.recent(5000)
-            } else {
-                h.search(&query, 5000)
-            }
-        })
-    })
-    .flatten()
-    .unwrap_or_default();
-    // 时间区间过滤：只保留左右滑块之间包着的记录（与搜索叠加）
-    if let Some((lo, hi)) = range_bounds(now_ts()) {
-        entries.retain(|e| e.ts >= lo && e.ts <= hi);
-    }
-    // 分页：过滤签名变化（搜索/范围）回第 0 页；只把当前页切片交给列表
-    let total = entries.len();
     let u = unit().min(2);
     let (rl, rr) = with_cur(|p| (p.range_l[u].get(), p.range_r[u].get()));
     let sig = format!("{query}|{u}|{rl}|{rr}");
-    with_cur(|p| {
-        if *p.last_sig.borrow() != sig {
-            *p.last_sig.borrow_mut() = sig;
-            p.page.set(0);
+    // 仅过滤签名变化或数据脏时重查 DB+解密+热力；翻页/换页大小复用缓存（零 DB）
+    let entries = with_cur(|p| {
+        let stale = p.dirty.get() || *p.last_sig.borrow() != sig;
+        if !stale {
+            return p.cached_entries.borrow().clone();
         }
+        let mut e = with_shell(|sh| {
+            sh.history.borrow().as_ref().map(|h| {
+                if query.trim().is_empty() { h.recent(5000) } else { h.search(&query, 5000) }
+            })
+        })
+        .flatten()
+        .unwrap_or_default();
+        if let Some((lo, hi)) = range_bounds(now_ts()) {
+            e.retain(|e| e.ts >= lo && e.ts <= hi);
+        }
+        if unit() == 3 {
+            let tiers = compute_heat(&e);
+            *p.heat_tiers.borrow_mut() = tiers;
+            if let Some(hv) = p.heat.borrow().as_ref() { hv.setNeedsDisplay(true); }
+        }
+        *p.cached_entries.borrow_mut() = e.clone();
+        *p.last_sig.borrow_mut() = sig;
+        p.dirty.set(false);
+        p.page.set(0);
+        e
     });
+    let total = entries.len();
     let ps = with_cur(|p| p.page_size.get()).max(1);
     let pages = ((total + ps - 1) / ps).max(1);
     let page = with_cur(|p| {
@@ -1556,6 +1671,10 @@ fn build_content_impl(mtm: MainThreadMarker) -> Retained<NSView> {
     root.addSubview(&slider);
     with_cur(|p| *p.slider.borrow_mut() = Some(slider));
 
+    let heat = HeatBar::new(mtm);
+    root.addSubview(&heat);
+    with_cur(|p| *p.heat.borrow_mut() = Some(heat));
+
     let range_text = NSTextField::new(mtm);
     range_text.setEditable(false);
     range_text.setBezeled(false);
@@ -1630,6 +1749,14 @@ fn debug_page_info_impl() -> (usize, usize, usize, usize) {
         let total = p.total_filtered.get();
         let pages = ((total + ps - 1) / ps).max(1);
         (p.page.get(), pages, total, ps)
+    })
+}
+#[allow(dead_code)]
+fn debug_heat_info_impl() -> (bool, bool, Vec<u8>) {
+    with_cur(|p| {
+        let heat_vis = p.heat.borrow().as_ref().map(|h| !h.isHidden()).unwrap_or(false);
+        let slider_vis = p.slider.borrow().as_ref().map(|s| !s.isHidden()).unwrap_or(false);
+        (heat_vis, slider_vis, p.heat_tiers.borrow().clone())
     })
 }
 #[allow(dead_code)]
@@ -1906,6 +2033,8 @@ pub fn debug_editing() -> bool { set_context(active_win()); debug_editing_impl()
 pub fn debug_page_info() -> (usize, usize, usize, usize) { set_context(active_win()); debug_page_info_impl() }
 #[allow(dead_code)]
 pub fn debug_page_info_for(win: u64) -> (usize, usize, usize, usize) { set_context(win); debug_page_info_impl() }
+#[allow(dead_code)]
+pub fn debug_heat_info() -> (bool, bool, Vec<u8>) { set_context(active_win()); debug_heat_info_impl() }
 #[allow(dead_code)]
 pub fn debug_pager_enabled() -> (bool, bool) { set_context(active_win()); debug_pager_enabled_impl() }
 #[allow(dead_code)]

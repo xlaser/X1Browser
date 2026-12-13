@@ -50,6 +50,16 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  ok &= expect(pg2==0 && pa2==2 && ps2==200 && history_panel::debug_entries().len()==200, "每页200：回第0页2页");
  history_panel::debug_set_page_size(500);
  ok &= expect(history_panel::debug_page_info().1==1 && history_panel::debug_entries().len()==250, "每页500：1页全显");
+ // 「全部」档：热力条替代滑块；色段含最高档红；切时间段互斥换回滑块
+ let (hv, sv, tiers) = history_panel::debug_heat_info();
+ ok &= expect(hv && !sv && !tiers.is_empty(), "全部档：热力条显示/滑块隐藏/有色段");
+ ok &= expect(tiers.contains(&0), "存在最高浏览量红色段");
+ history_panel::debug_set_range(1, 0, 7);
+ let (hv2, sv2, _) = history_panel::debug_heat_info();
+ ok &= expect(!hv2 && sv2, "切时间段：热力条隐藏/滑块显示");
+ history_panel::debug_set_range(3, 0, 0);
+ let (hv3, sv3, _) = history_panel::debug_heat_info();
+ ok &= expect(hv3 && !sv3, "切回全部：热力条恢复");
  if ok { println!("✅ 历史分页自检全部通过"); std::process::exit(0); }
  println!("❌ 历史分页自检有失败项"); std::process::exit(1);
 });}

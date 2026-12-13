@@ -2554,6 +2554,8 @@ impl Shell {
             },
             unsafe { webview.title().map(|s| s.to_string()).unwrap_or_default() },
         );
+        // 历史新增：标脏历史面板缓存（下次 refresh 重查；翻页不受影响）
+        crate::history_panel::invalidate_for(self.id);
     }
 
     fn record_url_title(&self, url: String, title: String) {

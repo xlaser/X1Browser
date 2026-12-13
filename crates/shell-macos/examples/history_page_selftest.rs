@@ -67,6 +67,15 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  ok &= expect(buckets.windows(2).all(|w| w[0].1==w[1].0), "分桶时间连续");
  let tip=history_panel::debug_heat_tooltip(0).unwrap_or_default();
  ok &= expect(tip.contains("~") && tip.contains("条"), "悬停提示含时间范围与条数");
+ // 驱动 HeatBar mouseMoved：右侧标签应即时显示该段范围
+ let heat=sh.history_drawer_heat_for_test();
+ let hb=heat.bounds();
+ let ev=objc2_app_kit::NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+   objc2_app_kit::NSEventType::MouseMoved, objc2_foundation::NSPoint::new(hb.size.width*0.1, hb.size.height/2.0),
+   objc2_app_kit::NSEventModifierFlags::empty(), 0.0, sh.window.windowNumber(), None, 0, 0, 0.0).unwrap();
+ let _: () = objc2::msg_send![&*heat, mouseMoved: &*ev];
+ let shown=history_panel::debug_range_text();
+ ok &= expect(shown.contains("~") && shown.contains("条"), "悬停色块右侧标签即时显示范围");
  if ok { println!("✅ 历史分页自检全部通过"); std::process::exit(0); }
  println!("❌ 历史分页自检有失败项"); std::process::exit(1);
 });}

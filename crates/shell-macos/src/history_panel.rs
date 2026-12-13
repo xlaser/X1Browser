@@ -1130,9 +1130,20 @@ define_class! {
             let idx = ((p.x / w) * n as f64) as usize;
             let tip = heat_tooltip(idx.min(n - 1));
             self.setToolTip(tip.as_deref().map(|s| NSString::from_str(s)).as_deref());
+            // 即时可见反馈：把该段范围写到过滤行右侧标签（tooltip 子系统不一定触发）
+            if let Some(t) = &tip {
+                with_cur(|p| { let rt = &p.range_text;
+                    if let Some(f) = rt.borrow().as_ref() { f.setStringValue(&NSString::from_str(t)); }
+                });
+            }
         }
         #[unsafe(method(mouseExited:))]
-        unsafe fn mouse_exited(&self, _event: &NSEvent) { self.setToolTip(None); }
+        unsafe fn mouse_exited(&self, _event: &NSEvent) {
+            self.setToolTip(None);
+            with_cur(|p| { let rt = &p.range_text;
+                if let Some(f) = rt.borrow().as_ref() { f.setStringValue(&NSString::from_str(&range_label())); }
+            });
+        }
         #[unsafe(method(drawRect:))]
         unsafe fn draw_rect(&self, _dirty: NSRect) {
             let b = self.bounds();
@@ -1945,6 +1956,10 @@ fn debug_expand_impl(key: &str) {
     refresh();
 }
 #[allow(dead_code)]
+fn debug_range_text_impl() -> String {
+    with_cur(|p| p.range_text.borrow().as_ref().map(|f| f.stringValue().to_string()).unwrap_or_default())
+}
+#[allow(dead_code)]
 fn debug_heat_buckets_impl() -> Vec<(i64, i64, usize)> {
     with_cur(|p| p.heat_buckets.borrow().clone())
 }
@@ -2232,6 +2247,12 @@ pub fn debug_set_merge(on: bool) { set_context(active_win()); debug_set_merge_im
 pub fn debug_sites() -> Vec<(String, usize, bool)> { set_context(active_win()); debug_sites_impl() }
 #[allow(dead_code)]
 pub fn debug_expand(key: &str) { set_context(active_win()); debug_expand_impl(key); }
+#[allow(dead_code)]
+pub fn debug_heat_view() -> Retained<NSView> {
+    with_cur(|p| p.heat.borrow().clone().map(|h| h.into_super()).unwrap())
+}
+#[allow(dead_code)]
+pub fn debug_range_text() -> String { set_context(active_win()); debug_range_text_impl() }
 #[allow(dead_code)]
 pub fn debug_heat_buckets() -> Vec<(i64, i64, usize)> { set_context(active_win()); debug_heat_buckets_impl() }
 #[allow(dead_code)]

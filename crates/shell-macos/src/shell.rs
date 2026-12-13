@@ -1894,6 +1894,12 @@ impl Shell {
         self.switch_tab(next);
     }
 
+    /// 自检用：历史抽屉的热力条视图
+    #[allow(dead_code)]
+    pub fn history_drawer_heat_for_test(&self) -> Retained<NSView> {
+        crate::history_panel::debug_heat_view()
+    }
+
     /// 合并：把第 idx 个标签移入现有目标窗的 index 处（Chrome 拼合）。
     /// 归属/两侧 current 由通用引擎决策；WKWebView 同实例移交不重载。
     /// 源窗变空则关闭；目标窗成为活动窗。全屏窗拒绝。

@@ -47,7 +47,7 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  sh.tabbar.setNeedsDisplay(true);
  let (w, visible, overflow, _sc) = sh.tabbar.debug_tab_layout();
  ok &= expect(overflow, "窄窗出现溢出收纳");
- ok &= expect(w >= 80.0, "可见标签宽度不小于最小宽度 80");
+ ok &= expect(w >= 120.0, "可见标签宽度不小于最小宽度 120");
  ok &= expect(visible < n, "可见数小于总数");
  // chevron 命中
  let lay_chevron_x = 96.0 + visible as f64 * w;

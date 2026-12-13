@@ -35,7 +35,7 @@ const ICON_SIZE: f64 = 16.0;
 const ICON_GAP: f64 = 6.0;
 const TEXT_INSET: f64 = 10.0;
 const TAB_MAX: f64 = 200.0;
-const TAB_MIN: f64 = 80.0;
+const TAB_MIN: f64 = 120.0;
 
 /// 标签栏底色 #E3E6EB
 const BAR_BG: (f64, f64, f64) = (0.89, 0.90, 0.92);
@@ -1274,59 +1274,69 @@ mod tests {
         assert!(approx(tab_width(0, 1200.0), TAB_MAX));
         // 3 个标签装得下 → 各用最大宽
         assert!(approx(tab_width(3, 1200.0), 200.0));
-        // 12 个装不下 → 均分 (1200-96-36)/12
-        assert!(approx(tab_width(12, 1200.0), 89.0));
-        // 20 个均分已低于下限 → 卡在下限
-        assert!(approx(tab_width(20, 1200.0), TAB_MIN));
+        // 12 个装不下（均分会低于 TAB_MIN）→ 溢出：可见 8 个、各 130 宽
+        let lay12 = tab_layout(12, 1200.0);
+        assert!(lay12.overflow);
+        assert_eq!(lay12.visible, 8);
+        assert!(approx(lay12.w, 130.0));
+        assert!(lay12.w >= TAB_MIN);
+        // 20 个：可见数更少但宽度仍不低于下限
+        let lay20 = tab_layout(20, 1200.0);
+        assert!(lay20.overflow);
+        assert!(lay20.visible < 20);
+        assert!(lay20.w >= TAB_MIN);
     }
 
     #[test]
     fn hit_single_tab() {
         // 左侧按钮位不算内容；其后是标签体 / 关闭 ×（末尾 22px）/ "+"（标签后 36px）/ 更右空白
-        assert_eq!(target_for(0.0, 1, 1200.0), Target::None);
-        assert_eq!(target_for(LEFT_INSET - 1.0, 1, 1200.0), Target::None);
-        assert_eq!(target_for(LEFT_INSET + 8.0, 1, 1200.0), Target::Grip);
-        assert_eq!(target_for(TAB_START + 100.0, 1, 1200.0), Target::Tab(0));
-        assert_eq!(target_for(TAB_START + 177.0, 1, 1200.0), Target::Tab(0));
-        assert_eq!(target_for(TAB_START + 178.0, 1, 1200.0), Target::Close(0));
-        assert_eq!(target_for(TAB_START + 199.0, 1, 1200.0), Target::Close(0));
-        assert_eq!(target_for(TAB_START + 200.0, 1, 1200.0), Target::Plus);
-        assert_eq!(target_for(TAB_START + 236.0, 1, 1200.0), Target::Plus);
-        assert_eq!(target_for(TAB_START + 237.0, 1, 1200.0), Target::None);
+        assert_eq!(target_for(0.0, 1, 1200.0, 0), Target::None);
+        assert_eq!(target_for(LEFT_INSET - 1.0, 1, 1200.0, 0), Target::None);
+        assert_eq!(target_for(LEFT_INSET + 8.0, 1, 1200.0, 0), Target::Grip);
+        assert_eq!(target_for(TAB_START + 100.0, 1, 1200.0, 0), Target::Tab(0));
+        assert_eq!(target_for(TAB_START + 177.0, 1, 1200.0, 0), Target::Tab(0));
+        assert_eq!(target_for(TAB_START + 178.0, 1, 1200.0, 0), Target::Close(0));
+        assert_eq!(target_for(TAB_START + 199.0, 1, 1200.0, 0), Target::Close(0));
+        assert_eq!(target_for(TAB_START + 200.0, 1, 1200.0, 0), Target::Plus);
+        assert_eq!(target_for(TAB_START + 236.0, 1, 1200.0, 0), Target::Plus);
+        assert_eq!(target_for(TAB_START + 237.0, 1, 1200.0, 0), Target::None);
     }
 
     #[test]
     fn drop_targets_clamp_to_tabs() {
         // 3 个标签各 200 宽
-        assert_eq!(drop_index(TAB_START + 10.0, 3, 1200.0), 0);
-        assert_eq!(drop_index(TAB_START + 250.0, 3, 1200.0), 1);
-        assert_eq!(drop_index(TAB_START + 450.0, 3, 1200.0), 2);
+        assert_eq!(drop_index(TAB_START + 10.0, 3, 1200.0, 0), 0);
+        assert_eq!(drop_index(TAB_START + 250.0, 3, 1200.0, 0), 1);
+        assert_eq!(drop_index(TAB_START + 450.0, 3, 1200.0, 0), 2);
         // 拖到 "+" 或更右：落在最后一个
-        assert_eq!(drop_index(TAB_START + 900.0, 3, 1200.0), 2);
+        assert_eq!(drop_index(TAB_START + 900.0, 3, 1200.0, 0), 2);
         // 拖到最左：第一个
-        assert_eq!(drop_index(TAB_START - 5.0, 3, 1200.0), 0);
+        assert_eq!(drop_index(TAB_START - 5.0, 3, 1200.0, 0), 0);
     }
 
     #[test]
     fn hit_no_tab() {
         // 没有标签时只有 "+" 可点
-        assert_eq!(target_for(TAB_START + 20.0, 0, 1200.0), Target::Plus);
-        assert_eq!(target_for(TAB_START + 100.0, 0, 1200.0), Target::None);
+        assert_eq!(target_for(TAB_START + 20.0, 0, 1200.0, 0), Target::Plus);
+        assert_eq!(target_for(TAB_START + 100.0, 0, 1200.0, 0), Target::None);
         // 视图最左（红黄绿按钮那一带）
-        assert_eq!(target_for(0.0, 3, 1200.0), Target::None);
+        assert_eq!(target_for(0.0, 3, 1200.0, 0), Target::None);
     }
 
     #[test]
     fn hit_shrunk_tabs() {
         // 12 个标签各 90.5 宽：第 3 个占 [271.5, 362)，× 占末尾 22 → 相对起点 x ≥ 340
         // （不取恰好等于边界的点：那里有 1e-13 级双精度歧义，对真实点击无影响）
-        let w = tab_width(12, 1200.0);
+        let lay = tab_layout(12, 1200.0);
+        let w = lay.w;
         // 第 3 个标签起点 = 3*w，× 占末尾 22px
-        assert_eq!(target_for(TAB_START + 3.0 * w + 1.0, 12, 1200.0), Target::Tab(3));
-        assert_eq!(target_for(TAB_START + 4.0 * w - 23.0, 12, 1200.0), Target::Tab(3));
-        assert_eq!(target_for(TAB_START + 4.0 * w - 21.0, 12, 1200.0), Target::Close(3));
-        assert_eq!(target_for(TAB_START + 4.0 * w + 1.0, 12, 1200.0), Target::Tab(4));
-        assert_eq!(target_for(TAB_START + 12.0 * w + 1.0, 12, 1200.0), Target::Plus);
+        assert_eq!(target_for(TAB_START + 3.0 * w + 1.0, 12, 1200.0, 0), Target::Tab(3));
+        assert_eq!(target_for(TAB_START + 4.0 * w - 23.0, 12, 1200.0, 0), Target::Tab(3));
+        assert_eq!(target_for(TAB_START + 4.0 * w - 21.0, 12, 1200.0, 0), Target::Close(3));
+        assert_eq!(target_for(TAB_START + 4.0 * w + 1.0, 12, 1200.0, 0), Target::Tab(4));
+        // 溢出：可见标签之后是 chevron，再后是 "+"
+        assert_eq!(target_for(lay.chevron_x + 5.0, 12, 1200.0, 0), Target::Chevron);
+        assert_eq!(target_for(lay.plus_x + 5.0, 12, 1200.0, 0), Target::Plus);
     }
 
     #[test]
@@ -1353,9 +1363,13 @@ mod tests {
             if x >= close_x { Target::Close(idx as i32) } else { Target::Tab(idx as i32) }
         }
         for n in [1usize, 2, 3, 5, 12, 20] {
+            // 溢出档（可见数<n）不适用「全可见」旧规则，溢出语义另有专测
+            if tab_layout(n, 1200.0).overflow {
+                continue;
+            }
             for i in 0..=2400 {
                 let x = i as f64 * 0.5;
-                assert_eq!(target_for(x, n, 1200.0), legacy(x, n, 1200.0), "n={n} x={x}");
+                assert_eq!(target_for(x, n, 1200.0, 0), legacy(x, n, 1200.0), "n={n} x={x}");
             }
         }
     }

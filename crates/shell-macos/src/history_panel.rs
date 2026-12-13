@@ -1556,9 +1556,9 @@ fn confirm_clear_history() {
     // 对话框不嵌入具体域名：内容多会撑大对话框、影响排版，也无必要
     let has_wl = with_shell(|sh| !sh.prefs.borrow().clear_whitelist.trim().is_empty()).unwrap_or(false);
     let tip = if has_wl {
-        "地址与标题记录会从本地加密库中删除，无法恢复。清理白名单内的域名会保留。"
+        "注意：将从本地加密库中删除历史记录，无法恢复（白名单内的记录不会被清理）。"
     } else {
-        "地址与标题记录会从本地加密库中删除，无法恢复。"
+        "注意：将从本地加密库中删除历史记录，无法恢复。"
     };
     alert.setInformativeText(&NSString::from_str(tip));
     alert.addButtonWithTitle(&NSString::from_str("取消"));

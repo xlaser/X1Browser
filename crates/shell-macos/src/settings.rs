@@ -1,7 +1,7 @@
 //! 设置对话框（独立 NSWindow 表单）。保存即写盘（lite-core Prefs），
 //! 主页/搜索引擎/浏览器标识即时生效；缓存模式与容量重启生效。
 //! 缓存容量用物理内存百分比滑块（1–80%）表达，默认纯内存缓存。
-//! 浏览器标识是一个下拉：Chrome / Edge / Firefox 稳定版、Safari（不伪装）、自定义版本。
+//! 浏览器标识是一个下拉：Chrome / Edge / Firefox 稳定版、Safari（系统原生标识）、自定义版本。
 
 use crate::shell::{installed_browsers, total_mem_bytes, with_shell};
 use crate::site_list_editor::SiteListEditor;

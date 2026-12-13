@@ -198,7 +198,7 @@ pub fn preset_titles(installed: &Installed, today: u64) -> Vec<String> {
         format!("Chrome 稳定版 {chromium}"),
         format!("Edge 稳定版 {chromium}"),
         format!("Firefox 稳定版 {}", latest_firefox_major(installed, today)),
-        "Safari（不伪装）".into(),
+        "Safari（系统原生标识）".into(),
         "自定义版本…".into(),
     ]
 }
@@ -301,7 +301,7 @@ mod tests {
                 "Chrome 稳定版 157",
                 "Edge 稳定版 157",
                 "Firefox 稳定版 159",
-                "Safari（不伪装）",
+                "Safari（系统原生标识）",
                 "自定义版本…",
             ]
         );

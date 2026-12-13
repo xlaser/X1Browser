@@ -1553,13 +1553,14 @@ fn confirm_clear_history() {
     let mtm = MainThreadMarker::new().unwrap();
     let alert = objc2_app_kit::NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str("清空全部浏览记录？"));
-    let wl = with_shell(|sh| sh.prefs.borrow().clear_whitelist.clone()).unwrap_or_default();
-    let tip = if wl.trim().is_empty() {
-        "地址与标题记录会从本地加密库中删除，无法恢复。".to_string()
+    // 对话框不嵌入具体域名：内容多会撑大对话框、影响排版，也无必要
+    let has_wl = with_shell(|sh| !sh.prefs.borrow().clear_whitelist.trim().is_empty()).unwrap_or(false);
+    let tip = if has_wl {
+        "地址与标题记录会从本地加密库中删除，无法恢复。清理白名单内的域名会保留。"
     } else {
-        format!("地址与标题记录会从本地加密库中删除，无法恢复。清理白名单（{wl}）内的域名会保留。")
+        "地址与标题记录会从本地加密库中删除，无法恢复。"
     };
-    alert.setInformativeText(&NSString::from_str(&tip));
+    alert.setInformativeText(&NSString::from_str(tip));
     alert.addButtonWithTitle(&NSString::from_str("取消"));
     alert.addButtonWithTitle(&NSString::from_str("清空"));
     if alert.runModal() == 1001 {

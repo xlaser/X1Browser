@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lite-core", "crates/shell-macos"]
+members = ["crates/lite-core", "crates/shell-macos", "crates/shell-windows"]
 # shell-linux 依赖 vendored cef-rs（已清理），暂不注册；代码保留，恢复时加回
 # vendor/cef-rs 是独立 workspace，排除以防其成员被自动并入本 workspace
 exclude = ["vendor"]

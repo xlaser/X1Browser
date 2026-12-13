@@ -64,7 +64,7 @@ impl History {
         // 最近一条：去重 + 标题变化时更新标题
         if let Ok(mut st) = self
             .db
-            .prepare("SELECT id, ts, url FROM history ORDER BY ts DESC LIMIT 1")
+            .prepare("SELECT id, ts, url FROM history ORDER BY ts DESC, id DESC LIMIT 1")
         {
             if let Ok(Step::Row) = st.step() {
                 let last_ts = st.column_i64(1);
@@ -104,10 +104,11 @@ impl History {
         written
     }
 
-    /// 最近 `limit` 条（按时间倒序）
+    /// 最近 `limit` 条（按时间倒序）。时间戳只精确到秒：同一秒里的几条按写入的先后，
+    /// 后写的（更新的）排前面
     pub fn recent(&self, limit: usize) -> Vec<Entry> {
         let Ok(mut st) = self.db.prepare(
-            "SELECT id, ts, url, title FROM history ORDER BY ts DESC LIMIT ?",
+            "SELECT id, ts, url, title FROM history ORDER BY ts DESC, id DESC LIMIT ?",
         ) else {
             return Vec::new();
         };

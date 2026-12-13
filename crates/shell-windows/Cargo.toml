@@ -1,0 +1,87 @@
+[package]
+name = "shell-windows"
+version = "0.1.0"
+edition = "2021"
+description = "X1Browser Windows 壳（Win32 原生界面 + 系统 WebView2，零打包引擎）"
+
+[lib]
+name = "shell_windows"
+path = "src/lib.rs"
+
+[[bin]]
+name = "x1-browser-windows"
+path = "src/main.rs"
+
+# 这两个自检的源文件和 macOS 版的同名（两个 crate 各有一份，用例一一对应）：
+# 输出文件名错开，整个工作区一起编的时候不撞车
+[[example]]
+name = "download_manager_selftest"
+path = "examples/download_selftest.rs"
+
+[[example]]
+name = "settings_drawer_selftest"
+path = "examples/settings_selftest.rs"
+
+[[example]]
+name = "adblock_blocking_selftest"
+path = "examples/adblock_blocking.rs"
+
+[[example]]
+name = "site_icon_store_selftest"
+path = "examples/site_icons.rs"
+
+[[example]]
+name = "tab_favicon_selftest"
+path = "examples/favicon.rs"
+
+[[example]]
+name = "cookie_persist_selftest"
+path = "examples/cookies.rs"
+
+[[example]]
+name = "memory_audit_selftest"
+path = "examples/memory_audit.rs"
+
+[[example]]
+name = "background_sleep_selftest"
+path = "examples/tab_sleep.rs"
+
+[[example]]
+name = "page_fullscreen_selftest"
+path = "examples/fullscreen.rs"
+
+[[example]]
+name = "stats_drawer_selftest"
+path = "examples/stats_selftest.rs"
+
+[dependencies]
+lite-core = { path = "../lite-core" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Networking_WinHttp",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_SystemInformation",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }

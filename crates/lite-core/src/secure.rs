@@ -6,7 +6,7 @@
 //! 密钥策略（2026-12-05）：
 //! - **数据密钥随机生成**（不是编译进程序的固定值），并做一次混淆；
 //! - 落盘前再用「本机硬件 UUID 派生密钥」加密包装，存到隐藏文件 `.lite-state`；
-//! - 因此密钥文件拷到其它机器无法解密（gethostuuid 不同），仅限本机可用；
+//! - 因此密钥文件拷到其它机器无法解密（硬件 UUID 不同），仅限本机可用；
 //! - 旧版明文 `history.key` / 早期 XOR 混淆格式会自动迁移，历史仍可解密。
 //!
 //! 目标是防磁盘扫描/取证工具直接读出历史，不追求抗逆向：应用本身能解，拆包
@@ -15,6 +15,9 @@
 //!
 //! 格式：`LITE1` | IV(16B) | 密文 | HMAC-SHA256(32B)
 //! HMAC 覆盖 magic+IV+密文，篡改会在解密前被发现。
+//!
+//! 原语取自系统库（见文末）：macOS 用 CommonCrypto，Windows 用 CNG；
+//! 密钥文件格式与派生算法各平台完全一致。
 
 use std::path::PathBuf;
 
@@ -75,9 +78,35 @@ fn host_uuid() -> Option<[u8; 16]> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn host_uuid() -> Option<[u8; 16]> {
+    // 与 macOS 的 gethostuuid 同性质：主板 UUID，换主板才变；
+    // 个别机器固件里没写，退回系统安装时生成的 MachineGuid
+    cng::smbios_uuid().or_else(cng::machine_guid)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn host_uuid() -> Option<[u8; 16]> {
     None
+}
+
+/// PBKDF2-HMAC-SHA256(口令, 盐, 轮数) → 32 字节；失败返回 false
+#[cfg(target_os = "macos")]
+fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8; KEY_LEN]) -> bool {
+    use ffi::*;
+    unsafe {
+        CCKeyDerivationPBKDF(
+            CC_PBKDF2,
+            password.as_ptr() as *const _,
+            password.len(),
+            salt.as_ptr(),
+            salt.len(),
+            CC_PRF_SHA256,
+            rounds,
+            out.as_mut_ptr(),
+            KEY_LEN,
+        ) == CC_SUCCESS
+    }
 }
 
 /// PBKDF2-HMAC-SHA256(APP_SECRET || 硬件 UUID, 每次安装随机盐)
@@ -87,20 +116,7 @@ fn derive_wrap_key_from(uuid: &[u8; 16], salt: &[u8; SALT_LEN]) -> Option<[u8; K
     password.extend_from_slice(&APP_SECRET);
     password.extend_from_slice(uuid);
     let mut out = [0u8; KEY_LEN];
-    let rc = unsafe {
-        ffi::CCKeyDerivationPBKDF(
-            ffi::CC_PBKDF2,
-            password.as_ptr() as *const _,
-            password.len(),
-            salt.as_ptr(),
-            SALT_LEN,
-            ffi::CC_PRF_SHA256,
-            KDF_ROUNDS,
-            out.as_mut_ptr(),
-            KEY_LEN,
-        )
-    };
-    (rc == 0).then_some(out)
+    pbkdf2_sha256(&password, salt, KDF_ROUNDS, &mut out).then_some(out)
 }
 
 fn wrap_with(uuid: &[u8; 16], salt: &[u8; SALT_LEN], key: &[u8; KEY_LEN]) -> Option<Vec<u8>> {
@@ -168,7 +184,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// 读取密钥；不存在就生成（/dev/urandom，0600）。
+/// 读取密钥；不存在就生成。
 /// 兼容旧版明文 `history.key`、早期 XOR 格式和上一版本机包装格式，自动迁移。
 pub fn load_or_create_key() -> std::io::Result<Key> {
     let path = key_path();
@@ -234,9 +250,30 @@ fn load_or_create_key_uncached(path: &std::path::Path) -> std::io::Result<Key> {
     Ok(Key(key))
 }
 
+#[cfg(not(target_os = "windows"))]
 fn random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
     use std::io::Read;
     std::fs::File::open("/dev/urandom")?.read_exact(buf)
+}
+
+#[cfg(target_os = "windows")]
+fn random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let status = unsafe {
+        cng::BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            cng::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status >= 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(status))
+    }
 }
 
 impl Key {
@@ -389,6 +426,15 @@ fn aes_cbc(encrypt: bool, key: &[u8; KEY_LEN], iv: &[u8], data: &[u8]) -> Option
         return None;
     }
     out.truncate(moved);
+    // CommonCrypto 成功时已剥 PKCS7（moved < 输入长）；坏补位时不剥（moved == 输入长）
+    // 且不报错——后者手动校验补位，保证篡改密文必失败
+    if !encrypt && moved == data.len() {
+        let n = *out.last()? as usize;
+        if n == 0 || n > 16 || out.len() < n || out[out.len() - n..].iter().any(|&b| b as usize != n) {
+            return None;
+        }
+        out.truncate(out.len() - n);
+    }
     Some(out)
 }
 
@@ -408,10 +454,29 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; TAG_LEN] {
     out
 }
 
-// 非 macOS 平台（当前 workspace 只编 macOS 壳）：保持可编译的弱兜底，
+#[cfg(target_os = "windows")]
+use cng::{aes_cbc, hmac_sha256, pbkdf2_sha256};
+
+// 其他平台（当前 workspace 只编 macOS / Windows 壳）：保持可编译的弱兜底，
 // 这里不用于发布产物；真正跨平台时应换成对应平台的 AES 实现。
-#[cfg(not(target_os = "macos"))]
-fn aes_cbc(encrypt: bool, key: &[u8; KEY_LEN], iv: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8; KEY_LEN]) -> bool {
+    // 输出只有一个 HMAC 长（32 字节）：U1 = HMAC(口令, 盐 || 1)，之后 U_n = HMAC(口令, U_{n-1})，全部异或
+    let mut input: Vec<u8> = salt.to_vec();
+    input.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &input);
+    *out = u;
+    for _ in 1..rounds {
+        u = hmac_sha256(password, &u);
+        for (o, b) in out.iter_mut().zip(u) {
+            *o ^= b;
+        }
+    }
+    true
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn aes_cbc(_encrypt: bool, key: &[u8; KEY_LEN], iv: &[u8], data: &[u8]) -> Option<Vec<u8>> {
     let stream: Vec<u8> = key
         .iter()
         .chain(iv.iter())
@@ -422,7 +487,7 @@ fn aes_cbc(encrypt: bool, key: &[u8; KEY_LEN], iv: &[u8], data: &[u8]) -> Option
     Some(data.iter().zip(stream.iter()).map(|(b, k)| b ^ k).collect())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; TAG_LEN] {
     let mut out = [0u8; TAG_LEN];
     for (i, b) in data.iter().enumerate() {
@@ -431,9 +496,436 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; TAG_LEN] {
     out
 }
 
+// ============ CNG（Windows 自带 bcrypt.dll，不引入第三方 crate） ============
+
+#[cfg(target_os = "windows")]
+mod cng {
+    #![allow(non_snake_case)]
+
+    use super::{IV_LEN, KEY_LEN, TAG_LEN};
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    pub type Handle = *mut c_void;
+    /// NTSTATUS：负值即失败（注册表函数返回 0 才是成功，另行判断）
+    type Status = i32;
+
+    pub const BCRYPT_ALG_HANDLE_HMAC_FLAG: u32 = 0x0000_0008;
+    /// PKCS7 补位
+    pub const BCRYPT_BLOCK_PADDING: u32 = 0x0000_0001;
+    pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+    /// 字符串字面量 → 以 0 结尾的 UTF-16 数组
+    macro_rules! wide {
+        ($s:literal) => {{
+            const BYTES: &[u8] = concat!($s, "\0").as_bytes();
+            let mut out = [0u16; BYTES.len()];
+            let mut i = 0;
+            while i < BYTES.len() {
+                out[i] = BYTES[i] as u16;
+                i += 1;
+            }
+            out
+        }};
+    }
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptOpenAlgorithmProvider(
+            phAlgorithm: *mut Handle,
+            pszAlgId: *const u16,
+            pszImplementation: *const u16,
+            dwFlags: u32,
+        ) -> Status;
+        fn BCryptSetProperty(
+            hObject: Handle,
+            pszProperty: *const u16,
+            pbInput: *mut u8,
+            cbInput: u32,
+            dwFlags: u32,
+        ) -> Status;
+        fn BCryptGenerateSymmetricKey(
+            hAlgorithm: Handle,
+            phKey: *mut Handle,
+            pbKeyObject: *mut c_void,
+            cbKeyObject: u32,
+            pbSecret: *mut u8,
+            cbSecret: u32,
+            dwFlags: u32,
+        ) -> Status;
+        fn BCryptDestroyKey(hKey: Handle) -> Status;
+        fn BCryptCloseAlgorithmProvider(hAlgorithm: Handle, dwFlags: u32) -> Status;
+        fn BCryptEncrypt(
+            hKey: Handle,
+            pbInput: *const u8,
+            cbInput: u32,
+            pPaddingInfo: *mut c_void,
+            pbIV: *mut u8,
+            cbIV: u32,
+            pbOutput: *mut u8,
+            cbOutput: u32,
+            pcbResult: *mut u32,
+            dwFlags: u32,
+        ) -> Status;
+        fn BCryptDecrypt(
+            hKey: Handle,
+            pbInput: *const u8,
+            cbInput: u32,
+            pPaddingInfo: *mut c_void,
+            pbIV: *mut u8,
+            cbIV: u32,
+            pbOutput: *mut u8,
+            cbOutput: u32,
+            pcbResult: *mut u32,
+            dwFlags: u32,
+        ) -> Status;
+        fn BCryptHash(
+            hAlgorithm: Handle,
+            pbSecret: *mut u8,
+            cbSecret: u32,
+            pbInput: *const u8,
+            cbInput: u32,
+            pbOutput: *mut u8,
+            cbOutput: u32,
+        ) -> Status;
+        pub(super) fn BCryptGenRandom(
+            hAlgorithm: Handle,
+            pbBuffer: *mut u8,
+            cbBuffer: u32,
+            dwFlags: u32,
+        ) -> Status;
+        fn BCryptDeriveKeyPBKDF2(
+            hPrf: Handle,
+            pbPassword: *const u8,
+            cbPassword: u32,
+            pbSalt: *const u8,
+            cbSalt: u32,
+            cIterations: u64,
+            pbDerivedKey: *mut u8,
+            cbDerivedKey: u32,
+            dwFlags: u32,
+        ) -> Status;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemFirmwareTable(
+            firmware_table_provider_signature: u32,
+            firmware_table_id: u32,
+            firmware_table_buffer: *mut c_void,
+            buffer_size: u32,
+        ) -> u32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: Handle,
+            lpSubKey: *const u16,
+            lpValue: *const u16,
+            dwFlags: u32,
+            pdwType: *mut u32,
+            pvData: *mut c_void,
+            pcbData: *mut u32,
+        ) -> Status;
+    }
+
+    /// AES-CBC 的算法提供者：进程内只开一次（句柄存成 usize 才能放进 static）。
+    /// CBC 是 CNG 里 AES 的默认链模式；显式设置不一定成功（实测 Win11 21H2 拒收文档里的
+    /// 简写 "CBC"、只认全名 "ChainingModeCBC"），所以两种写法都试、不看成败，
+    /// 最后用标准向量自检：结果对不上就当不可用——宁可历史/图标功能停用，也不能用错模式加密。
+    fn aes_alg() -> Option<Handle> {
+        static ALG: OnceLock<Option<usize>> = OnceLock::new();
+        ALG.get_or_init(|| {
+            let mut alg: Handle = std::ptr::null_mut();
+            if unsafe {
+                BCryptOpenAlgorithmProvider(&mut alg, wide!("AES").as_ptr(), std::ptr::null(), 0)
+            } < 0
+            {
+                return None;
+            }
+            let short = wide!("CBC");
+            let full = wide!("ChainingModeCBC");
+            let property = wide!("ChainingMode");
+            for mode in [&short[..], &full[..]] {
+                unsafe {
+                    BCryptSetProperty(
+                        alg,
+                        property.as_ptr(),
+                        mode.as_ptr() as *mut u8,
+                        std::mem::size_of_val(mode) as u32,
+                        0,
+                    );
+                }
+            }
+            if !self_test(alg) {
+                unsafe { BCryptCloseAlgorithmProvider(alg, 0) };
+                return None;
+            }
+            Some(alg as usize)
+        })
+        .map(|h| h as Handle)
+    }
+
+    /// 用 NIST SP 800-38A F.2.5（CBC-AES256）的第一块确认提供者确实在 CBC + PKCS7 下工作
+    fn self_test(alg: Handle) -> bool {
+        const KEY: [u8; KEY_LEN] = [
+            0x60, 0x3d, 0xeb, 0x10, 0x15, 0xca, 0x71, 0xbe, 0x2b, 0x73, 0xae, 0xf0, 0x85, 0x7d,
+            0x77, 0x81, 0x1f, 0x35, 0x2c, 0x07, 0x3b, 0x61, 0x08, 0xd7, 0x2d, 0x98, 0x10, 0xa3,
+            0x09, 0x14, 0xdf, 0xf4,
+        ];
+        const IV: [u8; IV_LEN] = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f];
+        const PLAIN: [u8; 16] = [
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
+            0x17, 0x2a,
+        ];
+        const CIPHER: [u8; 16] = [
+            0xf5, 0x8c, 0x4c, 0x04, 0xd6, 0xe5, 0xf1, 0xba, 0x77, 0x9e, 0xab, 0xfb, 0x5f, 0x7b,
+            0xfb, 0xd6,
+        ];
+        let Some(key) = generate_key(alg, &KEY) else { return false };
+        // 16 字节明文后面跟一整块 PKCS7 补位，所以密文是 32 字节；解密要能原样还原
+        let ok = crypt(key, true, &IV, &PLAIN).is_some_and(|out| {
+            out.len() == 32
+                && out[..16] == CIPHER
+                && crypt(key, false, &IV, &out).as_deref() == Some(&PLAIN[..])
+        });
+        unsafe { BCryptDestroyKey(key) };
+        ok
+    }
+
+    fn generate_key(alg: Handle, key: &[u8; KEY_LEN]) -> Option<Handle> {
+        let mut key_handle: Handle = std::ptr::null_mut();
+        // 密钥对象由 CNG 自己分配（pbKeyObject 传空）
+        if unsafe {
+            BCryptGenerateSymmetricKey(
+                alg,
+                &mut key_handle,
+                std::ptr::null_mut(),
+                0,
+                key.as_ptr() as *mut u8,
+                KEY_LEN as u32,
+                0,
+            )
+        } < 0
+        {
+            return None;
+        }
+        Some(key_handle)
+    }
+
+    /// 一把已生成的密钥下加/解密；IV 传副本，CBC 会就地推进它
+    fn crypt(key_handle: Handle, encrypt: bool, iv: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+        let len = u32::try_from(data.len()).ok()?;
+        let mut chain = [0u8; IV_LEN];
+        chain.copy_from_slice(iv);
+        let run: unsafe extern "system" fn(
+            Handle,
+            *const u8,
+            u32,
+            *mut c_void,
+            *mut u8,
+            u32,
+            *mut u8,
+            u32,
+            *mut u32,
+            u32,
+        ) -> Status = if encrypt { BCryptEncrypt } else { BCryptDecrypt };
+        let mut moved = 0u32;
+        // 第一遍只问需要多少输出空间（PKCS7 补位后密文多出一块；解密时含要去掉的补位）
+        if unsafe {
+            run(
+                key_handle,
+                data.as_ptr(),
+                len,
+                std::ptr::null_mut(),
+                chain.as_mut_ptr(),
+                IV_LEN as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut moved,
+                BCRYPT_BLOCK_PADDING,
+            )
+        } < 0
+        {
+            return None;
+        }
+        let mut buf = vec![0u8; moved as usize];
+        if unsafe {
+            run(
+                key_handle,
+                data.as_ptr(),
+                len,
+                std::ptr::null_mut(),
+                chain.as_mut_ptr(),
+                IV_LEN as u32,
+                buf.as_mut_ptr(),
+                moved,
+                &mut moved,
+                BCRYPT_BLOCK_PADDING,
+            )
+        } < 0
+        {
+            return None;
+        }
+        buf.truncate(moved as usize);
+        Some(buf)
+    }
+
+    pub(super) fn aes_cbc(encrypt: bool, key: &[u8; KEY_LEN], iv: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+        let key_handle = generate_key(aes_alg()?, key)?;
+        let out = crypt(key_handle, encrypt, iv, data);
+        unsafe { BCryptDestroyKey(key_handle) };
+        out
+    }
+
+    /// HMAC-SHA256 的算法提供者（带 HMAC 标志）；PBKDF2 的 PRF 也用它
+    fn hmac_alg() -> Option<Handle> {
+        static ALG: OnceLock<Option<usize>> = OnceLock::new();
+        ALG.get_or_init(|| {
+            let mut alg: Handle = std::ptr::null_mut();
+            if unsafe {
+                BCryptOpenAlgorithmProvider(
+                    &mut alg,
+                    wide!("SHA256").as_ptr(),
+                    std::ptr::null(),
+                    BCRYPT_ALG_HANDLE_HMAC_FLAG,
+                )
+            } < 0
+            {
+                return None;
+            }
+            Some(alg as usize)
+        })
+        .map(|h| h as Handle)
+    }
+
+    pub(super) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; TAG_LEN] {
+        let mut out = [0u8; TAG_LEN];
+        let Some(alg) = hmac_alg() else { return out };
+        // 长度超出 u32 的情况这里不会出现；真出现了宁可算出全零（解密校验不过）也不能截断着算
+        if key.len() > u32::MAX as usize || data.len() > u32::MAX as usize {
+            return out;
+        }
+        if unsafe {
+            BCryptHash(
+                alg,
+                key.as_ptr() as *mut u8,
+                key.len() as u32,
+                data.as_ptr(),
+                data.len() as u32,
+                out.as_mut_ptr(),
+                TAG_LEN as u32,
+            )
+        } < 0
+        {
+            out = [0u8; TAG_LEN];
+        }
+        out
+    }
+
+    pub(super) fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8; KEY_LEN]) -> bool {
+        let Some(alg) = hmac_alg() else { return false };
+        let (Ok(password_len), Ok(salt_len)) =
+            (u32::try_from(password.len()), u32::try_from(salt.len()))
+        else {
+            return false;
+        };
+        unsafe {
+            BCryptDeriveKeyPBKDF2(
+                alg,
+                password.as_ptr(),
+                password_len,
+                salt.as_ptr(),
+                salt_len,
+                u64::from(rounds),
+                out.as_mut_ptr(),
+                KEY_LEN as u32,
+                0,
+            ) >= 0
+        }
+    }
+
+    /// 主板 UUID：SMBIOS「系统信息」（类型 1）结构里偏移 8 起的 16 字节。
+    /// 固件里没写时是全 0 或全 FF，当作没有。
+    pub(super) fn smbios_uuid() -> Option<[u8; 16]> {
+        /// GetSystemFirmwareTable 的 'RSMB' 提供者（原始 SMBIOS 表）
+        const RSMB: u32 = 0x5253_4d42;
+        let needed = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
+        if needed == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let got = unsafe { GetSystemFirmwareTable(RSMB, 0, buf.as_mut_ptr().cast(), needed) };
+        if got == 0 {
+            return None;
+        }
+        buf.truncate(got as usize);
+        // 结构逐个相连：类型(1) 长度(1) 句柄(2)，之后是字符串组，以连续两个 0 结束；类型 127 是结束标记
+        let mut i = 0;
+        while i + 4 <= buf.len() {
+            let (kind, len) = (buf[i], buf[i + 1] as usize);
+            if len < 4 || kind == 0x7f {
+                break;
+            }
+            if kind == 0x01 && i + 0x18 <= buf.len() {
+                let mut uuid = [0u8; 16];
+                uuid.copy_from_slice(&buf[i + 8..i + 24]);
+                let unset = uuid.iter().all(|b| *b == 0x00) || uuid.iter().all(|b| *b == 0xff);
+                return (!unset).then_some(uuid);
+            }
+            let mut end = i + len;
+            while end + 1 < buf.len() && !(buf[end] == 0 && buf[end + 1] == 0) {
+                end += 1;
+            }
+            i = end + 2;
+        }
+        None
+    }
+
+    /// HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid：系统安装时生成；没有返回 None
+    pub(super) fn machine_guid() -> Option<[u8; 16]> {
+        /// 预定义的 HKEY_LOCAL_MACHINE
+        const HKEY_LOCAL_MACHINE: Handle = 0x8000_0002_usize as Handle;
+        /// RRF_RT_REG_SZ：只接受字符串值
+        const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+
+        let mut buf = [0u16; 128];
+        let mut len = std::mem::size_of_val(&buf) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                wide!(r"SOFTWARE\Microsoft\Cryptography").as_ptr(),
+                wide!("MachineGuid").as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        let text = String::from_utf16_lossy(&buf[..len as usize / 2]);
+        // 形如 03082211-1234-5678-9abc-def012345678：去掉连字符后是 32 个十六进制位
+        let hex: String = text.trim().chars().filter(|c| *c != '-').collect();
+        let bytes: Option<Vec<u8>> = (0..16)
+            .map(|i| u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok())
+            .collect();
+        let bytes = bytes?;
+        (bytes.len() == 16).then(|| bytes.try_into().unwrap())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    }
 
     #[test]
     fn key_file_and_roundtrip() {
@@ -497,7 +989,7 @@ mod tests {
         other[0] ^= 0xff;
         assert!(unwrap_with(&other, &blob).is_none());
 
-        // 旧 XOR 格式 → 迁移成本机包装格式，且数据密钥不变
+        // 旧 XOR 格式 → 迁移成本机绑定包装格式，且数据密钥不变
         std::fs::write(key_path(), scramble(&key)).unwrap();
         let loaded = load_or_create_key().unwrap();
         assert_eq!(&loaded.0[..], &key[..]);
@@ -550,5 +1042,51 @@ mod tests {
         assert!(key.decrypt(&enc).is_none());
         enc.pop();
         assert!(key.decrypt(&enc).is_none());
+    }
+
+    /// 各平台的系统库必须算出同样的结果：密钥文件和历史库才不会因为换了平台就对不上
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn primitives_match_standard_vectors() {
+        // HMAC-SHA256：RFC 4231 测试用例 2
+        assert_eq!(
+            hmac_sha256(b"Jefe", b"what do ya want for nothing?").to_vec(),
+            unhex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+        );
+        // AES-256-CBC：NIST SP 800-38A F.2.5 的第一块（这里的实现带 PKCS7，16 字节明文后面跟一整块补位）
+        let key: [u8; KEY_LEN] =
+            unhex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")
+                .try_into()
+                .unwrap();
+        let iv = unhex("000102030405060708090a0b0c0d0e0f");
+        let plain = unhex("6bc1bee22e409f96e93d7e117393172a");
+        let enc = aes_cbc(true, &key, &iv, &plain).unwrap();
+        assert_eq!(enc.len(), 32);
+        assert_eq!(enc[..16], unhex("f58c4c04d6e5f1ba779eabfb5f7bfbd6")[..]);
+        assert_eq!(aes_cbc(false, &key, &iv, &enc).unwrap(), plain);
+        // 多块、非 16 字节对齐的明文也要能原样解回
+        let long: Vec<u8> = (0..77u8).collect();
+        let enc = aes_cbc(true, &key, &iv, &long).unwrap();
+        assert_eq!(enc.len(), 80);
+        assert_eq!(aes_cbc(false, &key, &iv, &enc).unwrap(), long);
+        // 篡改密文（补位被破坏）解密必须失败
+        let mut bad = enc.clone();
+        bad[79] ^= 0x80;
+        assert!(aes_cbc(false, &key, &iv, &bad).is_none());
+        // PBKDF2-HMAC-SHA256：口令 password、盐 salt、1 轮
+        let mut out = [0u8; KEY_LEN];
+        assert!(pbkdf2_sha256(b"password", b"salt", 1, &mut out));
+        assert_eq!(
+            out.to_vec(),
+            unhex("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b")
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_machine_id_is_stable() {
+        // 这台开发机上应能拿到；拿不到（极端环境）至少不能两次给出不同结果
+        let a = host_uuid();
+        assert_eq!(a, host_uuid());
     }
 }

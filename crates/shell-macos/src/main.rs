@@ -10,6 +10,7 @@ mod bookmark_bar;
 mod bookmarks_panel;
 #[cfg(target_os = "macos")]
 mod cookies;
+#[cfg(target_os = "macos")]
 mod delegates;
 #[cfg(target_os = "macos")]
 mod download_panel;
@@ -18,9 +19,10 @@ mod drawer;
 #[cfg(target_os = "macos")]
 mod downloads;
 #[cfg(target_os = "macos")]
+mod favicon;
+#[cfg(target_os = "macos")]
 mod history_panel;
 #[cfg(target_os = "macos")]
-mod favicon;
 mod hover;
 #[cfg(target_os = "macos")]
 mod mac;

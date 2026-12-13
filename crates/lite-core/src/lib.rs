@@ -1,8 +1,8 @@
 //! X1Browser 平台无关核心：收藏/设置/URL/路径/缓存/浏览器标识。
 //! 存储格式与加密（XOR+base64 防扫描，非密码学强度）与 Linux 版完全一致。
 //!
-//! 读/改 HOME 的测试经 `paths::test_support` 串行并在结束时恢复原 HOME，
-//! 直接 `cargo test` 即可，无需额外参数。
+//! 读/改数据目录环境变量（HOME；Windows 是 APPDATA / LOCALAPPDATA）的测试经
+//! `paths::test_support` 串行并在结束时恢复原值，直接 `cargo test` 即可，无需额外参数。
 
 pub mod adblock;
 pub mod bookmarks;

@@ -1,0 +1,1730 @@
+//! 设置抽屉的面板：五张分组卡片（常规 / 缓存与下载 / 浏览器标识 / 广告过滤 / 隐私与性能）组成的表单，
+//! 底下一条固定的底栏（保存 / 取消）。表单里改的是草稿，点了「保存」才写进设置、关抽屉；
+//! 关抽屉、Esc、「取消」都是丢掉改动。
+//! 保存后马上生效的：主页、搜索引擎、浏览器标识（已开的标签不重载页面，之后的请求就用新的）、
+//! 记不记历史、收藏栏的显示方式。缓存模式和容量、后台标签休眠要重启才生效。
+//!
+//! 和 macOS 版的差别只在控件：下拉是系统弹出菜单，输入框是系统的编辑控件，其余（复选框、滑块、
+//! 按钮、分组卡片、站点列表）由壳自绘。纵向重排是每次按状态从头再算一遍（见 [`SettingsPanel::compute`]），
+//! 不是挪视图，所以拉宽再拉窄不会漂移。
+
+use crate::drawer::{contains, Msg, Panel, Rect};
+use crate::fields::{self, Field, Hooks, Key};
+use crate::gfx::{self, Canvas, Font, Painter};
+use crate::scroll::Scroll;
+use crate::shell;
+use crate::site_list::{self, SiteList};
+use crate::win::Scale;
+use lite_core::site_list::parse_input;
+use lite_core::ua::Preset;
+use lite_core::whitelist;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, HBRUSH, HDC};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+pub const FOOTER_H: f32 = 52.0;
+/// 卡片离内容区左右两边的距离、卡片里的留白、控件列的横坐标
+pub const CARD_X: f32 = 20.0;
+pub const CARD_PAD: f32 = 14.0;
+pub const CARD_CTRL_X: f32 = 170.0;
+/// 「规则订阅」的输入框左缘：订阅地址长，标签只占四个字，剩下的宽度都给输入框
+const SUBS_CTRL_X: f32 = 86.0;
+/// 控件列的宽度（卡片 400 宽时）
+pub const CARD_CTRL_W: f32 = 216.0;
+// 表单顶部留白、卡片之间的间距、最后一张卡片下方的留白
+pub const FORM_TOP: f32 = 16.0;
+pub const CARD_GAP: f32 = 12.0;
+pub const FORM_BOTTOM: f32 = 4.0;
+/// 卡片标题下面第一行的位置
+const ROW0: f32 = 36.0;
+/// 行标签、复选框文字的字号；说明文字的字号
+const PX: f32 = 12.5;
+const NOTE_PX: f32 = 11.0;
+/// 广告过滤的状态行折成多行时，第一行之后每行占的高度
+const STATUS_LINE_H: f32 = 18.0;
+const CHECK: f32 = 16.0;
+/// 滑块右边的文字、「浏览…」按钮的宽，以及它们在控件列右边占掉的位置
+const SIDE_W: f32 = 72.0;
+const SIDE_ROOM: f32 = 86.0;
+/// 滑块拇指的半径
+const THUMB: f32 = 6.0;
+/// 底栏按钮，离右边 20，取消离保存 8
+const BTN_W: f32 = 80.0;
+const BTN_H: f32 = 30.0;
+const FOOTER_EDGE: f32 = 20.0;
+/// 「自定义版本」的版本号输入框
+const UA_CUSTOM_W: f32 = 52.0;
+
+const ACCENT: gfx::Color = gfx::rgb(0x1A, 0x73, 0xE8);
+const ACCENT_HOVER: gfx::Color = gfx::rgb(0x17, 0x66, 0xD2);
+const WHITE: gfx::Color = gfx::rgb(0xFF, 0xFF, 0xFF);
+const TEXT: gfx::Color = gfx::rgb(0x20, 0x21, 0x24);
+/// 卡片标题、说明文字、关着的控件
+const HEADER: gfx::Color = gfx::rgb(0x6B, 0x6B, 0x6B);
+const NOTE: gfx::Color = gfx::rgb(0x7A, 0x7A, 0x7A);
+const OFF: gfx::Color = gfx::rgb(0x9A, 0x9A, 0x9A);
+const CARD_BG: gfx::Color = gfx::rgb(0xF7, 0xF8, 0xFA);
+const CARD_BORDER: gfx::Color = gfx::rgb(0xEA, 0xED, 0xF0);
+const CHECK_BORDER: gfx::Color = gfx::rgb(0xB8, 0xB8, 0xB8);
+const FIELD_BORDER: gfx::Color = gfx::rgb(0xC4, 0xC7, 0xCB);
+const HOVER_BG: gfx::Color = gfx::rgb(0xE8, 0xEA, 0xED);
+const BTN_BG: gfx::Color = gfx::rgb(0xF1, 0xF3, 0xF4);
+const BTN_BORDER: gfx::Color = gfx::rgb(0xC4, 0xC7, 0xCB);
+const TRACK: gfx::Color = gfx::rgb(0xE0, 0xE0, 0xE0);
+const FOOTER_LINE: gfx::Color = gfx::rgb(0xE6, 0xE6, 0xE6);
+
+mod glyph {
+    /// 下拉箭头
+    pub const CHEVRON: u32 = 0xE70D;
+}
+
+/// 五张卡片，从上到下
+const TITLES: [&str; 5] = ["常规", "缓存与下载", "浏览器标识", "广告过滤", "隐私与性能"];
+
+thread_local! {
+    /// 浏览器标识下拉的标题带着此刻能声明的版本号，第一次弹的时候算一次
+    static UA_TITLES: Vec<&'static str> =
+        lite_core::ua::preset_titles_now(&shell::installed_browsers()).into_iter().map(|t| &*t.leak()).collect();
+}
+
+/// 表单里点得着的东西
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ctl {
+    AutoSwitch,
+    NewTabLinks,
+    BookmarkBar,
+    BookmarkAutoHide,
+    Engine,
+    Homepage,
+    Cache,
+    Slider,
+    DownloadDir,
+    Browse,
+    AskDownload,
+    Ua,
+    UaCustom,
+    UaSites,
+    AdblockEnabled,
+    AdblockSubs,
+    AdblockRules,
+    AdblockUpdate,
+    TabSleep,
+    PersistCookies,
+    HistoryEnabled,
+    Whitelist,
+    Save,
+    Cancel,
+}
+
+/// 此刻的几何（内容区坐标）。卡片带着滚动，底栏不带
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Layout {
+    /// 滚动区：表单在这一块里上下滚
+    pub view: Rect,
+    /// 表单内容有多高
+    pub content_h: f32,
+    /// 五张卡片的矩形
+    pub cards: [Rect; 5],
+    /// 点得着的控件的位置。没显示的不在这里（没选「自定义版本」时的版本号输入框）
+    pub ctl: Vec<(Ctl, Rect)>,
+    // 只是文字的地方：滑块右边的「20% · 3.2 GB」、几个小标题、几段说明、广告过滤的状态行
+    pub slider_label: Rect,
+    pub label_ua: Rect,
+    pub note_ua: Rect,
+    pub label_subs: Rect,
+    pub status_ad: Rect,
+    /// 状态行折成了几行：更新出错时那一行是「地址：原因」，一行放不下
+    pub status_lines: usize,
+    pub note_ad: Rect,
+    pub note_sleep: Rect,
+    pub label_wl: Rect,
+    pub note_wl: Rect,
+}
+
+impl Layout {
+    pub fn rect(&self, ctl: Ctl) -> Option<Rect> {
+        self.ctl.iter().find(|(c, _)| *c == ctl).map(|(_, r)| *r)
+    }
+}
+
+/// 纵向重排的纯计算：各卡片自上而下的位置，以及表单总高。
+/// `deltas[i]` 是第 i 张卡片比基准高多少，`gaps[i]` 是第 i 张卡片下方留的空隙
+pub fn stack_cards(base_heights: &[f32], deltas: &[f32], gaps: &[f32]) -> (Vec<f32>, f32) {
+    let mut y = FORM_TOP;
+    let mut ys = Vec::with_capacity(base_heights.len());
+    for ((h, d), gap) in base_heights.iter().zip(deltas).zip(gaps) {
+        ys.push(y);
+        y += h + d + gap;
+    }
+    (ys, y)
+}
+
+/// 每张卡片基准高度的前提（两个站点列表都只有 1 行、状态行只有 1 行），以及它们各自长高之后各张卡片多出来的部分
+fn card_heights(ua_rows: usize, wl_rows: usize, status_lines: usize) -> ([f32; 5], [f32; 5]) {
+    let extra = |rows: usize| site_list::height(rows) - site_list::height(1);
+    let status = STATUS_LINE_H * (status_lines.max(1) - 1) as f32;
+    ([214.0, 182.0, 176.0, 188.0, 262.0], [0.0, 0.0, extra(ua_rows), status, extra(wl_rows)])
+}
+
+/// 缓存容量的滑块（物理内存的 1%–80%）和设置里的 MB 数互相换算
+fn pct_from_mb(mb: u32, total_mb: f32) -> f32 {
+    (mb as f32 * 100.0 / total_mb.max(1.0)).clamp(1.0, 80.0)
+}
+
+fn mb_from_pct(pct: f32, total_mb: f32) -> u32 {
+    (pct / 100.0 * total_mb).round().max(1.0) as u32
+}
+
+/// 滑块右边的文字：「20% · 3.2 GB」
+fn pct_label(pct: f32, total_mb: f32) -> String {
+    let mb = pct / 100.0 * total_mb;
+    if mb >= 1024.0 {
+        format!("{:.0}% · {:.1} GB", pct, mb / 1024.0)
+    } else {
+        format!("{:.0}% · {:.0} MB", pct, mb)
+    }
+}
+
+fn total_mb() -> f32 {
+    crate::win::total_memory_mb() as f32
+}
+
+/// `r` 落在 `clip` 里的那一截；太矮（露不出字）就是 None
+fn inside(r: Rect, clip: Rect) -> Option<Rect> {
+    let (top, bottom) = (r.1.max(clip.1), (r.1 + r.3).min(clip.1 + clip.3));
+    (bottom - top >= 8.0).then(|| (r.0, top, r.2, bottom - top))
+}
+
+// ---- 状态 ----
+
+/// 表单里的草稿：复选框、下拉、滑块。输入框里的文字在控件自己那儿，保存时才读
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Form {
+    pub auto_switch: bool,
+    pub new_tab_links: bool,
+    pub bookmark_bar: bool,
+    pub bookmark_auto_hide: bool,
+    /// 0 必应 / 1 百度
+    pub engine: usize,
+    /// 0 内存 / 1 磁盘
+    pub cache: usize,
+    /// 缓存容量：物理内存的百分之几（1–80）
+    pub quota_pct: f32,
+    pub ask_download: bool,
+    /// 浏览器标识下拉的序号（见 [`Preset::index`]）
+    pub ua: usize,
+    pub adblock_enabled: bool,
+    pub tab_sleep: bool,
+    pub persist_cookies: bool,
+    pub history_enabled: bool,
+}
+
+pub struct SettingsPanel {
+    form: RefCell<Form>,
+    /// 悬停着的控件
+    hover: Cell<Option<Ctl>>,
+    /// 正拖着缓存容量的滑块
+    dragging: Cell<bool>,
+    /// 面板自己按住了鼠标（拖滑块、拖滚动条）
+    captured: Cell<bool>,
+    scroll: RefCell<Scroll>,
+    homepage: Cell<Field>,
+    download_dir: Cell<Field>,
+    adblock_subs: Cell<Field>,
+    ua_custom: Cell<Field>,
+    /// 「兼容站点」「清理白名单」
+    ua_sites: SiteList,
+    whitelist: SiteList,
+    /// 内容区的矩形（浮层坐标）和缩放：摆输入控件、弹菜单用
+    geom: Cell<Option<(Rect, Scale)>>,
+    font_scale: Cell<f32>,
+    /// 上次轮询时状态行的文字：变了就重画、重排（见 [`SettingsPanel::status_check`]）
+    status_seen: RefCell<String>,
+}
+
+thread_local! {
+    static PANEL: &'static SettingsPanel = Box::leak(Box::new(SettingsPanel::new()));
+    /// 自检用：点「浏览…」时不弹对话框，直接当作选了这个目录
+    static AUTO_PICK: Cell<Option<String>> = const { Cell::new(None) };
+    static STATUS_WRAP: RefCell<StatusWrap> = RefCell::new(StatusWrap::default());
+}
+
+/// 设置面板（进程里就这一个，随抽屉开合复用）
+pub fn panel() -> &'static SettingsPanel {
+    PANEL.with(|p| *p)
+}
+
+impl SettingsPanel {
+    fn new() -> Self {
+        // 站点列表长高、缩短：整张表单重排。输入处按 Esc：取消整个表单
+        let changed: Rc<dyn Fn()> = Rc::new(|| panel().relayout());
+        let escape: Rc<dyn Fn()> = Rc::new(|| panel().cancel());
+        let none = || Cell::new(Field(HWND(std::ptr::null_mut())));
+        SettingsPanel {
+            form: RefCell::new(Form {
+                auto_switch: false,
+                new_tab_links: false,
+                bookmark_bar: false,
+                bookmark_auto_hide: false,
+                engine: 0,
+                cache: 0,
+                quota_pct: 20.0,
+                ask_download: false,
+                ua: 0,
+                adblock_enabled: false,
+                tab_sleep: false,
+                persist_cookies: false,
+                history_enabled: false,
+            }),
+            hover: Cell::new(None),
+            dragging: Cell::new(false),
+            captured: Cell::new(false),
+            scroll: RefCell::new(Scroll::default()),
+            homepage: none(),
+            download_dir: none(),
+            adblock_subs: none(),
+            ua_custom: none(),
+            ua_sites: SiteList::new(changed.clone(), escape.clone()),
+            whitelist: SiteList::new(changed, escape),
+            geom: Cell::new(None),
+            font_scale: Cell::new(0.0),
+            status_seen: RefCell::new(String::new()),
+        }
+    }
+
+    /// 按设置把草稿和各个输入框填好（每次打开抽屉时）
+    fn load(&self) {
+        let Some(prefs) = shell::with_shell(|sh| sh.prefs.borrow().clone()) else { return };
+        let preset = Preset::from_key(&prefs.ua_preset, prefs.ua_custom_major);
+        *self.form.borrow_mut() = Form {
+            auto_switch: prefs.auto_switch_new_tab,
+            new_tab_links: prefs.new_tab_links,
+            bookmark_bar: prefs.bookmark_bar_visible,
+            bookmark_auto_hide: prefs.bookmark_bar_auto_hide,
+            engine: usize::from(prefs.search_engine == "baidu"),
+            cache: usize::from(prefs.cache_backend == "disk"),
+            quota_pct: pct_from_mb(prefs.cache_quota_mb, total_mb()),
+            ask_download: prefs.ask_download_path,
+            ua: preset.index(),
+            adblock_enabled: prefs.adblock_enabled,
+            tab_sleep: prefs.tab_sleep_enabled,
+            persist_cookies: prefs.persist_cookies,
+            history_enabled: prefs.history_enabled,
+        };
+        self.homepage.get().set_text(&prefs.homepage);
+        self.download_dir.get().set_text(&prefs.download_dir);
+        self.adblock_subs.get().set_text(&prefs.adblock_subscriptions);
+        let custom = if prefs.ua_custom_major == 0 { String::new() } else { prefs.ua_custom_major.to_string() };
+        self.ua_custom.get().set_text(&custom);
+        // 光标放在开头，看到的是文字的前半段；路径反过来：露出最右边的目录名
+        for field in [self.homepage.get(), self.adblock_subs.get(), self.ua_custom.get()] {
+            fields::rewind(field);
+        }
+        fields::to_end(self.download_dir.get());
+        self.ua_sites.set_value(whitelist::parse(&prefs.ua_system_sites));
+        self.whitelist.set_value(whitelist::parse(&prefs.clear_whitelist));
+    }
+}
+
+impl SettingsPanel {
+    /// 保存：读控件 → 写进设置 → 能马上生效的生效 → 关抽屉
+    pub(crate) fn save(&self) {
+        let f = *self.form.borrow();
+        let homepage = self.homepage.get().text();
+        let download_dir = self.download_dir.get().text();
+        let subs = self.adblock_subs.get().text().split_whitespace().collect::<Vec<_>>().join(" ");
+        let custom: Option<u32> = self.ua_custom.get().text().trim().parse().ok().filter(|n| *n > 0);
+        // 写进设置的边界不依赖控件当时的状态：两份列表都重新规范化、去重
+        let ua_sites = parse_input(&self.ua_sites.value().join(" ")).join(" ");
+        let clear_whitelist = parse_input(&self.whitelist.value().join(" ")).join(" ");
+        let quota_mb = mb_from_pct(f.quota_pct, total_mb());
+        let was_enabled = shell::with_shell(|sh| sh.prefs.borrow().adblock_enabled).unwrap_or(false);
+        let was_persisting = shell::with_shell(|sh| sh.prefs.borrow().persist_cookies).unwrap_or(false);
+        shell::with_shell(|sh| {
+            {
+                let mut p = sh.prefs.borrow_mut();
+                p.auto_switch_new_tab = f.auto_switch;
+                p.search_engine = if f.engine == 1 { "baidu" } else { "bing" }.to_string();
+                if !homepage.trim().is_empty() {
+                    p.homepage = homepage.trim().to_string();
+                }
+                p.cache_backend = if f.cache == 1 { "disk" } else { "memory" }.to_string();
+                p.cache_quota_mb = quota_mb.max(64);
+                if !download_dir.trim().is_empty() && std::path::Path::new(download_dir.trim()).is_dir() {
+                    p.download_dir = download_dir.trim().to_string();
+                }
+                p.ask_download_path = f.ask_download;
+                p.adblock_enabled = f.adblock_enabled;
+                p.tab_sleep_enabled = f.tab_sleep;
+                p.persist_cookies = f.persist_cookies;
+                p.history_enabled = f.history_enabled;
+                p.new_tab_links = f.new_tab_links;
+                p.bookmark_bar_visible = f.bookmark_bar;
+                p.bookmark_bar_auto_hide = f.bookmark_auto_hide;
+                p.clear_whitelist = clear_whitelist;
+                if !subs.is_empty() {
+                    p.adblock_subscriptions = subs;
+                }
+                // 浏览器标识：下拉序号 → 预设；「自定义」时才采用输入框里的版本号
+                let preset = Preset::from_index(f.ua, p.ua_custom_major);
+                p.ua_preset = preset.key().to_string();
+                if let (Preset::Custom(_), Some(n)) = (preset, custom) {
+                    p.ua_custom_major = n;
+                }
+                p.ua_system_sites = ua_sites;
+                p.save();
+            }
+            sh.apply_user_agent_all();
+            sh.set_history_enabled(f.history_enabled);
+        });
+        // 广告过滤的开关翻了：各标签按新设置重新挂上（规则没变也走一遍，省得分情况）
+        if was_enabled != f.adblock_enabled {
+            crate::adblock::reload();
+        }
+        // Cookie 持久化的开关翻了：关掉就删除磁盘备份；打开就立即把当前的 Cookie 落盘
+        if was_persisting != f.persist_cookies {
+            crate::cookies::set_enabled(f.persist_cookies);
+        }
+        // 收藏栏的显示方式跟着设置走（展开 / 收起，页面内容区重新排版）
+        crate::bookmark_bar::refresh();
+        crate::window::content_changed();
+        shell::hide_drawer();
+    }
+
+    /// 取消：丢掉改动
+    fn cancel(&self) {
+        shell::hide_drawer();
+    }
+
+    /// 站点列表长高、缩短了，或者下拉换了一项：重新摆控件，滚动收回范围
+    fn relayout(&self) {
+        self.clamp_scroll();
+        self.place();
+        crate::overlay::invalidate();
+    }
+
+    /// 抽屉开着时轮询调用：广告过滤的状态行换了文字（「正在更新规则…」变成结果）就重画。
+    /// 更新在后台线程里跑，结果回来没人通知这边，不盯着一眼就得等鼠标再动一下才换。
+    /// 状态行折成的行数变了，卡片的高度跟着变：整张表单重排，下面的子窗口控件也得跟着挪
+    pub(crate) fn status_check(&self) {
+        let text = Self::adblock_status();
+        if *self.status_seen.borrow() != text {
+            *self.status_seen.borrow_mut() = text;
+            self.relayout();
+        }
+    }
+
+    /// 「浏览器标识」选的是不是「自定义版本…」
+    fn ua_is_custom(&self) -> bool {
+        matches!(Preset::from_index(self.form.borrow().ua, 0), Preset::Custom(_))
+    }
+
+    /// 按此刻的状态和内容区大小把整张表单从头算一遍。
+    /// 每次都是绝对重算，拉宽再拉窄、站点列表长高再缩短都不会漂移
+    fn compute(&self, w: f32, h: f32) -> Layout {
+        let card_w = (w - CARD_X * 2.0).max(200.0);
+        let inner = card_w - CARD_PAD * 2.0;
+        let ctrl_w = (card_w - CARD_CTRL_X - CARD_PAD).max(40.0);
+        // 下载目录这一行的右边要给「浏览…」留位置
+        let flex_w = (ctrl_w - SIDE_ROOM).max(40.0);
+        // 滑块平时 130 宽；卡片窄到放不下时跟着缩，不和右边的文字挤在一起
+        let slider_w = (ctrl_w - SIDE_ROOM).clamp(40.0, 130.0);
+        // 状态行放不下就在卡片的宽度里折行，卡片跟着长高
+        let status_lines = self.status_lines(inner).len().max(1);
+        let status_extra = STATUS_LINE_H * (status_lines - 1) as f32;
+        let (base, delta) = card_heights(self.ua_sites.rows(), self.whitelist.rows(), status_lines);
+        let gaps = [CARD_GAP, CARD_GAP, CARD_GAP, CARD_GAP, FORM_BOTTOM];
+        let (ys, content_h) = stack_cards(&base, &delta, &gaps);
+        let scroll = self.scroll.borrow().offset();
+        // 卡片里的位置 → 内容区坐标（算上滚动）。`i` 是第几张卡片
+        let at = |i: usize, r: Rect| (CARD_X + r.0, ys[i] - scroll + r.1, r.2, r.3);
+        let mut cards = [Rect::default(); 5];
+        for (i, card) in cards.iter_mut().enumerate() {
+            *card = at(i, (0.0, 0.0, card_w, base[i] + delta[i]));
+        }
+        let custom = self.ua_is_custom();
+        // 选了「自定义版本」：下拉给版本号输入框让位，右缘 = 输入框左缘 − 8
+        let ua_w = if custom { (ctrl_w - UA_CUSTOM_W - 8.0).max(80.0) } else { ctrl_w };
+        let ua_h = site_list::height(self.ua_sites.rows());
+        let wl_h = site_list::height(self.whitelist.rows());
+        let mut ctl = vec![
+            (Ctl::AutoSwitch, at(0, (CARD_CTRL_X, ROW0 + 2.0, CHECK, CHECK))),
+            (Ctl::NewTabLinks, at(0, (CARD_CTRL_X, ROW0 + 34.0, CHECK, CHECK))),
+            (Ctl::BookmarkBar, at(0, (CARD_CTRL_X, ROW0 + 64.0, 112.0, 20.0))),
+            (Ctl::BookmarkAutoHide, at(0, (CARD_CTRL_X + 122.0, ROW0 + 64.0, 86.0, 20.0))),
+            (Ctl::Engine, at(0, (CARD_CTRL_X, ROW0 + 96.0, ctrl_w, 26.0))),
+            (Ctl::Homepage, at(0, (CARD_CTRL_X, ROW0 + 133.0, ctrl_w, 24.0))),
+            (Ctl::Cache, at(1, (CARD_CTRL_X, ROW0, ctrl_w, 26.0))),
+            (Ctl::Slider, at(1, (CARD_CTRL_X, ROW0 + 38.0, slider_w, 24.0))),
+            (Ctl::DownloadDir, at(1, (CARD_CTRL_X, ROW0 + 71.0, flex_w, 24.0))),
+            (Ctl::Browse, at(1, (card_w - CARD_PAD - SIDE_W, ROW0 + 70.0, SIDE_W, 26.0))),
+            (Ctl::AskDownload, at(1, (CARD_PAD, ROW0 + 106.0, inner, 20.0))),
+            (Ctl::Ua, at(2, (CARD_CTRL_X, ROW0, ua_w, 26.0))),
+            (Ctl::UaSites, at(2, (CARD_PAD, ROW0 + 60.0, inner, ua_h))),
+            (Ctl::AdblockEnabled, at(3, (CARD_PAD, ROW0, inner, 20.0))),
+            (Ctl::AdblockSubs, at(3, (SUBS_CTRL_X, ROW0 + 31.0, (card_w - SUBS_CTRL_X - CARD_PAD).max(40.0), 24.0))),
+            (Ctl::AdblockRules, at(3, (CARD_PAD, ROW0 + 64.0, 150.0, 28.0))),
+            (Ctl::AdblockUpdate, at(3, (CARD_PAD + 158.0, ROW0 + 64.0, 90.0, 28.0))),
+            (Ctl::TabSleep, at(4, (CARD_PAD, ROW0, inner, 20.0))),
+            (Ctl::PersistCookies, at(4, (CARD_PAD, ROW0 + 60.0, inner, 20.0))),
+            (Ctl::HistoryEnabled, at(4, (CARD_PAD, ROW0 + 90.0, inner, 20.0))),
+            (Ctl::Whitelist, at(4, (CARD_PAD, ROW0 + 146.0, inner, wl_h))),
+            (Ctl::Save, (w - FOOTER_EDGE - BTN_W, h - FOOTER_H + 11.0, BTN_W, BTN_H)),
+            (Ctl::Cancel, (w - FOOTER_EDGE - BTN_W - 8.0 - BTN_W, h - FOOTER_H + 11.0, BTN_W, BTN_H)),
+        ];
+        if custom {
+            ctl.push((Ctl::UaCustom, at(2, (card_w - CARD_PAD - UA_CUSTOM_W, ROW0 + 2.0, UA_CUSTOM_W, 22.0))));
+        }
+        Layout {
+            view: (0.0, 0.0, w, (h - FOOTER_H).max(0.0)),
+            content_h,
+            cards,
+            ctl,
+            slider_label: at(1, (card_w - CARD_PAD - SIDE_W, ROW0 + 40.0, SIDE_W, 20.0)),
+            label_ua: at(2, (CARD_PAD, ROW0 + 34.0, inner, 20.0)),
+            note_ua: at(2, (CARD_PAD, ROW0 + 60.0 + ua_h + 8.0, inner, 34.0)),
+            label_subs: at(3, (CARD_PAD, ROW0 + 34.0, SUBS_CTRL_X - CARD_PAD - 8.0, 20.0)),
+            status_ad: at(3, (CARD_PAD, ROW0 + 98.0, inner, 20.0 + status_extra)),
+            status_lines,
+            note_ad: at(3, (CARD_PAD, ROW0 + 120.0 + status_extra, inner, 20.0)),
+            note_sleep: at(4, (CARD_PAD + 20.0, ROW0 + 22.0, inner - 20.0, 34.0)),
+            label_wl: at(4, (CARD_PAD, ROW0 + 120.0, inner, 20.0)),
+            note_wl: at(4, (CARD_PAD, ROW0 + 146.0 + wl_h + 8.0, inner, 34.0)),
+        }
+    }
+}
+
+impl SettingsPanel {
+    fn clamp_scroll(&self) {
+        if let Some((body, _)) = self.geom.get() {
+            let lay = self.compute(body.2, body.3);
+            // 先把借用放掉再调 scrolled：它会重新排版，排版里还要读滚动位置
+            let changed = self.scroll.borrow_mut().clamp(lay.view.3, lay.content_h);
+            self.scrolled(changed);
+        }
+    }
+
+    /// 表单卷动过了：输入控件是子窗口，不跟着画布走，得按新的位置重摆一遍
+    fn scrolled(&self, changed: bool) -> bool {
+        if changed {
+            self.place();
+            crate::overlay::invalidate();
+        }
+        changed
+    }
+
+    /// 输入控件和站点列表摆到表单上的位置。滚出滚动区的输入控件藏起来，压着边的只露出在里面的那一截——
+    /// 它们是子窗口，画布的裁剪管不到，不这样的话会盖到底栏上
+    fn place(&self) {
+        let Some((body, s)) = self.geom.get() else { return };
+        let lay = self.compute(body.2, body.3);
+        let fields = [
+            (self.homepage.get(), Ctl::Homepage),
+            (self.download_dir.get(), Ctl::DownloadDir),
+            (self.adblock_subs.get(), Ctl::AdblockSubs),
+            (self.ua_custom.get(), Ctl::UaCustom),
+        ];
+        for (field, ctl) in fields {
+            if !field.is_valid() {
+                continue;
+            }
+            if self.font_scale.get() != s.0 {
+                field.apply_scale(s, PX);
+            }
+            match lay.rect(ctl).and_then(|r| inside(r, lay.view)) {
+                Some((x, y, w, h)) => {
+                    field.move_to(s, (body.0 + x + 1.0, body.1 + y + 1.0, w - 2.0, h - 2.0));
+                    field.show(true);
+                }
+                None => field.show(false),
+            }
+        }
+        if self.font_scale.get() != s.0 {
+            self.font_scale.set(s.0);
+        }
+        for (list, ctl) in [(&self.ua_sites, Ctl::UaSites), (&self.whitelist, Ctl::Whitelist)] {
+            match lay.rect(ctl) {
+                Some(r) => list.move_to(
+                    (body.0 + r.0, body.1 + r.1, r.2, r.3),
+                    s,
+                    (body.0, body.1, lay.view.2, lay.view.3),
+                ),
+                None => list.hide(),
+            }
+        }
+    }
+
+    // ---- 控件的动作 ----
+
+    /// 复选框点了一下（自检也走这里）
+    fn toggle(&self, ctl: Ctl) {
+        {
+            let mut f = self.form.borrow_mut();
+            match ctl {
+                Ctl::AutoSwitch => f.auto_switch = !f.auto_switch,
+                Ctl::NewTabLinks => f.new_tab_links = !f.new_tab_links,
+                Ctl::BookmarkBar => f.bookmark_bar = !f.bookmark_bar,
+                // 「显示收藏栏」关着时「自动隐藏」点不动
+                Ctl::BookmarkAutoHide if f.bookmark_bar => f.bookmark_auto_hide = !f.bookmark_auto_hide,
+                Ctl::AskDownload => f.ask_download = !f.ask_download,
+                Ctl::AdblockEnabled => f.adblock_enabled = !f.adblock_enabled,
+                Ctl::TabSleep => f.tab_sleep = !f.tab_sleep,
+                Ctl::PersistCookies => f.persist_cookies = !f.persist_cookies,
+                Ctl::HistoryEnabled => f.history_enabled = !f.history_enabled,
+                _ => {}
+            }
+        }
+        crate::overlay::invalidate();
+    }
+
+    /// 下拉选了第 `index` 项（自检也走这里）
+    fn select(&self, ctl: Ctl, index: usize) {
+        {
+            let mut f = self.form.borrow_mut();
+            match ctl {
+                Ctl::Engine => f.engine = index.min(1),
+                Ctl::Cache => f.cache = index.min(1),
+                Ctl::Ua => f.ua = index.min(Preset::Custom(0).index()),
+                _ => {}
+            }
+        }
+        // 浏览器标识切到 / 离开「自定义版本」：版本号输入框显示 / 隐藏，下拉让位
+        self.relayout();
+    }
+
+    /// 弹出下拉菜单（系统菜单，贴着按钮的下沿）。选了就记下序号
+    fn popup(&self, ctl: Ctl, r: Rect) {
+        let Some((body, s)) = self.geom.get() else { return };
+        let overlay = crate::overlay::hwnd();
+        // 菜单的左上角贴着按钮的左下角
+        let mut pt = POINT { x: s.px(body.0 + r.0), y: s.px(body.1 + r.1 + r.3) };
+        unsafe {
+            let _ = ClientToScreen(overlay, &mut pt);
+        }
+        let titles: Vec<&'static str> = match ctl {
+            Ctl::Engine => vec!["必应", "百度"],
+            Ctl::Cache => vec!["内存（重启清空）", "磁盘（保留登录态）"],
+            _ => UA_TITLES.with(|t| t.clone()),
+        };
+        // 编号从 1 起：0 是「用户没选」
+        let items: Vec<crate::win::MenuItem> = titles.iter().enumerate().map(|(i, t)| (*t, i as u32 + 1)).collect();
+        if let Some(picked) = crate::win::popup_menu(&items, (pt.x, pt.y), overlay) {
+            self.select(ctl, picked as usize - 1);
+        }
+    }
+
+    /// 滑块上的横坐标 → 百分比。和画滑块用同一套换算，拇指才跟得上鼠标
+    fn pct_at(x: f32, r: Rect) -> f32 {
+        let inner = (r.2 - THUMB * 2.0).max(1.0);
+        ((x - r.0 - THUMB) / inner * 79.0 + 1.0).clamp(1.0, 80.0)
+    }
+
+    fn drag_slider(&self, x: f32, lay: &Layout) {
+        let Some(r) = lay.rect(Ctl::Slider) else { return };
+        let pct = Self::pct_at(x, r).round();
+        let changed = {
+            let mut f = self.form.borrow_mut();
+            std::mem::replace(&mut f.quota_pct, pct) != pct
+        };
+        if changed {
+            crate::overlay::invalidate();
+        }
+    }
+
+    /// 「浏览…」：选下载目录
+    fn browse(&self) {
+        let current = self.download_dir.get().text();
+        let picked = match AUTO_PICK.with(|a| a.take()) {
+            Some(path) => Some(path),
+            None => pick_folder(crate::overlay::hwnd(), &current),
+        };
+        if let Some(path) = picked {
+            self.download_dir.get().set_text(&path);
+        }
+    }
+
+    /// 「更新规则」：订阅地址（输入框里的，空着就用设置里的）+ 自定义规则文件 → 后台下载
+    fn update_rules(&self) {
+        let subs = self.adblock_subs.get().text();
+        let subs =
+            if subs.trim().is_empty() { shell::with_shell(|sh| sh.prefs.borrow().adblock_subscriptions.clone()).unwrap_or_default() } else { subs };
+        let custom = custom_rules_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        crate::adblock::update(&subs, &custom);
+    }
+}
+
+impl SettingsPanel {
+    /// 焦点走到上一个 / 下一个输入框（Tab / Shift+Tab），走到头绕回来
+    fn focus_field(&self, back: bool) {
+        // 每一站：(输入控件, 它所在的站点列表)。没显示的输入控件不算站
+        let stops: Vec<(fields::Field, Option<&SiteList>)> = [
+            (self.homepage.get(), None),
+            (self.download_dir.get(), None),
+            (self.adblock_subs.get(), None),
+            (self.ua_custom.get(), None),
+            (self.ua_sites.input_field(), Some(&self.ua_sites)),
+            (self.whitelist.input_field(), Some(&self.whitelist)),
+        ]
+        .into_iter()
+        .filter(|(f, list)| list.map_or_else(|| f.is_shown(), |l| l.is_shown()))
+        .collect();
+        if stops.is_empty() {
+            crate::window::focus_page();
+            return;
+        }
+        let now = stops.iter().position(|(f, _)| f.focused());
+        let next = match now {
+            Some(i) if back => (i + stops.len() - 1) % stops.len(),
+            Some(i) => (i + 1) % stops.len(),
+            None => 0,
+        };
+        match stops[next] {
+            (_, Some(list)) => list.focus_input(),
+            (field, None) => field.focus(),
+        }
+    }
+
+    /// 广告过滤状态行里的文字此刻的缩放（面板没摆过时按 1 倍）
+    fn text_scale(&self) -> f32 {
+        self.geom.get().map_or(1.0, |(_, s)| s.0)
+    }
+
+    /// 广告过滤卡片里的状态行按 `width`（卡片里去掉留白的宽度）折成的几行，每行都不超过它。
+    /// 更新出错时是「地址：原因」，一行放不下；以前照直画，冲出卡片的右缘
+    fn status_lines(&self, width: f32) -> Vec<String> {
+        STATUS_WRAP.with(|w| w.borrow_mut().lines(&Self::adblock_status(), width, self.text_scale()))
+    }
+
+    /// 广告过滤卡片里那一行状态
+    fn adblock_status() -> String {
+        let (count, updated, error, running) = crate::adblock::status();
+        if running {
+            return "正在更新规则…".to_string();
+        }
+        match (error, count) {
+            (Some(e), _) => format!("⚠ {e}"),
+            (None, 0) => "未加载".to_string(),
+            (None, _) => match updated {
+                Some(t) => format!("已加载 {count} 条 · {}", fmt_time(t)),
+                None => format!("已加载 {count} 条"),
+            },
+        }
+    }
+}
+
+// ---- 系统调用、小工具 ----
+
+/// 「浏览…」的系统选目录对话框（模态）。取消是 None
+fn pick_folder(owner: HWND, current: &str) -> Option<String> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, IShellItem, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+        SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dialog.GetOptions().ok()?;
+        dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST).ok()?;
+        let current = std::path::Path::new(current);
+        if current.is_dir() {
+            let w = crate::win::wide(&current.to_string_lossy());
+            if let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(crate::win::pcw(&w), None) {
+                let _ = dialog.SetFolder(&folder);
+            }
+        }
+        dialog.Show(Some(owner)).ok()?;
+        let raw = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = crate::win::from_wide(raw.as_wide());
+        CoTaskMemFree(Some(raw.0.cast()));
+        Some(path)
+    }
+}
+
+/// 自定义广告过滤规则的文件（不存在就建一个带说明的空文件）
+fn custom_rules_path() -> Option<PathBuf> {
+    let dir = lite_core::paths::config_dir().join("adblock");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("custom.txt");
+    if !path.exists() {
+        let template = "! 自定义广告过滤规则（Adblock Plus 语法），保存后回到设置点「更新规则」生效。\n\
+                        ! 例：\n! ||ads.example.com^\n! example.com##.ad-banner\n";
+        let _ = std::fs::write(&path, template);
+    }
+    Some(path)
+}
+
+/// 「编辑自定义规则…」：用系统默认的编辑器打开规则文件
+fn edit_custom_rules() {
+    if let Some(path) = custom_rules_path() {
+        crate::win::open_path(&path);
+    }
+}
+
+/// 「2025-12-03 14:05」这样的本地时间
+fn fmt_time(secs: u64) -> String {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    // Unix 秒数 → 1601 年起算的 100 纳秒数
+    let ticks = (secs.saturating_add(11_644_473_600)) * 10_000_000;
+    let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        let _ = FileTimeToSystemTime(&file, &mut utc);
+        let _ = SystemTimeToTzSpecificLocalTime(None, &utc, &mut local);
+    }
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute)
+}
+
+/// 一段文字按宽度折成几行：汉字之间、中西文之间都能断，英文单词不拆。
+/// 一个单词自己就比整行宽时只好硬拆
+fn wrap_text(p: &Painter, s: &str, width: f32, px: f32) -> Vec<String> {
+    wrap_with(s, width, |t| p.measure(t, px, false))
+}
+
+/// [`wrap_text`] 的折行部分。量字宽的由调用方给：排版的时候手里没有画布，只能另找东西量
+fn wrap_with(s: &str, width: f32, width_of: impl Fn(&str) -> f32) -> Vec<String> {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '%' | '?' | '=' | '&');
+    let (mut lines, mut line, mut word) = (Vec::new(), String::new(), String::new());
+    let is_word_char = |c: char| !c.is_whitespace() && !is_word(c);
+    let flush = |lines: &mut Vec<String>, line: &mut String, word: &mut String| {
+        if word.is_empty() {
+            return;
+        }
+        // 词自己就放不下：按字符硬拆
+        if width_of(word) > width {
+            for c in word.chars() {
+                if !line.is_empty() && width_of(&format!("{line}{c}")) > width {
+                    lines.push(std::mem::take(line));
+                }
+                line.push(c);
+            }
+        } else {
+            if !line.is_empty() && width_of(&format!("{line} {word}")) > width {
+                lines.push(line.trim_end().to_string());
+                line.clear();
+            }
+            // 词前面已经有断行留下的空格就不再加：不然「已加载  3 条」中间是两个空格
+            if !line.is_empty() && !line.ends_with(' ') {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        word.clear();
+    };
+    for c in s.chars() {
+        if is_word(c) {
+            word.push(c);
+        } else if is_word_char(c) {
+            // 汉字、标点：先把手上的词接上行，再放这个字；放不下就换行
+            flush(&mut lines, &mut line, &mut word);
+            if !line.is_empty() && width_of(&format!("{line}{c}")) > width {
+                lines.push(std::mem::take(&mut line));
+            }
+            line.push(c);
+        } else {
+            flush(&mut lines, &mut line, &mut word);
+            // 行尾的空白不留
+            if !line.is_empty() && width_of(&format!("{line} ")) <= width {
+                line.push(' ');
+            }
+        }
+    }
+    flush(&mut lines, &mut line, &mut word);
+    if !line.trim().is_empty() {
+        lines.push(line.trim_end().to_string());
+    }
+    lines
+}
+
+/// 广告过滤状态行的折行结果，连同算出它的那几个量一起记着：鼠标每动一下都要排版一遍，不去反复量字
+#[derive(Default)]
+struct StatusWrap {
+    text: String,
+    width: f32,
+    scale: f32,
+    lines: Vec<String>,
+}
+
+impl StatusWrap {
+    fn lines(&mut self, text: &str, width: f32, scale: f32) -> Vec<String> {
+        if self.text != text || self.width != width || self.scale != scale {
+            // 几份订阅各出一个错，中间隔着换行：各折各的
+            self.lines = text
+                .split('\n')
+                .filter(|part| !part.is_empty())
+                .flat_map(|part| wrap_with(part, width, |t| gfx::text_width(t, Font::ui(PX * scale)) / scale))
+                .collect();
+            (self.text, self.width, self.scale) = (text.to_string(), width, scale);
+        }
+        self.lines.clone()
+    }
+}
+
+// ---- 绘制：小控件 ----
+
+/// 复选框的小方框
+fn draw_check(p: &Painter, r: Rect, checked: bool, enabled: bool) {
+    if checked {
+        p.fill_round(r, 3.0, if enabled { ACCENT } else { OFF });
+        p.tick(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, r.2.min(r.3), WHITE);
+    } else {
+        p.fill_round(r, 3.0, WHITE);
+        p.stroke_round(r, 3.0, if enabled { CHECK_BORDER } else { OFF });
+    }
+}
+
+/// 带文字的复选框整行：`r` 是整行（20 高），方框在左
+fn draw_check_row(p: &Painter, r: Rect, text: &str, checked: bool, enabled: bool) {
+    draw_check(p, (r.0, r.1 + 2.0, CHECK, CHECK), checked, enabled);
+    let at = (r.0 + CHECK + 8.0, r.1, (r.2 - CHECK - 8.0).max(10.0), r.3);
+    let color = if enabled { TEXT } else { OFF };
+    p.text_in(&p.ellipsis(text, at.2, PX), at, PX, false, color, Canvas::LEFT);
+}
+
+/// 下拉按钮：白底、细边框、左边文字、右边箭头
+fn draw_popup(p: &Painter, r: Rect, text: &str, hot: bool) {
+    p.fill_round(r, 5.0, if hot { HOVER_BG } else { WHITE });
+    p.stroke_round(r, 5.0, FIELD_BORDER);
+    let at = (r.0 + 10.0, r.1, (r.2 - 32.0).max(10.0), r.3);
+    p.text_in(&p.ellipsis(text, at.2, PX), at, PX, false, TEXT, Canvas::LEFT);
+    p.icon(glyph::CHEVRON, r.0 + r.2 - 14.0, r.1 + r.3 / 2.0, 10.0, NOTE);
+}
+
+/// 输入框的边框：有焦点时是蓝的。输入控件自己没有边，嵌在边框里面
+fn draw_field(p: &Painter, r: Rect, focused: bool) {
+    p.fill_round((r.0 - 1.0, r.1 - 1.0, r.2 + 2.0, r.3 + 2.0), 5.0, if focused { ACCENT } else { FIELD_BORDER });
+    p.fill_round(r, 4.0, WHITE);
+}
+
+/// 按钮：`primary` 是蓝底白字（底栏的「保存」），其余浅灰底细边
+fn draw_button(p: &Painter, r: Rect, label: &str, hot: bool, primary: bool) {
+    if primary {
+        p.fill_round(r, 6.0, if hot { ACCENT_HOVER } else { ACCENT });
+    } else {
+        p.fill_round(r, 6.0, if hot { HOVER_BG } else { BTN_BG });
+        p.stroke_round(r, 6.0, BTN_BORDER);
+    }
+    let text = p.ellipsis(label, r.2 - 10.0, PX);
+    p.text_in(&text, r, PX, false, if primary { WHITE } else { TEXT }, Canvas::CENTER);
+}
+
+/// 缓存容量的滑块：1%–80%
+fn draw_slider(p: &Painter, r: Rect, pct: f32) {
+    let cy = r.1 + r.3 / 2.0;
+    let inner = r.2 - THUMB * 2.0;
+    p.fill_round((r.0 + THUMB, cy - 2.0, inner, 4.0), 2.0, TRACK);
+    // 拖过的那一段是蓝的
+    let x = r.0 + THUMB + inner * (pct - 1.0) / 79.0;
+    p.fill_round((r.0 + THUMB, cy - 2.0, (x - r.0 - THUMB).max(0.0), 4.0), 2.0, ACCENT);
+    p.fill_circle(x, cy, THUMB, WHITE);
+    p.stroke_circle(x, cy, THUMB - 0.75, 1.5, ACCENT);
+}
+
+/// 左上角对齐、自动换行的说明文字（最多两行）
+fn draw_note(p: &Painter, r: Rect, text: &str) {
+    for (i, line) in wrap_text(p, text, r.2, NOTE_PX).into_iter().take(2).enumerate() {
+        p.text(&line, r.0, r.1 + i as f32 * 15.0, NOTE_PX, false, NOTE);
+    }
+}
+
+/// 一行的标签：和右边的控件在同一行，左缘贴卡片里的留白
+fn row_label(p: &Painter, card_x: f32, ctl: Rect, text: &str) {
+    p.text_in(text, (card_x + CARD_PAD, ctl.1 + ctl.3 / 2.0 - 10.0, CARD_CTRL_X - CARD_PAD - 8.0, 20.0), PX, false, TEXT, Canvas::LEFT);
+}
+
+/// 浏览器标识下拉此刻显示的标题
+fn ua_title(index: usize) -> &'static str {
+    UA_TITLES.with(|t| t.get(index).copied()).unwrap_or_else(|| match Preset::from_index(index, 0) {
+        Preset::Edge => "Edge",
+        Preset::Firefox => "Firefox",
+        Preset::System => lite_core::ua::system_preset_title(),
+        Preset::Custom(_) => "自定义版本…",
+        _ => "Chrome",
+    })
+}
+
+// ---- 绘制：整张表单 ----
+
+impl SettingsPanel {
+    /// 输入框的边框，和没内容、没在输入时的提示
+    fn draw_field(&self, p: &Painter, field: Field, r: Rect, placeholder: &str) {
+        draw_field(p, r, field.focused());
+        if !placeholder.is_empty() && !field.focused() && field.text().is_empty() {
+            let at = (r.0 + 8.0, r.1, (r.2 - 16.0).max(10.0), r.3);
+            p.text_in(&p.ellipsis(placeholder, at.2, PX), at, PX, false, OFF, Canvas::LEFT);
+        }
+    }
+
+    fn draw(&self, c: &Canvas, s: Scale, body: Rect) {
+        let p = Painter::new(c, s, (body.0, body.1));
+        let lay = self.compute(body.2, body.3);
+        let form = *self.form.borrow();
+        let hover = self.hover.get();
+        let r = |ctl: Ctl| lay.rect(ctl).unwrap_or_default();
+        let (x0, x1, x2) = (lay.cards[0].0, lay.cards[1].0, lay.cards[2].0);
+        p.fill((0.0, 0.0, body.2, body.3), WHITE);
+        p.clip(lay.view);
+        for (card, title) in lay.cards.iter().zip(TITLES) {
+            p.fill_round(*card, 8.0, CARD_BG);
+            p.stroke_round(*card, 8.0, CARD_BORDER);
+            p.text_in(title, (card.0 + CARD_PAD, card.1 + 10.0, 240.0, 20.0), PX, true, HEADER, Canvas::LEFT);
+        }
+
+        // 常规
+        draw_check(&p, r(Ctl::AutoSwitch), form.auto_switch, true);
+        row_label(&p, x0, r(Ctl::AutoSwitch), "打开新标签后自动切换");
+        draw_check(&p, r(Ctl::NewTabLinks), form.new_tab_links, true);
+        row_label(&p, x0, r(Ctl::NewTabLinks), "点击收藏在新标签打开");
+        // 收藏栏：两个复选框同一行；「显示收藏栏」关着时「自动隐藏」是灰的
+        let (bar, auto) = (r(Ctl::BookmarkBar), r(Ctl::BookmarkAutoHide));
+        draw_check(&p, (bar.0, bar.1 + 2.0, CHECK, CHECK), form.bookmark_bar, true);
+        p.text_in("显示收藏栏", (bar.0 + CHECK + 6.0, bar.1, bar.2 - CHECK - 6.0, bar.3), PX, false, TEXT, Canvas::LEFT);
+        draw_check(&p, (auto.0, auto.1 + 2.0, CHECK, CHECK), form.bookmark_auto_hide, form.bookmark_bar);
+        let color = if form.bookmark_bar { TEXT } else { OFF };
+        p.text_in("自动隐藏", (auto.0 + CHECK + 6.0, auto.1, auto.2 - CHECK - 6.0, auto.3), PX, false, color, Canvas::LEFT);
+        row_label(&p, x0, r(Ctl::Engine), "搜索引擎");
+        draw_popup(&p, r(Ctl::Engine), ["必应", "百度"][form.engine.min(1)], hover == Some(Ctl::Engine));
+        row_label(&p, x0, r(Ctl::Homepage), "主页（新标签页）");
+        self.draw_field(&p, self.homepage.get(), r(Ctl::Homepage), "about:start 或任意网址");
+
+        // 缓存与下载
+        row_label(&p, x1, r(Ctl::Cache), "缓存模式");
+        draw_popup(&p, r(Ctl::Cache), ["内存（重启清空）", "磁盘（保留登录态）"][form.cache.min(1)], hover == Some(Ctl::Cache));
+        row_label(&p, x1, r(Ctl::Slider), "缓存容量");
+        draw_slider(&p, r(Ctl::Slider), form.quota_pct);
+        p.text_in(&pct_label(form.quota_pct, total_mb()), lay.slider_label, PX, false, TEXT, Canvas::RIGHT);
+        row_label(&p, x1, r(Ctl::DownloadDir), "下载目录");
+        self.draw_field(&p, self.download_dir.get(), r(Ctl::DownloadDir), "");
+        draw_button(&p, r(Ctl::Browse), "浏览…", hover == Some(Ctl::Browse), false);
+        draw_check_row(&p, r(Ctl::AskDownload), "每次下载前询问保存位置", form.ask_download, true);
+
+        // 浏览器标识
+        row_label(&p, x2, r(Ctl::Ua), "报给网站的名称");
+        draw_popup(&p, r(Ctl::Ua), ua_title(form.ua), hover == Some(Ctl::Ua));
+        if let Some(rc) = lay.rect(Ctl::UaCustom) {
+            self.draw_field(&p, self.ua_custom.get(), rc, "版本");
+        }
+        p.text_in("兼容站点", lay.label_ua, PX, false, TEXT, Canvas::LEFT);
+        self.ua_sites.draw(&p, r(Ctl::UaSites));
+        draw_note(&p, lay.note_ua, "兼容站点自动使用系统标识（解决 Cloudflare 验证）；其余站点按上方标识");
+
+        // 广告过滤
+        draw_check_row(&p, r(Ctl::AdblockEnabled), "启用广告过滤", form.adblock_enabled, true);
+        p.text_in("规则订阅", lay.label_subs, PX, false, TEXT, Canvas::LEFT);
+        self.draw_field(&p, self.adblock_subs.get(), r(Ctl::AdblockSubs), "");
+        draw_button(&p, r(Ctl::AdblockRules), "编辑自定义规则…", hover == Some(Ctl::AdblockRules), false);
+        draw_button(&p, r(Ctl::AdblockUpdate), "更新规则", hover == Some(Ctl::AdblockUpdate), false);
+        // 状态行在卡片里折行；几份订阅各出一个错时一个错占一行起
+        let status = self.status_lines(lay.status_ad.2);
+        for (i, line) in status.iter().enumerate() {
+            p.text_in(line, (lay.status_ad.0, lay.status_ad.1 + i as f32 * STATUS_LINE_H, lay.status_ad.2, 20.0), PX, false, NOTE, Canvas::LEFT);
+        }
+        draw_note(&p, lay.note_ad, "规则更新后对新打开的标签生效");
+
+        // 隐私与性能
+        draw_check_row(&p, r(Ctl::TabSleep), "后台标签休眠（切回时重新加载）", form.tab_sleep, true);
+        draw_note(&p, lay.note_sleep, "长时间没看或内存紧张时释放页面内存；播放音视频的标签不会休眠");
+        draw_check_row(&p, r(Ctl::PersistCookies), "内存模式加密保存 Cookie（重启后保持登录）", form.persist_cookies, true);
+        draw_check_row(&p, r(Ctl::HistoryEnabled), "记录浏览历史（地址与标题加密存储，可随时清空）", form.history_enabled, true);
+        p.text_in("清理白名单", lay.label_wl, PX, false, TEXT, Canvas::LEFT);
+        self.whitelist.draw(&p, r(Ctl::Whitelist));
+        draw_note(&p, lay.note_wl, "清空历史 / 清除 Cookie 与缓存时保留这些域名；*. 开头包含所有子域名");
+
+        p.reset_clip();
+        // 表单自己的滚动条
+        let (offset, color) = (self.scroll.borrow().offset(), self.scroll.borrow().thumb_color());
+        if let Some(thumb) = Scroll::thumb(lay.view, lay.content_h, offset) {
+            p.fill_round(thumb, Scroll::THUMB_RADIUS, color);
+        }
+        // 底栏：压在表单上面，固定在底部
+        let top = body.3 - FOOTER_H;
+        p.fill((0.0, top, body.2, FOOTER_H), WHITE);
+        p.hline(0.0, top, body.2, FOOTER_LINE);
+        draw_button(&p, r(Ctl::Save), "保存", hover == Some(Ctl::Save), true);
+        draw_button(&p, r(Ctl::Cancel), "取消", hover == Some(Ctl::Cancel), false);
+    }
+}
+
+// ---- 鼠标 ----
+
+impl SettingsPanel {
+    /// 按住鼠标（拖滑块、拖滚动条）。鼠标消息是浮层的窗口过程转来的，捕获的也是浮层
+    fn capture(&self) {
+        unsafe {
+            let _ = SetCapture(crate::overlay::hwnd());
+        }
+        self.captured.set(true);
+    }
+
+    /// 松开鼠标。失去捕获那一下（Cancel）不算松开，只把标记清掉
+    fn release(&self, msg: Msg) {
+        self.dragging.set(false);
+        if self.captured.replace(false) && msg == Msg::Up {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    /// (x, y) 落在哪个控件上（底栏上的也算）
+    fn hit(&self, x: f32, y: f32, lay: &Layout) -> Option<Ctl> {
+        lay.ctl.iter().find(|(_, r)| contains(*r, x, y)).map(|(c, _)| *c)
+    }
+
+    /// 此刻的两个站点列表和它们的矩形
+    fn editors(&self, lay: &Layout) -> [(&SiteList, Option<Rect>); 2] {
+        [(&self.ua_sites, lay.rect(Ctl::UaSites)), (&self.whitelist, lay.rect(Ctl::Whitelist))]
+    }
+
+    fn on_move(&self, x: f32, y: f32, lay: &Layout) -> bool {
+        // 借用先放掉再调 scrolled（见 clamp_scroll）
+        let moved = self.scroll.borrow_mut().mouse(Msg::Move, x, y, lay.view, lay.content_h);
+        let mut changed = self.scrolled(moved);
+        if self.dragging.get() {
+            self.drag_slider(x, lay);
+            return true;
+        }
+        // 站点列表里悬停的「×」
+        for (list, at) in self.editors(lay) {
+            let hot = at.filter(|r| contains(*r, x, y)).and_then(|r| list.close_at(x - r.0, y - r.1));
+            changed |= list.set_hover(hot);
+        }
+        let hit = self.hit(x, y, lay);
+        changed |= self.hover.replace(hit) != hit;
+        changed
+    }
+
+    fn on_down(&self, x: f32, y: f32, lay: &Layout) -> bool {
+        if self.scroll.borrow_mut().mouse(Msg::Down, x, y, lay.view, lay.content_h) {
+            self.capture();
+            return true;
+        }
+        // 站点列表：点在「×」上删那一个，点在别处焦点进输入处
+        for (list, at) in self.editors(lay) {
+            if let Some(r) = at.filter(|r| contains(*r, x, y)) {
+                match list.close_at(x - r.0, y - r.1) {
+                    Some(i) => list.remove(i),
+                    None => list.focus_input(),
+                }
+                return true;
+            }
+        }
+        let Some(ctl) = self.hit(x, y, lay) else { return false };
+        match ctl {
+            Ctl::AutoSwitch
+            | Ctl::NewTabLinks
+            | Ctl::BookmarkBar
+            | Ctl::BookmarkAutoHide
+            | Ctl::AskDownload
+            | Ctl::AdblockEnabled
+            | Ctl::TabSleep
+            | Ctl::PersistCookies
+            | Ctl::HistoryEnabled => self.toggle(ctl),
+            Ctl::Engine | Ctl::Cache | Ctl::Ua => self.popup(ctl, lay.rect(ctl).unwrap_or_default()),
+            Ctl::Slider => {
+                self.dragging.set(true);
+                self.capture();
+                self.drag_slider(x, lay);
+            }
+            Ctl::Browse => self.browse(),
+            Ctl::AdblockRules => edit_custom_rules(),
+            Ctl::AdblockUpdate => self.update_rules(),
+            Ctl::Save => self.save(),
+            Ctl::Cancel => self.cancel(),
+            // 输入框自己处理；站点列表在上面处理过了
+            _ => {}
+        }
+        true
+    }
+
+    fn on_up(&self, msg: Msg, x: f32, y: f32, lay: &Layout) -> bool {
+        let was_dragging = self.dragging.get();
+        let moved = self.scroll.borrow_mut().mouse(msg, x, y, lay.view, lay.content_h);
+        let scrolled = self.scrolled(moved);
+        self.release(msg);
+        was_dragging || scrolled
+    }
+
+    /// 手形光标：点得着的控件、站点列表、滚动条
+    fn hand_at(&self, x: f32, y: f32, lay: &Layout) -> bool {
+        if self.hit(x, y, lay).is_some() {
+            return true;
+        }
+        let over_list = self.editors(lay).iter().any(|(_, at)| at.is_some_and(|r| contains(r, x, y)));
+        let over_bar = Scroll::thumb(lay.view, lay.content_h, self.scroll.borrow().offset()).is_some_and(|t| contains(t, x, y));
+        over_list || over_bar
+    }
+}
+
+// ---- 接进抽屉 ----
+
+impl Panel for SettingsPanel {
+    /// 每次打开抽屉都按设置重填一遍（上次没保存的改动不留），表单回到顶部
+    fn open(&self) {
+        self.load();
+        self.scroll.borrow_mut().to_top();
+        self.hover.set(None);
+        self.place();
+        crate::overlay::invalidate();
+    }
+
+    fn close(&self) {
+        // 焦点还在输入框里的话先交还页面：藏起来的控件不能留着焦点
+        if self.fields().iter().any(|f| f.focused()) {
+            crate::window::focus_page();
+        }
+        for field in self.fields() {
+            if field.is_valid() {
+                field.show(false);
+            }
+        }
+        self.ua_sites.hide();
+        self.whitelist.hide();
+        self.hover.set(None);
+        self.dragging.set(false);
+    }
+
+    fn controls(&self, parent: HWND) {
+        // 回车 = 保存，Esc = 取消；Tab 在各个输入框之间走
+        let key: Rc<dyn Fn(Key) -> bool> = Rc::new(|key| match key {
+            Key::Enter => {
+                panel().save();
+                true
+            }
+            Key::Escape => {
+                panel().cancel();
+                true
+            }
+            Key::Backspace => false,
+        });
+        let hooks = Hooks {
+            key: Some(key),
+            focus: Some(Rc::new(|_| crate::overlay::invalidate())),
+            tab: Some(Rc::new(|back| panel().focus_field(back))),
+            ..Hooks::default()
+        };
+        self.homepage.set(Field::create(parent, Scale(1.0), (0.0, 0.0, 0.0, 0.0), PX, false, hooks.clone()));
+        self.download_dir.set(Field::create(parent, Scale(1.0), (0.0, 0.0, 0.0, 0.0), PX, false, hooks.clone()));
+        self.adblock_subs.set(Field::create(parent, Scale(1.0), (0.0, 0.0, 0.0, 0.0), PX, false, hooks.clone()));
+        self.ua_custom.set(Field::create(parent, Scale(1.0), (0.0, 0.0, 0.0, 0.0), PX, false, hooks));
+        // 站点列表的输入控件带着回调，回调要能一直用到它们：从进程里那一个面板上取
+        panel().ua_sites.create(parent);
+        panel().whitelist.create(parent);
+    }
+
+    fn resize(&self, body: Rect, s: Scale) {
+        self.geom.set(Some((body, s)));
+        self.place();
+        self.clamp_scroll();
+    }
+
+    fn render(&self, c: &Canvas, s: Scale, body: Rect) {
+        self.draw(c, s, body)
+    }
+
+    /// 鼠标事件。(x, y) 是浮层坐标，面板里用的是相对内容区左上角的
+    fn mouse(&self, msg: Msg, x: f32, y: f32, body: Rect) -> bool {
+        let lay = self.compute(body.2, body.3);
+        let (x, y) = (x - body.0, y - body.1);
+        match msg {
+            Msg::Move => self.on_move(x, y, &lay),
+            Msg::Down => self.on_down(x, y, &lay),
+            Msg::Up | Msg::Cancel => self.on_up(msg, x, y, &lay),
+            // 设置面板没有右键菜单
+            Msg::Right => true,
+            Msg::Leave => {
+                let left = self.hover.replace(None).is_some();
+                self.ua_sites.set_hover(None) | self.whitelist.set_hover(None) | left
+            }
+            Msg::Wheel(notches) => {
+                // 鼠标下面是内容放不下的站点列表：先滚它
+                for (list, at) in self.editors(&lay) {
+                    if at.is_some_and(|r| contains(r, x, y)) && list.wheel(notches) {
+                        return true;
+                    }
+                }
+                let moved = self.scroll.borrow_mut().wheel(notches, lay.view.3, lay.content_h);
+                self.scrolled(moved)
+            }
+        }
+    }
+
+    fn hand(&self, x: f32, y: f32, body: Rect) -> bool {
+        let lay = self.compute(body.2, body.3);
+        self.hand_at(x - body.0, y - body.1, &lay)
+    }
+
+    /// 输入控件问颜色
+    fn colors(&self, hdc: HDC, control: HWND) -> Option<HBRUSH> {
+        if self.fields().iter().any(|f| f.0 == control) {
+            return fields::colors(hdc, control, WHITE);
+        }
+        self.ua_sites.colors(hdc, control).or_else(|| self.whitelist.colors(hdc, control))
+    }
+}
+
+impl SettingsPanel {
+    /// 四个普通的输入框
+    fn fields(&self) -> [Field; 4] {
+        [self.homepage.get(), self.download_dir.get(), self.adblock_subs.get(), self.ua_custom.get()]
+    }
+}
+
+// ---- 给自检程序用的入口（examples/settings_selftest.rs）。正常运行的代码不碰这里 ----
+
+#[doc(hidden)]
+pub mod testing {
+    use super::*;
+
+    /// 表单里的草稿
+    pub fn form() -> Form {
+        *panel().form.borrow()
+    }
+
+    /// 此刻的排版；抽屉没开着是 None
+    pub fn layout() -> Option<Layout> {
+        let (body, _) = panel().geom.get()?;
+        Some(panel().compute(body.2, body.3))
+    }
+
+    /// 广告过滤的状态行折成的每一行，和它量出来的宽度（逻辑像素）：自检用来核对没有一行超出卡片
+    pub fn status_lines() -> Option<Vec<(String, f32)>> {
+        let lay = layout()?;
+        let scale = panel().text_scale();
+        Some(panel().status_lines(lay.status_ad.2).into_iter().map(|line| {
+            let width = gfx::text_width(&line, Font::ui(PX * scale)) / scale;
+            (line, width)
+        }).collect())
+    }
+
+    /// 相当于点了一下复选框
+    pub fn toggle(ctl: Ctl) {
+        panel().toggle(ctl);
+    }
+
+    /// 相当于在下拉里选了第 `index` 项（不真弹菜单）
+    pub fn select(ctl: Ctl, index: usize) {
+        panel().select(ctl, index);
+    }
+
+    pub fn save() {
+        panel().save();
+    }
+
+    pub fn cancel() {
+        panel().cancel();
+    }
+
+    /// 输入框里的文字直接写进去 / 读出来（不经过键盘）
+    pub fn set_field(ctl: Ctl, text: &str) {
+        let _ = match ctl {
+            Ctl::Homepage => panel().homepage.get().set_text(text),
+            Ctl::DownloadDir => panel().download_dir.get().set_text(text),
+            Ctl::AdblockSubs => panel().adblock_subs.get().set_text(text),
+            Ctl::UaCustom => panel().ua_custom.get().set_text(text),
+            _ => {}
+        };
+    }
+
+    pub fn field_text(ctl: Ctl) -> String {
+        match ctl {
+            Ctl::DownloadDir => panel().download_dir.get().text(),
+            Ctl::AdblockSubs => panel().adblock_subs.get().text(),
+            Ctl::UaCustom => panel().ua_custom.get().text(),
+            _ => panel().homepage.get().text(),
+        }
+    }
+
+    /// 输入控件此刻显示着没有（滚出滚动区的、没选「自定义版本」时的版本号都是藏着的）
+    pub fn field_shown(ctl: Ctl) -> bool {
+        match ctl {
+            Ctl::DownloadDir => panel().download_dir.get().is_shown(),
+            Ctl::AdblockSubs => panel().adblock_subs.get().is_shown(),
+            Ctl::UaCustom => panel().ua_custom.get().is_shown(),
+            _ => panel().homepage.get().is_shown(),
+        }
+    }
+
+    /// 点「浏览…」时不弹对话框，直接当作选了这个目录（None = 恢复成真弹）
+    pub fn auto_pick(path: Option<&str>) {
+        AUTO_PICK.with(|a| a.set(path.map(str::to_string)));
+    }
+
+    /// 相当于点了一下「浏览…」
+    pub fn browse() {
+        panel().browse();
+    }
+
+    /// 相当于点了一下「更新规则」
+    pub fn update_rules() {
+        panel().update_rules();
+    }
+
+    /// 滑块上的文字，比如「20% · 3.2 GB」
+    pub fn slider_label() -> String {
+        pct_label(panel().form.borrow().quota_pct, total_mb())
+    }
+
+    // ---- 站点列表 ----
+
+    fn list(ua: bool) -> &'static SiteList {
+        if ua {
+            &panel().ua_sites
+        } else {
+            &panel().whitelist
+        }
+    }
+
+    /// 「兼容站点」（`ua` 为真）或「清理白名单」此刻的条目
+    pub fn sites(ua: bool) -> Vec<String> {
+        list(ua).value()
+    }
+
+    /// 直接把条目设成这些
+    pub fn set_sites(ua: bool, items: &[&str]) {
+        list(ua).set_value(items.iter().map(|s| s.to_string()).collect());
+    }
+
+    /// 那个站点列表的输入控件显示着没有
+    pub fn site_input_shown(ua: bool) -> bool {
+        list(ua).input_field().is_shown()
+    }
+
+    /// 相当于在那个站点列表的输入处打了这段文字再回车
+    pub fn type_sites(ua: bool, text: &str) {
+        site_list::testing::type_text(list(ua), text);
+    }
+
+    /// 相当于在那个站点列表的输入处打了这段文字（还没回车）
+    pub fn type_raw(ua: bool, text: &str) {
+        site_list::testing::set_input(list(ua), text);
+    }
+
+    /// 相当于在那个站点列表的输入处按了一下退格
+    pub fn backspace_sites(ua: bool) -> bool {
+        site_list::testing::backspace(list(ua))
+    }
+
+    /// 输入处里此刻的文字
+    pub fn site_input(ua: bool) -> String {
+        site_list::testing::input_text(list(ua))
+    }
+
+    /// 硬设那个站点列表的输入处有没有焦点（None = 看输入控件自己的）
+    pub fn focus_sites(ua: bool, on: Option<bool>) {
+        site_list::testing::set_focus(list(ua), on);
+    }
+
+    /// 那个站点列表从第几行开始显示
+    pub fn first_row(ua: bool) -> usize {
+        site_list::testing::first_row(list(ua))
+    }
+
+    /// 悬停着的「×」是哪个标签的
+    pub fn hover_sites(ua: bool) -> Option<usize> {
+        site_list::testing::hover(list(ua))
+    }
+
+    /// 那个站点列表的输入控件该摆在浮层的哪儿（浮层坐标）：照排版算出来的位置
+    pub fn site_input_spot(ua: bool) -> Option<(f32, f32, f32, f32)> {
+        let (ox, oy) = origin()?;
+        let at = layout()?.rect(if ua { Ctl::UaSites } else { Ctl::Whitelist })?;
+        let input = site_list::testing::layout(list(ua))?.input;
+        // 站点列表把输入控件摆在排版留出的位置里，上下各让 1 像素
+        Some((ox + at.0 + input.0, oy + at.1 + input.1 + 1.0, input.2, input.3 - 2.0))
+    }
+
+    /// 那个站点列表的输入控件（子窗口）此刻实际摆在浮层的哪儿（浮层坐标）：和画的位置对不上就是没重摆
+    pub fn site_input_rect(ua: bool) -> Option<(f32, f32, f32, f32)> {
+        let field = list(ua).input_field();
+        if !field.is_valid() {
+            return None;
+        }
+        let overlay = crate::overlay::hwnd();
+        let (mut r, mut at) = (RECT::default(), POINT::default());
+        unsafe {
+            let _ = GetWindowRect(field.0, &mut r);
+            let _ = ClientToScreen(overlay, &mut at);
+        }
+        let s = Scale::for_window(overlay);
+        Some((s.logical(r.left - at.x), s.logical(r.top - at.y), s.logical(r.right - r.left), s.logical(r.bottom - r.top)))
+    }
+
+    // ---- 坐标（浮层坐标），给自检往上面点鼠标用 ----
+
+    /// 内容区的原点；抽屉没开着是 None
+    fn origin() -> Option<(f32, f32)> {
+        panel().geom.get().map(|(body, _)| (body.0, body.1))
+    }
+
+    fn center(r: Rect) -> (f32, f32) {
+        (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+    }
+
+    /// 一个控件的中心
+    pub fn center_of(ctl: Ctl) -> Option<(f32, f32)> {
+        let (ox, oy) = origin()?;
+        layout()?.rect(ctl).map(|r| center((ox + r.0, oy + r.1, r.2, r.3)))
+    }
+
+    /// 某个站点列表里第 `i` 个标签的「×」的中心
+    pub fn close_spot(ua: bool, i: usize) -> Option<(f32, f32)> {
+        let (ox, oy) = origin()?;
+        let r = layout()?.rect(if ua { Ctl::UaSites } else { Ctl::Whitelist })?;
+        let chip = site_list::testing::layout(list(ua))?.chips.get(i)?.1;
+        Some((ox + r.0 + chip.0 + chip.2 - 8.0, oy + r.1 + chip.1 + chip.3 / 2.0))
+    }
+
+    /// 滑块拖到某个百分比（发真实的鼠标消息）
+    pub fn drag_slider(pct: f32) -> Option<()> {
+        let (body, _) = panel().geom.get()?;
+        let lay = panel().compute(body.2, body.3);
+        let r = lay.rect(Ctl::Slider)?;
+        let (y, inner) = (body.1 + r.1 + r.3 / 2.0, r.2 - THUMB * 2.0);
+        let to = body.0 + r.0 + THUMB + inner * (pct.clamp(1.0, 80.0) - 1.0) / 79.0;
+        crate::overlay::testing::drag(body.0 + r.0 + THUMB + 1.0, y, to, y);
+        Some(())
+    }
+
+    /// 表单卷上去的距离
+    pub fn scroll_offset() -> f32 {
+        panel().scroll.borrow().offset()
+    }
+
+    /// 滚动条滑块的矩形（浮层坐标）；内容不用滚就没有
+    pub fn thumb() -> Option<(f32, f32, f32, f32)> {
+        let lay = layout()?;
+        let (ox, oy) = origin()?;
+        Scroll::thumb(lay.view, lay.content_h, panel().scroll.borrow().offset()).map(|r| (ox + r.0, oy + r.1, r.2, r.3))
+    }
+
+    /// 悬停着的控件
+    pub fn hover() -> Option<Ctl> {
+        panel().hover.get()
+    }
+
+    /// 广告过滤卡片里那一行状态
+    pub fn adblock_status() -> String {
+        SettingsPanel::adblock_status()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cards_stack_below_each_other_with_their_gaps() {
+        let gaps = [CARD_GAP, CARD_GAP, FORM_BOTTOM];
+        let (ys, h) = stack_cards(&[100.0, 80.0, 50.0], &[0.0; 3], &gaps);
+        assert_eq!(ys, vec![16.0, 128.0, 220.0]);
+        assert_eq!(h, 274.0);
+    }
+
+    #[test]
+    fn taller_cards_push_the_rest_down() {
+        let gaps = [CARD_GAP, CARD_GAP, FORM_BOTTOM];
+        let (ys, h) = stack_cards(&[100.0, 80.0, 50.0], &[64.0, 0.0, 32.0], &gaps);
+        assert_eq!(ys, vec![16.0, 192.0, 284.0]);
+        assert_eq!(h, 370.0);
+    }
+
+    #[test]
+    fn no_cards_leaves_only_the_top_margin() {
+        assert_eq!(stack_cards(&[], &[], &[]), (Vec::new(), FORM_TOP));
+    }
+
+    #[test]
+    fn long_status_text_wraps_inside_the_card() {
+        // 量字宽的换成「一个字符 10 宽」：折行的规则不用字体也能验
+        let width_of = |t: &str| t.chars().count() as f32 * 10.0;
+        assert_eq!(wrap_with("已加载 3 条", 200.0, width_of), vec!["已加载 3 条"]);
+        // 一个比整行还长的地址：按字符硬拆，一行都不超过宽度，字符一个不少
+        let url = "https://example.com/a-deliberately-long-subscription-address/rules.txt";
+        let lines = wrap_with(url, 150.0, width_of);
+        assert_eq!(lines.concat(), url);
+        assert!(lines.iter().all(|l| l.len() <= 15 && !l.is_empty()), "{lines:?}");
+        assert!(lines.len() > 1);
+        // 「⚠ 地址：原因」：地址拆得开，汉字之间也拆得开，换出来的几行拼回去还是这段话
+        let text = format!("⚠ {url}：由于目标计算机积极拒绝，无法连接。 (os error 10061)");
+        let lines = wrap_with(&text, 150.0, width_of);
+        assert!(lines.len() >= 3, "{lines:?}");
+        assert!(lines.iter().all(|l| width_of(l) <= 150.0), "{lines:?}");
+        let squashed = |s: &str| s.replace(' ', "");
+        assert_eq!(squashed(&lines.concat()), squashed(&text));
+        assert_eq!(wrap_with("", 150.0, width_of), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_wrapped_status_line_makes_the_adblock_card_taller() {
+        assert_eq!(card_heights(1, 1, 1).1, [0.0; 5]);
+        // 没有行数（状态还不知道）也按一行算，卡片不会变矮
+        assert_eq!(card_heights(1, 1, 0).1, [0.0; 5]);
+        assert_eq!(card_heights(1, 1, 3).1, [0.0, 0.0, 0.0, 2.0 * STATUS_LINE_H, 0.0]);
+    }
+
+    #[test]
+    fn the_cache_slider_round_trips_through_megabytes() {
+        assert_eq!(mb_from_pct(pct_from_mb(2048, 16384.0), 16384.0), 2048);
+        // 设置里的容量超出滑块的范围：夹到 1%–80%
+        assert_eq!(pct_from_mb(1, 16384.0), 1.0);
+        assert_eq!(pct_from_mb(16384, 16384.0), 80.0);
+        assert_eq!(pct_label(20.0, 2048.0), "20% · 410 MB");
+        assert_eq!(pct_label(50.0, 16384.0), "50% · 8.0 GB");
+    }
+
+    #[test]
+    fn a_field_rolled_out_of_view_is_hidden_and_one_on_the_edge_is_cut() {
+        let view = (0.0, 0.0, 440.0, 600.0);
+        assert_eq!(inside((10.0, 20.0, 100.0, 24.0), view), Some((10.0, 20.0, 100.0, 24.0)));
+        // 下沿压着滚动区的底：只露出里面的 10 像素
+        assert_eq!(inside((10.0, 590.0, 100.0, 24.0), view), Some((10.0, 590.0, 100.0, 10.0)));
+        // 露出来的不到 8 像素、或者整个在外面：藏起来
+        assert_eq!(inside((10.0, 595.0, 100.0, 24.0), view), None);
+        assert_eq!(inside((10.0, 650.0, 100.0, 24.0), view), None);
+    }
+
+    #[test]
+    fn cards_follow_the_drawer_width_and_controls_line_up() {
+        let p = SettingsPanel::new();
+        let (w, h) = (440.0, 656.0);
+        let lay = p.compute(w, h);
+        assert!(lay.cards.iter().all(|c| (c.2 - 400.0).abs() < 0.5), "{:?}", lay.cards);
+        // 控件列的左缘是 170，右缘到卡片右缘都是 14
+        for ctl in [Ctl::Engine, Ctl::Homepage, Ctl::Cache, Ctl::Ua] {
+            let r = lay.rect(ctl).unwrap();
+            assert!((r.0 - lay.cards[0].0 - CARD_CTRL_X).abs() < 0.5, "{ctl:?}: {r:?}");
+            assert!((lay.cards[0].0 + lay.cards[0].2 - CARD_PAD - (r.0 + r.2)).abs() < 0.5, "{ctl:?}: {r:?}");
+        }
+        // 订阅地址长：输入框不占 170 的控件列，左缘 86，默认卡片里宽 300；标签右缘离它 8
+        let subs = lay.rect(Ctl::AdblockSubs).unwrap();
+        assert!((subs.0 - lay.cards[3].0 - SUBS_CTRL_X).abs() < 0.5);
+        assert!((subs.2 - 300.0).abs() < 0.5);
+        assert!((lay.label_subs.0 + lay.label_subs.2 + 8.0 - subs.0).abs() < 0.5);
+        // 两个站点列表铺满卡片宽度（左右各 14），1 行时 24 高
+        for (ctl, card) in [(Ctl::UaSites, &lay.cards[2]), (Ctl::Whitelist, &lay.cards[4])] {
+            let r = lay.rect(ctl).unwrap();
+            assert!((r.0 - card.0 - CARD_PAD).abs() < 0.5 && (card.0 + card.2 - CARD_PAD - r.0 - r.2).abs() < 0.5);
+            assert_eq!(r.3, 24.0);
+        }
+        assert_eq!(lay.content_h, 1090.0);
+        // 拉宽到 700：卡片 660，站点列表 632
+        let wide = p.compute(700.0, h);
+        assert!(wide.cards.iter().all(|c| (c.2 - 660.0).abs() < 0.5));
+        assert_eq!(wide.rect(Ctl::UaSites).unwrap().2, 632.0);
+        assert_eq!(wide.rect(Ctl::UaSites).unwrap().0, CARD_X + CARD_PAD);
+        assert_eq!(wide.rect(Ctl::AdblockSubs).unwrap().2, 560.0);
+        // 缩回去：和原来一模一样
+        assert_eq!(p.compute(w, h), lay);
+    }
+
+    #[test]
+    fn the_footer_sticks_to_the_bottom_and_the_form_scrolls_above_it() {
+        let p = SettingsPanel::new();
+        let lay = p.compute(440.0, 700.0);
+        assert_eq!(lay.rect(Ctl::Save), Some((340.0, 659.0, 80.0, 30.0)));
+        assert_eq!(lay.rect(Ctl::Cancel), Some((252.0, 659.0, 80.0, 30.0)));
+        assert_eq!(lay.view, (0.0, 0.0, 440.0, 648.0));
+        assert!(lay.content_h > lay.view.3, "表单比滚动区高，能上下滚");
+        // 抽屉变矮 200：底栏跟着上移，滚动区矮 200，表单本身不变
+        let short = p.compute(440.0, 500.0);
+        assert_eq!(short.rect(Ctl::Save).unwrap().1, 459.0);
+        assert_eq!(short.view.3, 448.0);
+        assert_eq!(short.content_h, lay.content_h);
+        assert_eq!(short.cards, lay.cards);
+    }
+
+    #[test]
+    fn the_custom_version_field_takes_space_from_the_popup() {
+        let p = SettingsPanel::new();
+        assert!(p.compute(440.0, 700.0).rect(Ctl::UaCustom).is_none());
+        p.form.borrow_mut().ua = Preset::Custom(0).index();
+        let lay = p.compute(440.0, 700.0);
+        let (popup, custom) = (lay.rect(Ctl::Ua).unwrap(), lay.rect(Ctl::UaCustom).unwrap());
+        // 下拉右缘 = 版本号输入框左缘 − 8，不重叠
+        assert!((popup.0 + popup.2 + 8.0 - custom.0).abs() < 0.5);
+        assert!((lay.cards[2].0 + lay.cards[2].2 - CARD_PAD - (custom.0 + custom.2)).abs() < 0.5);
+    }
+
+    #[test]
+    fn bookmark_bar_switches_share_a_row_without_overlapping() {
+        let p = SettingsPanel::new();
+        let lay = p.compute(440.0, 700.0);
+        let (a, b) = (lay.rect(Ctl::BookmarkBar).unwrap(), lay.rect(Ctl::BookmarkAutoHide).unwrap());
+        assert_eq!(a.1, b.1);
+        assert!(b.0 >= a.0 + a.2);
+        assert!(b.0 + b.2 <= lay.cards[0].0 + lay.cards[0].2 - CARD_PAD + 0.5);
+    }
+
+    #[test]
+    fn a_switched_off_switch_does_not_toggle() {
+        let p = SettingsPanel::new();
+        p.toggle(Ctl::BookmarkAutoHide);
+        assert!(!p.form.borrow().bookmark_auto_hide, "收藏栏没显示时「自动隐藏」点不动");
+        p.toggle(Ctl::BookmarkBar);
+        p.toggle(Ctl::BookmarkAutoHide);
+        assert!(p.form.borrow().bookmark_auto_hide);
+    }
+
+    #[test]
+    fn selecting_past_the_last_item_lands_on_the_last_one() {
+        let p = SettingsPanel::new();
+        p.select(Ctl::Engine, 7);
+        assert_eq!(p.form.borrow().engine, 1);
+        p.select(Ctl::Ua, 99);
+        assert_eq!(p.form.borrow().ua, Preset::Custom(0).index());
+    }
+
+    /// 把设置页离屏画成 PNG（人工核对排版）：
+    ///   cargo test -p shell-windows --lib -- --ignored render_settings_preview --nocapture
+    #[test]
+    #[ignore]
+    fn render_settings_preview() {
+        use crate::drawer;
+        use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+
+        crate::gfx::startup();
+        let p = SettingsPanel::new();
+        p.form.borrow_mut().auto_switch = true;
+        p.form.borrow_mut().bookmark_bar = true;
+        p.form.borrow_mut().bookmark_auto_hide = true;
+        p.form.borrow_mut().quota_pct = 25.0;
+        p.form.borrow_mut().ua = Preset::Custom(0).index();
+        p.form.borrow_mut().history_enabled = true;
+        p.scroll.borrow_mut().jump(0.0, 1.0, f32::INFINITY);
+        p.ua_sites.set_value(
+            ["atcoder.jp", "example.com", "*.github.com", "a-very-long-domain-name-for-checking-ellipsis.example.org"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        );
+        p.whitelist.set_value((0..14).map(|i| format!("site{i}.example.com")).collect());
+        site_list::testing::set_focus(&p.ua_sites, Some(true));
+
+        let (w, h) = (1240, 1500);
+        let screen = unsafe { GetDC(None) };
+        let c = Canvas::new(screen, w, h).expect("离屏画布");
+        unsafe {
+            ReleaseDC(None, screen);
+        }
+        c.clear(gfx::rgb(0xE8, 0xEA, 0xED));
+        // (左边, 宽, 表单卷上去多少)
+        for (x, width, scroll) in [(8.0, 440.0, 0.0), (464.0, 440.0, 760.0), (920.0, 312.0, 300.0)] {
+            let top = 8.0;
+            c.fill_at(x as i32, top as i32, width as i32, h - 16, WHITE);
+            drawer::render_header(&c, Scale(1.0), x, top, width, drawer::Drawer::Settings.title(), false, None, false);
+            let body = (x, top + drawer::HEADER_H, width, h as f32 - 16.0 - drawer::HEADER_H);
+            p.scroll.borrow_mut().jump(scroll, body.3 - FOOTER_H, f32::INFINITY);
+            p.resize(body, Scale(1.0));
+            p.draw(&c, Scale(1.0), body);
+        }
+        let path = std::env::temp_dir().join("lite-settings-preview.png");
+        let saved = c.save_png(&path.to_string_lossy());
+        eprintln!("预览图: {}", path.display());
+        assert!(saved);
+    }
+}

@@ -58,19 +58,49 @@ pub fn status_text(state: &State) -> &'static str {
 }
 
 /// 文件名清洗：只取最后一段路径，去掉控制字符和冒号，空则用 `download`。
-/// 冒号在 Finder 里显示成斜杠，必须去掉。
+/// 冒号在 Finder 里显示成斜杠，必须去掉。Windows 上另外去掉 `*?"<>|`、结尾的点和空格，
+/// 并给保留设备名（CON、NUL、COM1…）加前缀——这些在资源管理器里根本建不出来。
 pub fn sanitize_filename(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let cleaned: String = last
+    let mut cleaned: String = last
         .chars()
-        .filter(|c| !c.is_control() && *c != ':' && *c != '\0')
+        .filter(|c| !c.is_control() && *c != ':' && *c != '\0' && !invalid_on_windows(*c))
         .collect();
+    if cfg!(target_os = "windows") {
+        cleaned = windows_safe(&cleaned);
+    }
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         "download".to_string()
     } else {
         trimmed.to_string()
     }
+}
+
+/// Windows 文件名里不允许出现的字符（其他平台保留，macOS 上问号、星号都是合法文件名）
+fn invalid_on_windows(c: char) -> bool {
+    cfg!(target_os = "windows") && matches!(c, '*' | '?' | '"' | '<' | '>' | '|')
+}
+
+/// Windows 的两条额外规则：结尾的点/空格会被系统悄悄吃掉；设备名不能当文件名（含 `CON.txt` 这种写法）
+/// 纯逻辑、全平台编译；仅 cfg!(windows) 分支调用
+fn windows_safe(name: &str) -> String {
+    let name = name.trim_end_matches(['.', ' ']);
+    if is_device_name(name.split('.').next().unwrap_or("")) {
+        format!("_{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// CON / PRN / AUX / NUL 与 COM1–9、LPT1–9
+fn is_device_name(stem: &str) -> bool {
+    let stem = stem.to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let port = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+    matches!(port, Some(n) if n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9'))
 }
 
 /// 同名不覆盖：`名.ext` 已存在则用 `名(1).ext`、`名(2).ext`…（与 Linux 版一致）。
@@ -206,16 +236,29 @@ mod tests {
         assert_eq!(sanitize_filename("bad:name\n"), "badname");
         assert_eq!(sanitize_filename("   "), "download");
         assert_eq!(sanitize_filename(""), "download");
-        assert_eq!(sanitize_filename(".."), "..");
+        // macOS 上 ".." 是合法文件名；Windows 上结尾的点会被吃掉，等于没有名字
+        assert_eq!(
+            sanitize_filename(".."),
+            if cfg!(target_os = "windows") { "download" } else { ".." }
+        );
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(sanitize_filename("a*b?c<d>e|f\"g.txt"), "abcdefg.txt");
+            assert_eq!(sanitize_filename("report.txt... "), "report.txt");
+            assert_eq!(sanitize_filename("CON.txt"), "_CON.txt");
+            assert_eq!(sanitize_filename("com1"), "_com1");
+            assert_eq!(sanitize_filename("console.txt"), "console.txt");
+        }
 
+        // 用 Path 拼接而不是手写斜杠：Windows 上分隔符是反斜杠
         let dir = Path::new("/d");
-        let taken = ["/d/x.zip", "/d/x(1).zip"];
-        let got = unique_path(dir, "x.zip", |p| taken.contains(&p.to_str().unwrap()));
-        assert_eq!(got, Path::new("/d/x(2).zip"));
-        assert_eq!(unique_path(dir, "y.zip", |_| false), Path::new("/d/y.zip"));
+        let taken = [dir.join("x.zip"), dir.join("x(1).zip")];
+        let exists = |p: &Path| taken.iter().any(|t| t == p);
+        assert_eq!(unique_path(dir, "x.zip", exists), dir.join("x(2).zip"));
+        assert_eq!(unique_path(dir, "y.zip", |_| false), dir.join("y.zip"));
         // 无扩展名/隐藏文件也按规则编号
-        let got = unique_path(dir, ".env", |p| p == Path::new("/d/.env"));
-        assert_eq!(got, Path::new("/d/.env(1)"));
+        let got = unique_path(dir, ".env", |p| *p == dir.join(".env"));
+        assert_eq!(got, dir.join(".env(1)"));
     }
 
     #[test]

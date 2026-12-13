@@ -1,6 +1,6 @@
 [package]
 name = "shell-macos"
-version = "0.2.0"
+version = "0.8.0"
 edition = "2021"
 description = "X1Browser macOS 壳（AppKit + 系统 WebKit，零打包引擎）"
 

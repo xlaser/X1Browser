@@ -6,11 +6,11 @@
 use crate::shell::with_shell;
 use lite_core::history::Entry;
 use objc2::rc::Retained;
-use objc2::runtime::{Bool, NSObjectProtocol};
+use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use block2::RcBlock;
 use objc2_app_kit::{
-    NSBezierPath, NSBorderType, NSColor, NSCursor, NSFont, NSFontAttributeName,
+    NSBezierPath, NSBorderType, NSButton, NSColor, NSCursor, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSPopUpButton, NSScrollView, NSSearchField,
     NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSStringDrawing,
 };
@@ -21,6 +21,8 @@ use std::collections::HashSet;
 const BAR_H: f64 = 44.0;
 /// 时间范围筛选条（浏览模式）
 const FILTER_H: f64 = 64.0;
+/// 底部分页条高度
+const PAGER_H: f64 = 40.0;
 /// 编辑模式列表顶部的「全选」行
 const HEADER_H: f64 = 34.0;
 const ROW_H: f64 = 48.0;
@@ -73,6 +75,15 @@ struct HistPanel {
     range_text: RefCell<Option<Retained<NSTextField>>>,
     cursor_hand: Cell<bool>,
     cursor_timer: RefCell<Option<Retained<objc2_foundation::NSTimer>>>,
+    /// 分页：当前页（0 基）、每页条数、过滤后总数、过滤签名（变则回第 0 页）
+    page: Cell<usize>,
+    page_size: Cell<usize>,
+    total_filtered: Cell<usize>,
+    last_sig: RefCell<String>,
+    pager_prev: RefCell<Option<Retained<NSButton>>>,
+    pager_next: RefCell<Option<Retained<NSButton>>>,
+    pager_label: RefCell<Option<Retained<NSTextField>>>,
+    pager_size: RefCell<Option<Retained<NSPopUpButton>>>,
 }
 impl Default for HistPanel {
     fn default() -> Self {
@@ -95,6 +106,14 @@ impl Default for HistPanel {
             range_text: RefCell::new(None),
             cursor_hand: Cell::new(false),
             cursor_timer: RefCell::new(None),
+            page: Cell::new(0),
+            page_size: Cell::new(100),
+            total_filtered: Cell::new(0),
+            last_sig: RefCell::new(String::new()),
+            pager_prev: RefCell::new(None),
+            pager_next: RefCell::new(None),
+            pager_label: RefCell::new(None),
+            pager_size: RefCell::new(None),
         }
     }
 }
@@ -826,6 +845,26 @@ define_class! {
 
 
         /// 搜索框回车
+        #[unsafe(method(histPagePrev:))]
+        unsafe fn page_prev(&self, _sender: Option<&AnyObject>) {
+            with_cur(|p| p.page.set(p.page.get().saturating_sub(1)));
+            refresh();
+        }
+
+        #[unsafe(method(histPageNext:))]
+        unsafe fn page_next(&self, _sender: Option<&AnyObject>) {
+            with_cur(|p| p.page.set(p.page.get() + 1));
+            refresh();
+        }
+
+        #[unsafe(method(histPageSize:))]
+        unsafe fn page_size_action(&self, sender: Option<&NSPopUpButton>) {
+            let idx = sender.map(|s| s.indexOfSelectedItem()).unwrap_or(0);
+            let ps = match idx { 0 => 100, 1 => 200, _ => 500 };
+            with_cur(|p| { p.page_size.set(ps); p.page.set(0); });
+            refresh();
+        }
+
         #[unsafe(method(historySearch:))]
         unsafe fn search_action(&self, sender: Option<&NSSearchField>) {
             let text = sender
@@ -878,7 +917,26 @@ impl HistoryRoot {
             if let Some(sc) = s.borrow().as_ref() {
                 sc.setFrame(NSRect::new(
                     NSPoint::new(0.0, top),
-                    NSSize::new(b.size.width, (b.size.height - top).max(0.0)),
+                    NSSize::new(b.size.width, (b.size.height - top - PAGER_H).max(0.0)),
+                ));
+            }
+        });
+        // 底部分页条
+        let py = b.size.height - PAGER_H;
+        with_cur(|p| { let v = &p.pager_prev;
+            if let Some(x) = v.borrow().as_ref() { x.setFrame(NSRect::new(NSPoint::new(PAD, py + 7.0), NSSize::new(76.0, 26.0))); }
+        });
+        with_cur(|p| { let v = &p.pager_next;
+            if let Some(x) = v.borrow().as_ref() { x.setFrame(NSRect::new(NSPoint::new(PAD + 84.0, py + 7.0), NSSize::new(76.0, 26.0))); }
+        });
+        with_cur(|p| { let v = &p.pager_size;
+            if let Some(x) = v.borrow().as_ref() { x.setFrame(NSRect::new(NSPoint::new(b.size.width - PAD - 84.0, py + 7.0), NSSize::new(84.0, 26.0))); }
+        });
+        with_cur(|p| { let v = &p.pager_label;
+            if let Some(x) = v.borrow().as_ref() {
+                x.setFrame(NSRect::new(
+                    NSPoint::new(PAD + 168.0, py + 10.0),
+                    NSSize::new((b.size.width - 168.0 - 84.0 - 16.0 - PAD).max(40.0), 20.0),
                 ));
             }
         });
@@ -1358,9 +1416,34 @@ fn refresh_impl() {
     if let Some((lo, hi)) = range_bounds(now_ts()) {
         entries.retain(|e| e.ts >= lo && e.ts <= hi);
     }
-    with_cur(|p| *p.entries.borrow_mut() = entries.clone());
-    let items = build_items(&entries);
+    // 分页：过滤签名变化（搜索/范围）回第 0 页；只把当前页切片交给列表
+    let total = entries.len();
+    let u = unit().min(2);
+    let (rl, rr) = with_cur(|p| (p.range_l[u].get(), p.range_r[u].get()));
+    let sig = format!("{query}|{u}|{rl}|{rr}");
+    with_cur(|p| {
+        if *p.last_sig.borrow() != sig {
+            *p.last_sig.borrow_mut() = sig;
+            p.page.set(0);
+        }
+    });
+    let ps = with_cur(|p| p.page_size.get()).max(1);
+    let pages = ((total + ps - 1) / ps).max(1);
+    let page = with_cur(|p| {
+        let pg = p.page.get().min(pages - 1);
+        p.page.set(pg);
+        pg
+    });
+    let start = page * ps;
+    let end = (start + ps).min(total);
+    let slice = entries[start..end].to_vec();
+    with_cur(|p| {
+        *p.entries.borrow_mut() = slice.clone();
+        p.total_filtered.set(total);
+    });
+    let items = build_items(&slice);
     with_cur(|p| *p.items.borrow_mut() = items.clone());
+    update_pager(page, pages, total, ps);
     relayout_list();
     with_cur(|p| { let r = &p.root;
         if let Some(root) = r.borrow().as_ref() {
@@ -1372,6 +1455,25 @@ fn refresh_impl() {
             search.setStringValue(&NSString::from_str(&query));
         }
     }
+}
+
+/// 刷新分页条：页码/总数、前后按钮可用态、每页条数选中项
+fn update_pager(page: usize, pages: usize, total: usize, ps: usize) {
+    with_cur(|p| {
+        if let Some(l) = p.pager_label.borrow().as_ref() {
+            l.setStringValue(&NSString::from_str(&format!("第 {}/{} 页 · 共 {} 条", page + 1, pages, total)));
+        }
+        if let Some(b) = p.pager_prev.borrow().as_ref() {
+            b.setEnabled(page > 0);
+        }
+        if let Some(b) = p.pager_next.borrow().as_ref() {
+            b.setEnabled(page + 1 < pages);
+        }
+        if let Some(sz) = p.pager_size.borrow().as_ref() {
+            let idx = match ps { 100 => 0, 200 => 1, _ => 2 };
+            sz.selectItemAtIndex(idx);
+        }
+    });
 }
 
 /// 只同步列表宽高（拖拽调宽/窗口变化时用，不重新查库）
@@ -1464,9 +1566,35 @@ fn build_content_impl(mtm: MainThreadMarker) -> Retained<NSView> {
     root.addSubview(&range_text);
     with_cur(|p| *p.range_text.borrow_mut() = Some(range_text));
 
+    // 底部分页条：上一页 / 下一页 / 页码总数 / 每页条数
+    let prev = unsafe { NSButton::buttonWithTitle_target_action(
+        &NSString::from_str("◀ 上一页"), Some(target), Some(sel!(histPagePrev:)), mtm) };
+    root.addSubview(&prev);
+    with_cur(|p| *p.pager_prev.borrow_mut() = Some(prev));
+    let next = unsafe { NSButton::buttonWithTitle_target_action(
+        &NSString::from_str("下一页 ▶"), Some(target), Some(sel!(histPageNext:)), mtm) };
+    root.addSubview(&next);
+    with_cur(|p| *p.pager_next.borrow_mut() = Some(next));
+    let plabel = NSTextField::new(mtm);
+    plabel.setEditable(false);
+    plabel.setBezeled(false);
+    plabel.setDrawsBackground(false);
+    plabel.setAlignment(objc2_app_kit::NSTextAlignment::Center);
+    let pcolor = unsafe { gray(0.45) };
+    plabel.setTextColor(Some(&pcolor));
+    root.addSubview(&plabel);
+    with_cur(|p| *p.pager_label.borrow_mut() = Some(plabel));
+    let psize = NSPopUpButton::new(mtm);
+    for t in ["100/页", "200/页", "500/页"] {
+        psize.addItemWithTitle(&NSString::from_str(t));
+    }
+    unsafe { psize.setTarget(Some(target)); psize.setAction(Some(sel!(histPageSize:))); }
+    root.addSubview(&psize);
+    with_cur(|p| *p.pager_size.borrow_mut() = Some(psize));
+
     let scroll = NSScrollView::initWithFrame(
         NSScrollView::alloc(mtm),
-        NSRect::new(NSPoint::new(0.0, BAR_H + FILTER_H), NSSize::new(440.0, 600.0 - BAR_H - FILTER_H)),
+        NSRect::new(NSPoint::new(0.0, BAR_H + FILTER_H), NSSize::new(440.0, 600.0 - BAR_H - FILTER_H - PAGER_H)),
     );
     scroll.setHasVerticalScroller(true);
     scroll.setAutohidesScrollers(true);
@@ -1495,6 +1623,30 @@ fn build_content_impl(mtm: MainThreadMarker) -> Retained<NSView> {
 }
 
 // ============ 自检接口（examples 用） ============
+#[allow(dead_code)]
+fn debug_page_info_impl() -> (usize, usize, usize, usize) {
+    with_cur(|p| {
+        let ps = p.page_size.get().max(1);
+        let total = p.total_filtered.get();
+        let pages = ((total + ps - 1) / ps).max(1);
+        (p.page.get(), pages, total, ps)
+    })
+}
+#[allow(dead_code)]
+fn debug_pager_enabled_impl() -> (bool, bool) {
+    with_cur(|p| {
+        let prev = p.pager_prev.borrow().as_ref().map(|b| b.isEnabled()).unwrap_or(false);
+        let next = p.pager_next.borrow().as_ref().map(|b| b.isEnabled()).unwrap_or(false);
+        (prev, next)
+    })
+}
+#[allow(dead_code)]
+fn debug_page_next_impl() { with_cur(|p| p.page.set(p.page.get() + 1)); refresh(); }
+#[allow(dead_code)]
+fn debug_page_prev_impl() { with_cur(|p| p.page.set(p.page.get().saturating_sub(1))); refresh(); }
+#[allow(dead_code)]
+fn debug_set_page_size_impl(ps: usize) { with_cur(|p| { p.page_size.set(ps); p.page.set(0); }); refresh(); }
+
 #[allow(dead_code)]
 fn debug_set_range_impl(u: usize, l: i32, r: i32) {
     with_cur(|p| p.unit.set(u));
@@ -1749,6 +1901,19 @@ pub fn debug_clear_history() { set_context(active_win()); debug_clear_history_im
 pub fn debug_clear_history_for(win: u64) { set_context(win); debug_clear_history_impl(); }
 #[allow(dead_code)]
 pub fn debug_editing() -> bool { set_context(active_win()); debug_editing_impl() }
+#[allow(dead_code)]
+#[allow(dead_code)]
+pub fn debug_page_info() -> (usize, usize, usize, usize) { set_context(active_win()); debug_page_info_impl() }
+#[allow(dead_code)]
+pub fn debug_page_info_for(win: u64) -> (usize, usize, usize, usize) { set_context(win); debug_page_info_impl() }
+#[allow(dead_code)]
+pub fn debug_pager_enabled() -> (bool, bool) { set_context(active_win()); debug_pager_enabled_impl() }
+#[allow(dead_code)]
+pub fn debug_page_next() { set_context(active_win()); debug_page_next_impl(); }
+#[allow(dead_code)]
+pub fn debug_page_prev() { set_context(active_win()); debug_page_prev_impl(); }
+#[allow(dead_code)]
+pub fn debug_set_page_size(ps: usize) { set_context(active_win()); debug_set_page_size_impl(ps); }
 #[allow(dead_code)]
 pub fn debug_editing_for(win: u64) -> bool { set_context(win); debug_editing_impl() }
 #[allow(dead_code)]

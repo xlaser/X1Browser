@@ -427,7 +427,11 @@ define_class! {
             if let Some(item) = sender {
                 let i = item.tag();
                 if i >= 0 {
-                    self.own_shell().map(|sh| sh.switch_tab(i as usize));
+                    // 从溢出菜单选中：移到标签栏最左，其余右移一位（左锚定下保证可见）
+                    self.own_shell().map(|sh| {
+                        sh.move_tab(i as usize, 0);
+                        sh.switch_tab(0);
+                    });
                 }
             }
         }

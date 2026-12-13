@@ -58,18 +58,19 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  ok &= expect(menu.numberOfItems() as usize == n - visible, "菜单项数=溢出标签数");
  // 选中一个溢出标签 → 切换 + 滚进可见范围
  let overflow_idx = n - 1;
+ let id_at_tag = sh.tabs.borrow()[overflow_idx].id;
  let item = objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
      objc2_app_kit::NSMenuItem::alloc(mtm),
      &objc2_foundation::NSString::from_str("x"), None, &objc2_foundation::NSString::from_str(""));
  item.setTag(overflow_idx as isize);
  let _: () = msg_send![&*sh.tabbar, overflowSelect: &*item];
- ok &= expect(sh.current.get()==overflow_idx, "选中溢出标签切换 current");
+ ok &= expect(sh.current.get()==0 && sh.tabs.borrow()[0].id==id_at_tag, "选中溢出标签移到最左并成为 current");
  sh.tabbar.sync_scroll();
  let (_, vis2, _, sc2) = sh.tabbar.debug_tab_layout();
- // 左锚定：可见窗恒为最左若干个，首标签始终可见；溢出标签留在菜单不滚入
+ // 左锚定：可见窗恒为最左若干个，首标签始终可见
  ok &= expect(sc2 == 0, "左锚定：滚动偏移恒 0");
  ok &= expect(matches!(tabbar::target_for_pub(96.0 + 1.0, n, 500.0, sc2), tabbar::Target::Tab(0)), "最左标签始终可见");
- ok &= expect(overflow_idx >= vis2, "溢出标签留在收纳列表不滚入可见窗");
+ let _ = vis2;
 
  // 不断新增标签：最左标签始终可见（不被顶出）
  for i in 0..6 { sh.new_tab(&format!("about:blank#extra{i}")); }

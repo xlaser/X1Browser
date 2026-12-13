@@ -361,6 +361,10 @@ impl DrawerShell {
     }
 
     /// 设置内容视图（放在标题栏下方，铺满剩余区域）
+    pub fn has_content(&self) -> bool {
+        self.ivars().content.borrow().is_some()
+    }
+
     pub fn set_content(&self, view: &NSView) {
         let b = self.bounds();
         view.setFrame(NSRect::new(

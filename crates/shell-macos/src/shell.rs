@@ -176,6 +176,7 @@ thread_local! {
     static GLOBAL_BOOKMARKS: RefCell<Option<Rc<Bookmarks>>> = const { RefCell::new(None) };
     /// 全局鼠标监听只装一次，按事件所属窗口分发
     static BM_MONITOR: RefCell<Option<Retained<objc2::runtime::AnyObject>>> = const { RefCell::new(None) };
+    static COOKIES_LOADED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// 全部窗口（后台窗口的轮询/回调用）
@@ -960,7 +961,6 @@ impl Shell {
                 NSSize::new(drawer_w, h - cy),
             ));
             drawer.setHidden(true);
-            drawer.set_content(&crate::download_panel::build_content(mtm));
             root.addSubview(&drawer);
 
             // 设置 / 状态：同样的右侧抽屉，内容分别是设置表单与内存面板
@@ -970,8 +970,6 @@ impl Shell {
                 NSSize::new(crate::drawer::DRAWER_W, h - cy),
             ));
             settings_drawer.setHidden(true);
-            let settings_content = crate::settings::build_content_for(mtm, window_id);
-            settings_drawer.set_content(&settings_content);
             root.addSubview(&settings_drawer);
 
             let stats_drawer = crate::drawer::DrawerShell::new(mtm, "状态");
@@ -980,8 +978,6 @@ impl Shell {
                 NSSize::new(crate::drawer::DRAWER_W, h - cy),
             ));
             stats_drawer.setHidden(true);
-            let stats_content = crate::stats::build_content_for(mtm, window_id);
-            stats_drawer.set_content(&stats_content);
             root.addSubview(&stats_drawer);
 
             let bookmarks_drawer = crate::drawer::DrawerShell::new(mtm, "收藏");
@@ -990,8 +986,6 @@ impl Shell {
                 NSSize::new(crate::drawer::DRAWER_W, h - cy),
             ));
             bookmarks_drawer.setHidden(true);
-            let bookmarks_content = crate::bookmarks_panel::build_content_for(mtm, window_id);
-            bookmarks_drawer.set_content(&bookmarks_content);
             root.addSubview(&bookmarks_drawer);
 
             let history_drawer = crate::drawer::DrawerShell::new(mtm, "历史");
@@ -1000,8 +994,6 @@ impl Shell {
                 NSSize::new(crate::drawer::DRAWER_W, h - cy),
             ));
             history_drawer.setHidden(true);
-            let history_content = crate::history_panel::build_content_for(mtm, window_id);
-            history_drawer.set_content(&history_content);
             root.addSubview(&history_drawer);
 
             let drawer_resize = crate::drawer::DrawerResizeHandle::new(mtm);
@@ -1072,7 +1064,11 @@ impl Shell {
         register_shell(&sh);
 
         // 内存缓存模式下把上次加密保存的 Cookie 灌回去，再开始加载页面
-        crate::cookies::import_blocking(&sh.data_store);
+        // 共享 store 只需首窗导入一次；撕离/后续窗口跳过阻塞导入（关键路径提速）
+        if !COOKIES_LOADED.with(|f| f.get()) {
+            crate::cookies::import_blocking(&sh.data_store);
+            COOKIES_LOADED.with(|f| f.set(true));
+        }
         crate::cookies::start(&sh.data_store);
         sh.install_bm_monitor();
 
@@ -1571,7 +1567,32 @@ impl Shell {
     }
 
     /// 显示某个抽屉（隐藏其它两个），并重新布局
+    /// 抽屉内容懒加载：首次打开才构建面板（撕离/建窗关键路径不背面板构建开销）
+    fn ensure_drawer_content(&self, which: crate::drawer::Drawer) {
+        use crate::drawer::Drawer;
+        let mtm = MainThreadMarker::new().unwrap();
+        let drawer = match which {
+            Drawer::Downloads => &self.download_drawer,
+            Drawer::Bookmarks => &self.bookmarks_drawer,
+            Drawer::History => &self.history_drawer,
+            Drawer::Settings => &self.settings_drawer,
+            Drawer::Stats => &self.stats_drawer,
+        };
+        if drawer.has_content() {
+            return;
+        }
+        let view = match which {
+            Drawer::Downloads => crate::download_panel::build_content(mtm),
+            Drawer::Bookmarks => crate::bookmarks_panel::build_content_for(mtm, self.id),
+            Drawer::History => crate::history_panel::build_content_for(mtm, self.id),
+            Drawer::Settings => crate::settings::build_content_for(mtm, self.id),
+            Drawer::Stats => crate::stats::build_content_for(mtm, self.id),
+        };
+        drawer.set_content(&view);
+    }
+
     pub fn show_drawer(&self, which: crate::drawer::Drawer) {
+        self.ensure_drawer_content(which);
         self.download_drawer.setHidden(true);
         self.bookmarks_drawer.setHidden(true);
         self.history_drawer.setHidden(true);

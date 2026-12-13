@@ -823,8 +823,8 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         card_label(mtm, &g, "缓存模式", y);
         let cache = NSPopUpButton::new(mtm);
         cache.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X, y), NSSize::new(CARD_CTRL_W, 26.0)));
-        cache.addItemWithTitle(&NSString::from_str("内存（重启清空）"));
-        cache.addItemWithTitle(&NSString::from_str("磁盘（保留登录态）"));
+        cache.addItemWithTitle(&NSString::from_str("内存（重启清空缓存）"));
+        cache.addItemWithTitle(&NSString::from_str("磁盘（重启保留缓存）"));
         cache.setTag(TAG_FILL);
         g.addSubview(&cache);
         y += 36.0;

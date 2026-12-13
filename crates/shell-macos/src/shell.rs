@@ -822,7 +822,7 @@ impl Shell {
 
         let (w, h) = (size.width, size.height);
 
-        // data store：隐私模式纯内存零落盘（进程级共享，多窗口同登录态）；磁盘模式保留登录态
+        // data store：内存模式缓存仅存内存、重启清空（进程级共享 store）；磁盘模式缓存落盘、重启保留
         let data_store = if prefs.cache_backend == "memory" {
             MEMORY_STORE.with(|m| {
                 let mut slot = m.borrow_mut();

@@ -10,7 +10,7 @@ use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use block2::RcBlock;
 use objc2_app_kit::{
-    NSBezierPath, NSBorderType, NSButton, NSColor, NSCursor, NSFont, NSFontAttributeName,
+    NSBezierPath, NSBorderType, NSButton, NSColor, NSCursor, NSEvent, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSPopUpButton, NSScrollView, NSSearchField,
     NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSStringDrawing,
 };
@@ -91,6 +91,7 @@ struct HistPanel {
     /// 「全部」档热力条（替代滑块位置）+ 缓存色段（仅刷新时算一次）
     heat: RefCell<Option<Retained<HeatBar>>>,
     heat_tiers: RefCell<Vec<u8>>,
+    heat_buckets: RefCell<Vec<(i64, i64, usize)>>,
     /// 过滤后条目缓存 + 数据脏标记：翻页/换页大小零 DB 零重算
     cached_entries: RefCell<Vec<Entry>>,
     dirty: Cell<bool>,
@@ -131,6 +132,7 @@ impl Default for HistPanel {
             pager_size: RefCell::new(None),
             heat: RefCell::new(None),
             heat_tiers: RefCell::new(Vec::new()),
+            heat_buckets: RefCell::new(Vec::new()),
             cached_entries: RefCell::new(Vec::new()),
             dirty: Cell::new(true),
             merge: Cell::new(false),
@@ -1051,9 +1053,9 @@ impl HistoryRoot {
 // ============ 「全部」档浏览量热力条 ============
 /// 色段：0 红(最大) / 1 橙 / 2 浅黄 / 3 灰(无)。按时间等分桶、桶内计数定档。
 /// 只在 refresh 时算一次（O(entries)），绘制只读缓存，示意用不额外耗资源。
-fn compute_heat(entries: &[Entry]) -> Vec<u8> {
+fn compute_heat(entries: &[Entry]) -> (Vec<u8>, Vec<(i64, i64, usize)>) {
     if entries.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let min = entries.iter().map(|e| e.ts).min().unwrap();
     let max = entries.iter().map(|e| e.ts).max().unwrap();
@@ -1066,7 +1068,7 @@ fn compute_heat(entries: &[Entry]) -> Vec<u8> {
         counts[idx.min(n - 1)] += 1;
     }
     let mx = *counts.iter().max().unwrap_or(&0);
-    counts
+    let tiers = counts
         .iter()
         .map(|&c| {
             if c == 0 { 3 }
@@ -1074,7 +1076,27 @@ fn compute_heat(entries: &[Entry]) -> Vec<u8> {
             else if c * 3 >= mx { 1 }
             else { 2 }
         })
-        .collect()
+        .collect();
+    let buckets = (0..n)
+        .map(|i| {
+            let lo = min + span * i as i64 / n as i64;
+            let hi = min + span * (i as i64 + 1) / n as i64;
+            (lo, hi, counts[i])
+        })
+        .collect();
+    (tiers, buckets)
+}
+
+/// 第 idx 个热力色段的悬停提示：时间范围 + 条数
+fn heat_tooltip(idx: usize) -> Option<String> {
+    with_cur(|p| {
+        let b = p.heat_buckets.borrow();
+        let (lo, hi, c) = b.get(idx)?;
+        Some(format!(
+            "{} {} ~ {} {} · {} 条",
+            day_label(*lo), time_label(*lo), day_label(*hi), time_label(*hi), c
+        ))
+    })
 }
 
 pub struct HeatBarIvars;
@@ -1086,6 +1108,31 @@ define_class! {
     impl HeatBar {
         #[unsafe(method(isFlipped))]
         unsafe fn is_flipped(&self) -> Bool { Bool::YES }
+        #[unsafe(method(updateTrackingAreas))]
+        unsafe fn update_tracking_areas(&self) {
+            let _: () = msg_send![super(self), updateTrackingAreas];
+            for ta in self.trackingAreas().iter() { self.removeTrackingArea(&ta); }
+            let mtm = MainThreadMarker::new().unwrap();
+            let owner: &objc2::runtime::AnyObject = &*(self as *const Self as *const objc2::runtime::AnyObject);
+            let ta = NSTrackingArea::initWithRect_options_owner_userInfo(
+                mtm.alloc(), self.bounds(),
+                NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::MouseMoved
+                    | NSTrackingAreaOptions::ActiveAlways | NSTrackingAreaOptions::InVisibleRect,
+                Some(owner), None);
+            self.addTrackingArea(&ta);
+        }
+        #[unsafe(method(mouseMoved:))]
+        unsafe fn mouse_moved(&self, event: &NSEvent) {
+            let p = self.convertPoint_fromView(event.locationInWindow(), None);
+            let n = with_cur(|p| p.heat_buckets.borrow().len());
+            if n == 0 { self.setToolTip(None); return; }
+            let w = self.bounds().size.width;
+            let idx = ((p.x / w) * n as f64) as usize;
+            let tip = heat_tooltip(idx.min(n - 1));
+            self.setToolTip(tip.as_deref().map(|s| NSString::from_str(s)).as_deref());
+        }
+        #[unsafe(method(mouseExited:))]
+        unsafe fn mouse_exited(&self, _event: &NSEvent) { self.setToolTip(None); }
         #[unsafe(method(drawRect:))]
         unsafe fn draw_rect(&self, _dirty: NSRect) {
             let b = self.bounds();
@@ -1613,8 +1660,9 @@ fn refresh_impl() {
             e.retain(|e| e.ts >= lo && e.ts <= hi);
         }
         if unit() == 3 {
-            let tiers = compute_heat(&e);
+            let (tiers, buckets) = compute_heat(&e);
             *p.heat_tiers.borrow_mut() = tiers;
+            *p.heat_buckets.borrow_mut() = buckets;
             if let Some(hv) = p.heat.borrow().as_ref() { hv.setNeedsDisplay(true); }
         }
         *p.cached_entries.borrow_mut() = e.clone();
@@ -1897,6 +1945,12 @@ fn debug_expand_impl(key: &str) {
     refresh();
 }
 #[allow(dead_code)]
+fn debug_heat_buckets_impl() -> Vec<(i64, i64, usize)> {
+    with_cur(|p| p.heat_buckets.borrow().clone())
+}
+#[allow(dead_code)]
+fn debug_heat_tooltip_impl(idx: usize) -> Option<String> { heat_tooltip(idx) }
+#[allow(dead_code)]
 fn debug_pager_enabled_impl() -> (bool, bool) {
     with_cur(|p| {
         let prev = p.pager_prev.borrow().as_ref().map(|b| b.isEnabled()).unwrap_or(false);
@@ -2178,6 +2232,10 @@ pub fn debug_set_merge(on: bool) { set_context(active_win()); debug_set_merge_im
 pub fn debug_sites() -> Vec<(String, usize, bool)> { set_context(active_win()); debug_sites_impl() }
 #[allow(dead_code)]
 pub fn debug_expand(key: &str) { set_context(active_win()); debug_expand_impl(key); }
+#[allow(dead_code)]
+pub fn debug_heat_buckets() -> Vec<(i64, i64, usize)> { set_context(active_win()); debug_heat_buckets_impl() }
+#[allow(dead_code)]
+pub fn debug_heat_tooltip(idx: usize) -> Option<String> { set_context(active_win()); debug_heat_tooltip_impl(idx) }
 #[allow(dead_code)]
 pub fn debug_pager_enabled() -> (bool, bool) { set_context(active_win()); debug_pager_enabled_impl() }
 #[allow(dead_code)]

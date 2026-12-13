@@ -60,6 +60,13 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  history_panel::debug_set_range(3, 0, 0);
  let (hv3, sv3, _) = history_panel::debug_heat_info();
  ok &= expect(hv3 && !sv3, "切回全部：热力条恢复");
+ // 热力色段：分桶连续覆盖、计数和=总数、悬停提示含时间范围
+ let buckets=history_panel::debug_heat_buckets();
+ ok &= expect(!buckets.is_empty(), "全部档有热力分桶");
+ ok &= expect(buckets.iter().map(|b|b.2).sum::<usize>()==250, "分桶计数和=250");
+ ok &= expect(buckets.windows(2).all(|w| w[0].1==w[1].0), "分桶时间连续");
+ let tip=history_panel::debug_heat_tooltip(0).unwrap_or_default();
+ ok &= expect(tip.contains("~") && tip.contains("条"), "悬停提示含时间范围与条数");
  if ok { println!("✅ 历史分页自检全部通过"); std::process::exit(0); }
  println!("❌ 历史分页自检有失败项"); std::process::exit(1);
 });}

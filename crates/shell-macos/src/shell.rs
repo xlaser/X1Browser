@@ -1671,7 +1671,7 @@ impl Shell {
     }
 
     fn load_in(&self, tab: &Rc<Tab>, url: &str) {
-        let target = normalize_input(url, self.prefs.borrow().search_prefix());
+        let target = normalize_input(url, self.prefs.borrow().search_prefix(), env!("CARGO_PKG_VERSION"));
         if crate::adblock::should_defer(&target) {
             // 所有地址栏/收藏/历史导航共用这道门：网络页不能绕过启动规则等待
             *tab.deferred_url.borrow_mut() = Some(target.clone());
@@ -1695,7 +1695,7 @@ impl Shell {
                     .map(|s| NSString::from_str(&s));
                 w.setCustomUserAgent(ua.as_deref());
                 if url == START_URL || target == START_URL {
-                    let html = NSString::from_str(&start_page_html("Cmd"));
+                    let html = NSString::from_str(&start_page_html("Cmd", env!("CARGO_PKG_VERSION")));
                     w.loadHTMLString_baseURL(&html, None);
                 } else if let Some(nsurl) = NSURL::URLWithString(&NSString::from_str(&target)) {
                     let req = NSURLRequest::requestWithURL(&nsurl);
@@ -1784,7 +1784,7 @@ impl Shell {
 
     /// 地址栏输入 → 规范化 → 当前标签导航
     pub fn navigate(&self, text: &str) {
-        let url = normalize_input(text, self.prefs.borrow().search_prefix());
+        let url = normalize_input(text, self.prefs.borrow().search_prefix(), env!("CARGO_PKG_VERSION"));
         let Some(tab) = self.current_tab() else { return };
         // 「新标签打开」开关：地址栏回车保留当前页面；空白起始页则直接复用
         let new_tab_pref = self.prefs.borrow().new_tab_links;

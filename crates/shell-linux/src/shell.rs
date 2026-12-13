@@ -508,7 +508,7 @@ impl Shell {
             shell.update_tab_layout();
             false
         }));
-        shell.new_tab(&normalize_input(initial_url, shell.prefs.borrow().search_prefix()));
+        shell.new_tab(&normalize_input(initial_url, shell.prefs.borrow().search_prefix(), env!("CARGO_PKG_VERSION")));
         // 布局稳定后统一补刷一次（tab 头宽度分配 + 标题，title 首次设置
         // 可能早于 notebook tab 布局就绪而被丢弃，间歇性，兜底刷新）
         glib::timeout_add_local(std::time::Duration::from_millis(800), || {
@@ -866,7 +866,7 @@ impl Shell {
     }
 
     pub fn navigate(&self, text: &str) {
-        let url = normalize_input(text, self.prefs.borrow().search_prefix());
+        let url = normalize_input(text, self.prefs.borrow().search_prefix(), env!("CARGO_PKG_VERSION"));
         if let Some(b) = self.cur_browser() {
             b.main_frame()
                 .expect("main frame")
@@ -1001,7 +1001,7 @@ impl Shell {
         tab.entry.connect_activate(glib::clone!(@weak tab => move |e| {
             let text = e.text();
             with_shell(|sh| {
-                let url = normalize_input(&text, sh.prefs.borrow().search_prefix());
+                let url = normalize_input(&text, sh.prefs.borrow().search_prefix(), env!("CARGO_PKG_VERSION"));
                 *tab.url.borrow_mut() = url.clone();
                 let b = tab.browser.borrow().clone();
                 if let Some(b) = b {
@@ -1058,7 +1058,7 @@ impl Shell {
             if !tab.spawned.get() {
                 tab.spawned.set(true);
                 let prefix = if engine == "baidu" { SEARCH_BAIDU } else { SEARCH_BING };
-                let url = normalize_input(&target, prefix);
+                let url = normalize_input(&target, prefix, env!("CARGO_PKG_VERSION"));
                 let ref_url = tab.referrer.borrow().clone();
                 bridge::spawn_browser_osr(&tab, &url, if ref_url.is_empty() { None } else { Some(&ref_url) });
             }

@@ -259,6 +259,53 @@ pub fn clear_persisted() {
 
 /// 清空 Cookie 和磁盘文件（“清除 Cookie”按钮）。
 /// 清理白名单内的域名保留（含 `*.example.com` 子域名），避免被强制登出常用站点。
+/// 删除匹配规则（黑名单域名）的 Cookie；用于「不保留黑名单 Cookie」
+pub fn purge_matching(store: &WKWebsiteDataStore, rules: &[String]) {
+    if rules.is_empty() {
+        return;
+    }
+    let rules = rules.to_vec();
+    let s2 = retain_store(store);
+    let pending = Rc::new(Cell::new(0usize));
+    let listed = Rc::new(Cell::new(false));
+    let block = {
+        let pending = pending.clone();
+        let listed = listed.clone();
+        block2::RcBlock::new(
+            move |cookies: std::ptr::NonNull<objc2_foundation::NSArray<NSHTTPCookie>>| {
+                let cookies = unsafe { cookies.as_ref() };
+                let mut n = 0usize;
+                for cookie in cookies.iter() {
+                    if !lite_core::whitelist::host_allowed(&cookie.domain().to_string(), &rules) {
+                        continue;
+                    }
+                    n += 1;
+                    let pd = pending.clone();
+                    let done = block2::RcBlock::new(move || {
+                        pd.set(pd.get().saturating_sub(1));
+                    });
+                    unsafe {
+                        s2.httpCookieStore()
+                            .deleteCookie_completionHandler(&cookie, Some(&done));
+                    }
+                }
+                pending.set(n);
+                listed.set(true);
+            },
+        )
+    };
+    unsafe { store.httpCookieStore().getAllCookies(&block) };
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !listed.get() && Instant::now() < deadline {
+        pump(0.02);
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while pending.get() > 0 && Instant::now() < deadline {
+        pump(0.02);
+    }
+    flush_blocking(store);
+}
+
 pub fn clear_all(store: &WKWebsiteDataStore) {
     clear_persisted();
     let rules = crate::shell::with_shell(|sh| {

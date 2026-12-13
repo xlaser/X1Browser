@@ -50,6 +50,10 @@ pub struct Prefs {
     pub bookmark_bar_auto_hide: bool,
     /// 清理白名单（域名，空格分隔；*. 开头含子域名）
     pub clear_whitelist: String,
+    /// 黑名单：其中域名永远不记录/保留历史
+    pub blacklist: String,
+    /// 是否保留黑名单域名的 Cookie（用户可选）
+    pub blacklist_keep_cookies: bool,
     pub drawer_downloads_w: i32,
     pub drawer_bookmarks_w: i32,
     pub drawer_history_w: i32,
@@ -81,6 +85,8 @@ impl Default for Prefs {
             ua_system_sites: crate::ua::DEFAULT_SYSTEM_UA_SITES.to_string(),
             bookmark_bar_auto_hide: true,
             clear_whitelist: String::new(),
+            blacklist: String::new(),
+            blacklist_keep_cookies: false,
             drawer_downloads_w: 440,
             drawer_bookmarks_w: 440,
             drawer_history_w: 440,
@@ -176,6 +182,12 @@ impl Prefs {
                     "clear_whitelist" => {
                         p.clear_whitelist = v.trim().to_string()
                     }
+                    "blacklist" => {
+                        p.blacklist = v.trim().to_string()
+                    }
+                    "blacklist_keep_cookies" => {
+                        p.blacklist_keep_cookies = v.trim() == "true"
+                    }
                     "bookmark_bar_auto_hide" => {
                         p.bookmark_bar_auto_hide = v.trim() == "true"
                     }
@@ -225,13 +237,13 @@ impl Prefs {
 
     pub fn save(&self) {
         let plain = format!(
-            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\npersist_cookies={}\nhistory_enabled={}\nnew_tab_links={}\nua_system_sites={}\nclear_whitelist={}\nbookmark_bar_auto_hide={}\ndrawer_downloads_w={}\ndrawer_bookmarks_w={}\ndrawer_history_w={}\ndrawer_settings_w={}\ndrawer_stats_w={}\n",
+            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\npersist_cookies={}\nhistory_enabled={}\nnew_tab_links={}\nua_system_sites={}\nclear_whitelist={}\nblacklist={}\nblacklist_keep_cookies={}\nbookmark_bar_auto_hide={}\ndrawer_downloads_w={}\ndrawer_bookmarks_w={}\ndrawer_history_w={}\ndrawer_settings_w={}\ndrawer_stats_w={}\n",
             self.auto_switch_new_tab, self.search_engine, self.homepage,
             self.tab_min_width, self.tab_max_width, self.cache_backend, self.cache_quota_mb,
             self.ask_download_path, self.download_dir, self.ua_preset, self.ua_custom_major,
             self.adblock_enabled, self.tab_sleep_enabled, self.adblock_subscriptions,
             self.bookmark_bar_visible, self.persist_cookies, self.history_enabled,
-            self.new_tab_links, self.ua_system_sites, self.clear_whitelist, self.bookmark_bar_auto_hide,
+            self.new_tab_links, self.ua_system_sites, self.clear_whitelist, self.blacklist, self.blacklist_keep_cookies, self.bookmark_bar_auto_hide,
             self.drawer_downloads_w, self.drawer_bookmarks_w, self.drawer_history_w,
             self.drawer_settings_w, self.drawer_stats_w
         );

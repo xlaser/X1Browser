@@ -2558,7 +2558,7 @@ impl Shell {
         crate::history_panel::invalidate_for(self.id);
     }
 
-    fn record_url_title(&self, url: String, title: String) {
+    pub fn record_url_title(&self, url: String, title: String) {
         if !self.prefs.borrow().history_enabled {
             return;
         }
@@ -2567,6 +2567,11 @@ impl Shell {
             || url.starts_with("data:")
             || url.starts_with("about:")
         {
+            return;
+        }
+        // 黑名单域名永远不记录历史
+        let bl = lite_core::whitelist::parse(&self.prefs.borrow().blacklist);
+        if lite_core::whitelist::url_allowed(&url, &bl) {
             return;
         }
         {

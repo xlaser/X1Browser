@@ -59,6 +59,22 @@ pub fn host_allowed(host: &str, rules: &[String]) -> bool {
     false
 }
 
+/// 站点归组键（注册域近似）：子域名归到主域，如 dy.163.com / www.163.com → 163.com。
+/// 二级 ccTLD（com.cn / co.uk 等）取三段；IP / 单段主机原样返回。
+pub fn site_key(url: &str) -> String {
+    let host = url_host(url);
+    if host.is_empty() || !host.contains('.') || host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return host;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let n = labels.len();
+    let two_level = n >= 3
+        && matches!(labels[n - 2], "com" | "net" | "org" | "gov" | "edu" | "ac" | "co")
+        && matches!(labels[n - 1], "cn" | "uk" | "jp" | "au" | "hk" | "tw" | "sg" | "kr" | "nz" | "in" | "br" | "za");
+    let take = if two_level { 3 } else { 2 };
+    labels[n - take..].join(".")
+}
+
 pub fn url_allowed(url: &str, rules: &[String]) -> bool {
     host_allowed(&url_host(url), rules)
 }
@@ -101,6 +117,17 @@ mod tests {
         assert!(url_allowed("https://www.163.com/dy/article/x.html", &rules));
         assert!(url_allowed("http://163.com/", &rules));
         assert!(!url_allowed("https://www.deepseek.com/", &rules));
+    }
+
+    #[test]
+    fn site_key_groups_subdomains() {
+        assert_eq!(site_key("https://www.163.com/a"), "163.com");
+        assert_eq!(site_key("https://dy.163.com/b"), "163.com");
+        assert_eq!(site_key("https://a.b.163.com/"), "163.com");
+        assert_eq!(site_key("https://example.com.cn/x"), "example.com.cn");
+        assert_eq!(site_key("https://x.example.co.uk/"), "example.co.uk");
+        assert_eq!(site_key("https://localhost/"), "localhost");
+        assert_eq!(site_key("http://127.0.0.1:8080/"), "127.0.0.1");
     }
 
     #[test]

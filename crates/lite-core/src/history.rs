@@ -156,6 +156,22 @@ impl History {
         let _ = self.db.exec("COMMIT;");
     }
 
+    /// 删除匹配黑名单规则（域名，*. 含子域）的记录；返回删除条数
+    pub fn remove_matching(&self, rules: &[String]) -> usize {
+        if rules.is_empty() {
+            return 0;
+        }
+        let all = self.recent(usize::MAX);
+        let ids: Vec<i64> = all
+            .iter()
+            .filter(|e| crate::whitelist::url_allowed(&e.url, rules))
+            .map(|e| e.id)
+            .collect();
+        let n = ids.len();
+        self.remove_many(&ids);
+        n
+    }
+
     pub fn clear(&self) {
         let _ = self.db.exec("DELETE FROM history; VACUUM;");
     }

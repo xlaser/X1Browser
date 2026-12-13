@@ -43,6 +43,8 @@ struct SettingsWindow {
     history_enabled: Retained<NSButton>,
     /// 清理白名单（站点列表；保存成空格分隔）
     whitelist: Retained<SiteListEditor>,
+    blacklist: Retained<SiteListEditor>,
+    blacklist_keep: Retained<NSButton>,
     /// 广告过滤状态文字
     adblock_status: Retained<NSTextField>,
     /// 规则订阅地址（空格分隔）
@@ -159,6 +161,8 @@ fn refresh_values_impl() {
         sw.bookmark_bar.setState(if prefs.bookmark_bar_visible { 1 } else { 0 });
         sw.bookmark_auto_hide.setState(if prefs.bookmark_bar_auto_hide { 1 } else { 0 });
         sw.whitelist.set_value(&lite_core::whitelist::parse(&prefs.clear_whitelist));
+        sw.blacklist.set_value(&lite_core::whitelist::parse(&prefs.blacklist));
+        sw.blacklist_keep.setState(if prefs.blacklist_keep_cookies { 1 } else { 0 });
     });
     update_ua_fields_impl();
     sync_bm_auto_hide_enabled_impl();
@@ -1088,6 +1092,35 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         wl_note.setTag(TAG_WIDE);
         g.addSubview(&wl_note);
         y += 38.0;
+
+        // 历史黑名单：其中域名永远不记录/保留历史；Cookie 是否保留可选
+        let bl_label = label_wide(mtm, "历史黑名单", CARD_PAD, y, 372.0);
+        bl_label.setTag(TAG_WIDE);
+        g.addSubview(&bl_label);
+        y += 26.0;
+        let blacklist = SiteListEditor::new(mtm);
+        blacklist.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 24.0)));
+        g.addSubview(&blacklist);
+        y += 24.0 + 8.0;
+        let blacklist_keep = NSButton::checkboxWithTitle_target_action(
+            &NSString::from_str("保留黑名单域名的 Cookie"), None, None, mtm);
+        blacklist_keep.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 20.0)));
+        blacklist_keep.setTag(TAG_WIDE);
+        g.addSubview(&blacklist_keep);
+        y += 26.0;
+        let bl_note = label_wide(
+            mtm,
+            "黑名单域名永远不记录 / 不保留历史；保存时清除其已有历史。勾选则保留其 Cookie",
+            CARD_PAD,
+            y,
+            372.0,
+        );
+        bl_note.setTextColor(Some(&gray(0.48)));
+        if let Some(c) = bl_note.cell() { c.setWraps(true); }
+        bl_note.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 34.0)));
+        bl_note.setTag(TAG_WIDE);
+        g.addSubview(&bl_note);
+        y += 38.0;
         let h = y + 10.0;
         g.setFrame(NSRect::new(NSPoint::new(CARD_X, outer), NSSize::new(CARD_W, h)));
         form.addSubview(&g);
@@ -1155,6 +1188,8 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
             bookmark_bar,
             bookmark_auto_hide,
             whitelist,
+            blacklist,
+            blacklist_keep,
             engine,
             homepage,
             cache,
@@ -1183,6 +1218,7 @@ fn save_and_close_impl() {
         // 按钮动作发生时字段编辑器往往还活着：先提交两个尾段，再读取控件。
         sw.ua_sites.commit_editing();
         sw.whitelist.commit_editing();
+        sw.blacklist.commit_editing();
         let auto = sw.auto_switch.state() == 1;
         let engine = if sw.engine.indexOfSelectedItem() == 1 { "baidu" } else { "bing" };
         let homepage = sw.homepage.stringValue().to_string();
@@ -1199,6 +1235,9 @@ fn save_and_close_impl() {
         let ua_sites = lite_core::site_list::parse_input(&sw.ua_sites.value().join(" ")).join(" ");
         let clear_whitelist =
             lite_core::site_list::parse_input(&sw.whitelist.value().join(" ")).join(" ");
+        let blacklist =
+            lite_core::site_list::parse_input(&sw.blacklist.value().join(" ")).join(" ");
+        let blacklist_keep = sw.blacklist_keep.state() == 1;
         let ua_index = sw.ua.indexOfSelectedItem();
         let ua_custom = sw
             .ua_custom
@@ -1231,6 +1270,8 @@ fn save_and_close_impl() {
                 p.new_tab_links = new_tab_links;
                 p.bookmark_bar_auto_hide = sw.bookmark_auto_hide.state() == 1;
                 p.clear_whitelist = clear_whitelist;
+                p.blacklist = blacklist.clone();
+                p.blacklist_keep_cookies = blacklist_keep;
                 let subs = sw.adblock_subs.stringValue().to_string();
                 let subs = subs.split_whitespace().collect::<Vec<_>>().join(" ");
                 if !subs.is_empty() {
@@ -1244,6 +1285,17 @@ fn save_and_close_impl() {
                 }
                 p.ua_system_sites = ua_sites.clone();
                 p.save();
+            }
+            // 黑名单：清除已有历史；不保留 Cookie 时一并清除其 Cookie
+            let bl_rules = lite_core::whitelist::parse(&blacklist);
+            if !bl_rules.is_empty() {
+                if let Some(h) = sh.history.borrow().as_ref() {
+                    h.remove_matching(&bl_rules);
+                }
+                crate::history_panel::invalidate_for(sh.id);
+                if !blacklist_keep {
+                    crate::cookies::purge_matching(&sh.data_store, &bl_rules);
+                }
             }
             // 浏览器标识对已开标签即时生效（后续请求用新标识，不重载页面）
             sh.apply_user_agent_all();

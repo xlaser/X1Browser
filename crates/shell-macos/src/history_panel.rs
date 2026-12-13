@@ -53,6 +53,10 @@ enum BarAction {
 enum Item {
     Group(String),
     Entry(Entry),
+    /// 合并相同网站：站点组头（可展开）
+    Site { key: String, count: usize, expanded: bool },
+    /// 展开后的子条目（缩进）
+    Child(Entry),
 }
 
 /// 每窗一份面板实例与 UI 状态（多窗口抽屉互不抢视图/状态）
@@ -90,6 +94,11 @@ struct HistPanel {
     /// 过滤后条目缓存 + 数据脏标记：翻页/换页大小零 DB 零重算
     cached_entries: RefCell<Vec<Entry>>,
     dirty: Cell<bool>,
+    /// 合并相同网站开关 + 已展开站点 + 站点行 hover + 开关控件
+    merge: Cell<bool>,
+    expanded: RefCell<HashSet<String>>,
+    hover_site: RefCell<Option<String>>,
+    merge_btn: RefCell<Option<Retained<NSButton>>>,
 }
 impl Default for HistPanel {
     fn default() -> Self {
@@ -124,6 +133,10 @@ impl Default for HistPanel {
             heat_tiers: RefCell::new(Vec::new()),
             cached_entries: RefCell::new(Vec::new()),
             dirty: Cell::new(true),
+            merge: Cell::new(false),
+            expanded: RefCell::new(HashSet::new()),
+            hover_site: RefCell::new(None),
+            merge_btn: RefCell::new(None),
         }
     }
 }
@@ -242,6 +255,10 @@ fn search_rect(width: f64) -> NSRect {
 // 第二行（范围筛选条）控件位置
 fn unit_rect() -> NSRect {
     NSRect::new(NSPoint::new(PAD, BAR_H + 6.0), NSSize::new(88.0, 26.0))
+}
+/// 「合并相同网站」开关：第二行单位弹窗右侧
+fn merge_rect() -> NSRect {
+    NSRect::new(NSPoint::new(PAD + 96.0, BAR_H + 6.0), NSSize::new(130.0, 26.0))
 }
 fn range_text_rect(width: f64) -> NSRect {
     NSRect::new(
@@ -469,7 +486,7 @@ fn build_items(entries: &[Entry]) -> Vec<Item> {
 fn item_height(item: &Item) -> f64 {
     match item {
         Item::Group(_) => GROUP_H,
-        Item::Entry(_) => ROW_H,
+        Item::Entry(_) | Item::Site { .. } | Item::Child(_) => ROW_H,
     }
 }
 
@@ -663,6 +680,7 @@ unsafe fn draw_list(items: &[Item], hover: Option<i64>, width: f64, bounds: NSRe
     NSBezierPath::fillRect(bounds);
     let editing = editing();
     let selected = with_cur(|p| p.selected.borrow().clone());
+    let hover_site = with_cur(|p| p.hover_site.borrow().clone());
     if items.is_empty() {
         let q = with_cur(|p| p.query.borrow().clone());
         let msg = if !q.is_empty() {
@@ -682,7 +700,7 @@ unsafe fn draw_list(items: &[Item], hover: Option<i64>, width: f64, bounds: NSRe
     if editing {
         // 全选行
         if y + HEADER_H >= d0 && y <= d1 {
-            let total = items.iter().filter(|i| matches!(i, Item::Entry(_))).count();
+            let total = items.iter().filter(|i| matches!(i, Item::Entry(_) | Item::Child(_))).count();
             let all = total > 0 && selected.len() >= total;
             let hc = NSRect::new(
                 NSPoint::new(bounds.origin.x + PAD, y + (HEADER_H - CHECK) / 2.0),
@@ -713,6 +731,47 @@ unsafe fn draw_list(items: &[Item], hover: Option<i64>, width: f64, bounds: NSRe
         match item {
             Item::Group(label) => {
                 draw_text(label, PAD, y + 8.0, 11.0, true, &gray(0.45));
+            }
+            Item::Site { key, count, expanded } => {
+                let hov = hover_site.as_deref() == Some(key.as_str());
+                if hov {
+                    rgb(0.929, 0.945, 0.996).setFill();
+                    NSBezierPath::fillRect(NSRect::new(NSPoint::new(bounds.origin.x, y), NSSize::new(width, ROW_H)));
+                }
+                let (icon_x, text_x) = row_x(editing);
+                draw_site_icon(&format!("https://{key}/"), icon_x, y);
+                let label = format!("{key}（{count} 条）");
+                draw_text(&truncate(&label, width - text_x - 60.0, 13.0), text_x, y + 7.0, 13.0, true, &gray(0.14));
+                draw_text(if *expanded { "▾" } else { "▸" }, width - PAD - 20.0, y + 7.0, 13.0, false, &gray(0.45));
+                gray(0.94).setFill();
+                NSBezierPath::fillRect(NSRect::new(NSPoint::new(bounds.origin.x + PAD, y + ROW_H - 1.0), NSSize::new(width - PAD * 2.0, 1.0)));
+            }
+            Item::Child(e) => {
+                let hov = hover == Some(e.id);
+                let checked = selected.contains(&e.id);
+                if hov || checked {
+                    if hov { rgb(0.929, 0.945, 0.996) } else { rgb(0.953, 0.965, 0.996) }.setFill();
+                    NSBezierPath::fillRect(NSRect::new(NSPoint::new(bounds.origin.x, y), NSSize::new(width, ROW_H)));
+                }
+                let (icon_x, text_x) = row_x(editing);
+                let (icon_x, text_x) = (icon_x + 18.0, text_x + 18.0);
+                let t = time_label(e.ts);
+                let ttw = text_width(&t, 11.0);
+                let time_x = time_x(width, ttw);
+                let tw = (time_x - 12.0 - text_x).max(40.0);
+                let title = if e.title.is_empty() { e.url.clone() } else { e.title.clone() };
+                draw_site_icon(&e.url, icon_x, y);
+                draw_text(&truncate(&title, tw, 13.0), text_x, y + 7.0, 13.0, false, &gray(0.14));
+                draw_text(&truncate(&e.url, tw, 11.0), text_x, y + 26.0, 11.0, false, &gray(0.45));
+                draw_text(&t, time_x, y + 7.0, 11.0, false, &gray(0.55));
+                if editing {
+                    draw_checkbox(NSRect::new(NSPoint::new(PAD, y + (ROW_H - CHECK) / 2.0), NSSize::new(CHECK, CHECK)), checked);
+                }
+                if hov {
+                    draw_symbol("trash", action_rect(width, y), &rgb(0.75, 0.20, 0.20));
+                }
+                gray(0.94).setFill();
+                NSBezierPath::fillRect(NSRect::new(NSPoint::new(bounds.origin.x + PAD, y + ROW_H - 1.0), NSSize::new(width - PAD * 2.0, 1.0)));
             }
             Item::Entry(e) => {
                 let hov = hover == Some(e.id);
@@ -869,6 +928,13 @@ define_class! {
 
 
         /// 搜索框回车
+        #[unsafe(method(histMerge:))]
+        unsafe fn merge_action(&self, sender: Option<&NSButton>) {
+            let on = sender.map(|b| b.state() == objc2_app_kit::NSControlStateValueOn).unwrap_or(false);
+            with_cur(|p| { p.merge.set(on); p.expanded.borrow_mut().clear(); p.page.set(0); });
+            refresh();
+        }
+
         #[unsafe(method(histPagePrev:))]
         unsafe fn page_prev(&self, _sender: Option<&AnyObject>) {
             with_cur(|p| p.page.set(p.page.get().saturating_sub(1)));
@@ -922,6 +988,12 @@ impl HistoryRoot {
             if let Some(f) = p.borrow().as_ref() {
                 f.setHidden(edit);
                 f.setFrame(unit_rect());
+            }
+        });
+        with_cur(|p| { let m = &p.merge_btn;
+            if let Some(f) = m.borrow().as_ref() {
+                f.setHidden(edit);
+                f.setFrame(merge_rect());
             }
         });
         with_cur(|p| { let s = &p.slider;
@@ -1243,9 +1315,17 @@ define_class! {
         #[unsafe(method(mouseMoved:))]
         unsafe fn mouse_moved(&self, event: &objc2_app_kit::NSEvent) {
             let p = self.convertPoint_fromView(event.locationInWindow(), None);
-            let hit = hit_entry(list_point(p));
-            if hit != self.ivars().hover.get() {
-                self.ivars().hover.set(hit);
+            let hit = hit_item(list_point(p));
+            let (hid, hsite) = match &hit {
+                Some(Hit::Entry(id, _)) => (Some(*id), None),
+                Some(Hit::Site(k)) => (None, Some(k.clone())),
+                None => (None, None),
+            };
+            let changed = hid != self.ivars().hover.get()
+                || hsite != with_cur(|p| p.hover_site.borrow().clone());
+            if changed {
+                self.ivars().hover.set(hid);
+                with_cur(|p| *p.hover_site.borrow_mut() = hsite);
                 self.setNeedsDisplay(true);
             }
             set_list_cursor(hit.is_some());
@@ -1254,8 +1334,10 @@ define_class! {
         #[unsafe(method(mouseExited:))]
         unsafe fn mouse_exited(&self, _event: &objc2_app_kit::NSEvent) {
             stop_cursor_timer();
-            if self.ivars().hover.get().is_some() {
+            let had = self.ivars().hover.get().is_some() || with_cur(|p| p.hover_site.borrow().is_some());
+            if had {
                 self.ivars().hover.set(None);
+                with_cur(|p| *p.hover_site.borrow_mut() = None);
                 self.setNeedsDisplay(true);
             }
         }
@@ -1271,14 +1353,24 @@ define_class! {
                 }
                 return;
             }
-            if let Some((id, url)) = hit_entry_full(list_point(p)) {
-                if p.x >= width - PAD - 28.0 {
-                    crate::history_panel::delete_entry(id);
-                } else if editing() {
-                    crate::history_panel::toggle_select(id);
-                } else {
-                    crate::history_panel::open_entry(&url);
+            match hit_item(list_point(p)) {
+                Some(Hit::Site(key)) => {
+                    with_cur(|p| {
+                        let mut e = p.expanded.borrow_mut();
+                        if !e.remove(&key) { e.insert(key); }
+                    });
+                    crate::history_panel::refresh();
                 }
+                Some(Hit::Entry(id, url)) => {
+                    if p.x >= width - PAD - 28.0 {
+                        crate::history_panel::delete_entry(id);
+                    } else if editing() {
+                        crate::history_panel::toggle_select(id);
+                    } else {
+                        crate::history_panel::open_entry(&url);
+                    }
+                }
+                None => {}
             }
         }
     }
@@ -1304,31 +1396,20 @@ fn list_point(p: NSPoint) -> NSPoint {
     }
 }
 
-/// 命中哪一条历史（返回 id）
-fn hit_entry(p: NSPoint) -> Option<i64> {
-    let items = with_cur(|p| p.items.borrow().clone());
-    let mut y = 0.0;
-    for item in &items {
-        let h = item_height(item);
-        if p.y >= y && p.y < y + h {
-            return match item {
-                Item::Entry(e) => Some(e.id),
-                Item::Group(_) => None,
-            };
-        }
-        y += h;
-    }
-    None
+/// 列表命中：条目 / 站点组头
+enum Hit {
+    Entry(i64, String),
+    Site(String),
 }
-
-fn hit_entry_full(p: NSPoint) -> Option<(i64, String)> {
+fn hit_item(p: NSPoint) -> Option<Hit> {
     let items = with_cur(|p| p.items.borrow().clone());
     let mut y = 0.0;
     for item in &items {
         let h = item_height(item);
         if p.y >= y && p.y < y + h {
             return match item {
-                Item::Entry(e) => Some((e.id, e.url.clone())),
+                Item::Entry(e) | Item::Child(e) => Some(Hit::Entry(e.id, e.url.clone())),
+                Item::Site { key, .. } => Some(Hit::Site(key.clone())),
                 Item::Group(_) => None,
             };
         }
@@ -1541,7 +1622,23 @@ fn refresh_impl() {
         p.page.set(0);
         e
     });
-    let total = entries.len();
+    // 合并相同网站：按站点归组（子域名归主域），分页作用于组；展开才铺子条目
+    let merged = with_cur(|p| p.merge.get());
+    let groups: Vec<(String, Vec<Entry>)> = if merged {
+        let mut g: Vec<(String, Vec<Entry>)> = Vec::new();
+        for e in &entries {
+            let k = lite_core::whitelist::site_key(&e.url);
+            if let Some(gr) = g.iter_mut().find(|(k2, _)| *k2 == k) {
+                gr.1.push(e.clone());
+            } else {
+                g.push((k, vec![e.clone()]));
+            }
+        }
+        g
+    } else {
+        Vec::new()
+    };
+    let total = if merged { groups.len() } else { entries.len() };
     let ps = with_cur(|p| p.page_size.get()).max(1);
     let pages = ((total + ps - 1) / ps).max(1);
     let page = with_cur(|p| {
@@ -1551,12 +1648,29 @@ fn refresh_impl() {
     });
     let start = page * ps;
     let end = (start + ps).min(total);
-    let slice = entries[start..end].to_vec();
+    let (items, page_entries) = if merged {
+        let expanded = with_cur(|p| p.expanded.borrow().clone());
+        let mut items = Vec::new();
+        let mut pe = Vec::new();
+        for (k, es) in &groups[start..end] {
+            let exp = expanded.contains(k);
+            items.push(Item::Site { key: k.clone(), count: es.len(), expanded: exp });
+            pe.extend(es.iter().cloned());
+            if exp {
+                for e in es {
+                    items.push(Item::Child(e.clone()));
+                }
+            }
+        }
+        (items, pe)
+    } else {
+        let slice = entries[start..end].to_vec();
+        (build_items(&slice), slice)
+    };
     with_cur(|p| {
-        *p.entries.borrow_mut() = slice.clone();
+        *p.entries.borrow_mut() = page_entries;
         p.total_filtered.set(total);
     });
-    let items = build_items(&slice);
     with_cur(|p| *p.items.borrow_mut() = items.clone());
     update_pager(page, pages, total, ps);
     relayout_list();
@@ -1675,6 +1789,11 @@ fn build_content_impl(mtm: MainThreadMarker) -> Retained<NSView> {
     root.addSubview(&heat);
     with_cur(|p| *p.heat.borrow_mut() = Some(heat));
 
+    let merge_btn = unsafe { NSButton::checkboxWithTitle_target_action(
+        &NSString::from_str("合并相同网站"), Some(target), Some(sel!(histMerge:)), mtm) };
+    root.addSubview(&merge_btn);
+    with_cur(|p| *p.merge_btn.borrow_mut() = Some(merge_btn));
+
     let range_text = NSTextField::new(mtm);
     range_text.setEditable(false);
     range_text.setBezeled(false);
@@ -1758,6 +1877,23 @@ fn debug_heat_info_impl() -> (bool, bool, Vec<u8>) {
         let slider_vis = p.slider.borrow().as_ref().map(|s| !s.isHidden()).unwrap_or(false);
         (heat_vis, slider_vis, p.heat_tiers.borrow().clone())
     })
+}
+#[allow(dead_code)]
+fn debug_set_merge_impl(on: bool) {
+    with_cur(|p| { p.merge.set(on); p.expanded.borrow_mut().clear(); p.page.set(0); });
+    refresh();
+}
+#[allow(dead_code)]
+fn debug_sites_impl() -> Vec<(String, usize, bool)> {
+    with_cur(|p| p.items.borrow().iter().filter_map(|i| match i {
+        Item::Site { key, count, expanded } => Some((key.clone(), *count, *expanded)),
+        _ => None,
+    }).collect())
+}
+#[allow(dead_code)]
+fn debug_expand_impl(key: &str) {
+    with_cur(|p| { p.expanded.borrow_mut().insert(key.to_string()); });
+    refresh();
 }
 #[allow(dead_code)]
 fn debug_pager_enabled_impl() -> (bool, bool) {
@@ -2035,6 +2171,12 @@ pub fn debug_page_info() -> (usize, usize, usize, usize) { set_context(active_wi
 pub fn debug_page_info_for(win: u64) -> (usize, usize, usize, usize) { set_context(win); debug_page_info_impl() }
 #[allow(dead_code)]
 pub fn debug_heat_info() -> (bool, bool, Vec<u8>) { set_context(active_win()); debug_heat_info_impl() }
+#[allow(dead_code)]
+pub fn debug_set_merge(on: bool) { set_context(active_win()); debug_set_merge_impl(on); }
+#[allow(dead_code)]
+pub fn debug_sites() -> Vec<(String, usize, bool)> { set_context(active_win()); debug_sites_impl() }
+#[allow(dead_code)]
+pub fn debug_expand(key: &str) { set_context(active_win()); debug_expand_impl(key); }
 #[allow(dead_code)]
 pub fn debug_pager_enabled() -> (bool, bool) { set_context(active_win()); debug_pager_enabled_impl() }
 #[allow(dead_code)]

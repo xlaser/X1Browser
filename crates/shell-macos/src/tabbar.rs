@@ -582,7 +582,8 @@ impl TabBar {
             )
         }).unwrap_or_default();
         let lay = tab_layout(titles.len(), self.bounds().size.width);
-        build_overflow_menu(MainThreadMarker::new().unwrap(), &titles, &icons, self.ivars().scroll.get(), lay.visible)
+        let cur = self.own_shell().map(|sh| sh.current.get()).unwrap_or(0);
+        build_overflow_menu(MainThreadMarker::new().unwrap(), &titles, &icons, self.ivars().scroll.get(), lay.visible, cur)
     }
 
     /// 自检用：插入指示线下标（bin 内 render 直接读 ivars）
@@ -648,7 +649,8 @@ impl TabBar {
                 }).unwrap_or_default();
                 let lay = tab_layout(titles.len(), self.bounds().size.width);
                 let sc = self.ivars().scroll.get();
-                let menu = build_overflow_menu(MainThreadMarker::new().unwrap(), &titles, &icons, sc, lay.visible);
+                let cur = self.own_shell().map(|sh| sh.current.get()).unwrap_or(0);
+                let menu = build_overflow_menu(MainThreadMarker::new().unwrap(), &titles, &icons, sc, lay.visible, cur);
                 objc2_app_kit::NSMenu::popUpContextMenu_withEvent_forView(&menu, event, self);
             }
             Target::Close(i) => {
@@ -1107,6 +1109,7 @@ fn build_overflow_menu(
     icons: &[Option<Retained<NSImage>>],
     scroll: usize,
     visible: usize,
+    current: usize,
 ) -> Retained<objc2_app_kit::NSMenu> {
     let menu = objc2_app_kit::NSMenu::new(mtm);
     let n = titles.len();
@@ -1124,6 +1127,9 @@ fn build_overflow_menu(
             &NSString::from_str(""),
         );
         item.setTag(i as isize);
+        if i == current {
+            item.setState(objc2_app_kit::NSControlStateValueOn);
+        }
         if let Some(icon) = icons.get(i).and_then(|x| x.as_ref()) {
             let img = icon.copy();
             img.setSize(NSSize::new(16.0, 16.0));
@@ -1165,19 +1171,10 @@ fn tab_layout(n: usize, total: f64) -> TabLayout {
 fn tab_width(n: usize, total: f64) -> f64 {
     tab_layout(n, total).w
 }
-/// 滚动偏移归一化： clamp 到 [0, n-visible] 且保证 current 可见
-fn normalize_scroll(n: usize, visible: usize, current: usize, scroll: usize) -> usize {
-    if n <= visible {
-        return 0;
-    }
-    let max = n - visible;
-    let mut s = scroll.min(max);
-    if current < s {
-        s = current;
-    } else if current >= s + visible {
-        s = current - visible + 1;
-    }
-    s.min(max)
+/// 左锚定：可见窗恒为最左的 visible 个标签，溢出只收右侧超出的新标签。
+/// 不做「把 current 滚进可见」的偏移——那会把最左标签顶出视野（用户明确不要）。
+fn normalize_scroll(_n: usize, _visible: usize, _current: usize, _scroll: usize) -> usize {
+    0
 }
 
 /// 拖拽时 x 对应要插入的标签槽位（0..n-1）

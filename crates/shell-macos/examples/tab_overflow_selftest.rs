@@ -66,12 +66,22 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  ok &= expect(sh.current.get()==overflow_idx, "选中溢出标签切换 current");
  sh.tabbar.sync_scroll();
  let (_, vis2, _, sc2) = sh.tabbar.debug_tab_layout();
- ok &= expect(overflow_idx >= sc2 && overflow_idx < sc2 + vis2, "选中后该标签滚进可见范围");
+ // 左锚定：可见窗恒为最左若干个，首标签始终可见；溢出标签留在菜单不滚入
+ ok &= expect(sc2 == 0, "左锚定：滚动偏移恒 0");
+ ok &= expect(matches!(tabbar::target_for_pub(96.0 + 1.0, n, 500.0, sc2), tabbar::Target::Tab(0)), "最左标签始终可见");
+ ok &= expect(overflow_idx >= vis2, "溢出标签留在收纳列表不滚入可见窗");
 
+ // 不断新增标签：最左标签始终可见（不被顶出）
+ for i in 0..6 { sh.new_tab(&format!("about:blank#extra{i}")); }
+ sh.tabbar.sync_scroll();
+ let n2=sh.tabs.borrow().len();
+ let (_, vis4, _, sc4) = sh.tabbar.debug_tab_layout();
+ ok &= expect(sc4==0 && matches!(tabbar::target_for_pub(96.0+1.0, n2, 500.0, sc4), tabbar::Target::Tab(0)), "新增标签后最左仍可见");
+ let _ = vis4;
  // 加宽：溢出消失
  sh.window.setFrame_display(NSRect::new(NSPoint::new(0.0,0.0), NSSize::new(2600.0,700.0)), false);
  let (_, vis3, ov3, _) = sh.tabbar.debug_tab_layout();
- ok &= expect(!ov3 && vis3==n, "加宽后全部可见无溢出");
+ ok &= expect(!ov3 && vis3==n2, "加宽后全部可见无溢出");
 
  if ok { println!("✅ 标签溢出收纳自检全部通过"); std::process::exit(0); }
  println!("❌ 标签溢出收纳自检有失败项"); std::process::exit(1);

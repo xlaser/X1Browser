@@ -25,6 +25,8 @@ mod history_panel;
 #[cfg(target_os = "macos")]
 mod hover;
 #[cfg(target_os = "macos")]
+mod localstore;
+#[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
 mod scripts_panel;

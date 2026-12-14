@@ -140,6 +140,8 @@ define_class! {
                         if !action.shouldPerformDownload() {
                             // 导航前重建用户脚本注入：documentStart 脚本必须赶在加载前挂上
                             sh.apply_user_scripts(web_view, &url);
+                            // localStorage 恢复脚本要在用户脚本清空之后追加
+                            sh.apply_localstorage_restore(web_view, &url);
                             crate::adblock::init();
                             if crate::adblock::should_defer(&url) {
                                 if let Some(t) = sh.tab_for_webview(web_view) {

@@ -201,6 +201,58 @@ pub fn scripts_store() -> Rc<lite_core::scripts::Scripts> {
     })
 }
 
+/// localStorage 快照轮询：每 3 秒对「允许持久化」的标签 dump 一次全量 localStorage。
+/// 只读 webview 当前真实 origin（暂缓导航的标签 webview 还在 about:blank，不能记到目标域名下）。
+pub fn poll_localstorage_snapshots() {
+    thread_local! {
+        static TICK: Cell<u32> = const { Cell::new(0) };
+    }
+    let fire = TICK.with(|t| {
+        let n = t.get() + 1;
+        t.set(n);
+        n % 10 == 0
+    });
+    if !fire {
+        return;
+    }
+    let Some(active) = active_shell() else { return };
+    if active.prefs.borrow().cache_backend == "disk" {
+        return;
+    }
+    for sh in all_shells() {
+        let tabs: Vec<Rc<Tab>> = sh.tabs.borrow().iter().cloned().collect();
+        for t in tabs {
+            let url = t.url.borrow().clone();
+            let Some(origin) = crate::localstore::origin_of(&url) else { continue };
+            if !sh.prefs.borrow().persist_policy(&url).1 {
+                continue;
+            }
+            let Some(w) = t.webview() else { continue };
+            let cur = unsafe { w.URL() }
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            if crate::localstore::origin_of(&cur).as_deref() != Some(origin.as_str()) {
+                continue;
+            }
+            let o = origin.clone();
+            let block = block2::RcBlock::new(
+                move |val: *mut objc2::runtime::AnyObject, _e: *mut objc2_foundation::NSError| {
+                    if let Some(s) = unsafe { val.as_ref() }.and_then(|v| v.downcast_ref::<NSString>()) {
+                        crate::localstore::save_snapshot(&o, &s.to_string());
+                    }
+                },
+            );
+            unsafe {
+                w.evaluateJavaScript_completionHandler(
+                    &NSString::from_str(crate::localstore::DUMP_EXPR),
+                    Some(&block),
+                );
+            }
+        }
+    }
+}
+
 /// 脚本保存/启用/停用/删除后：所有窗口所有标签重建注入（下一次导航生效；
 /// 已打开的页面刷新一下立即生效）
 pub fn refresh_all_user_scripts() {
@@ -1117,6 +1169,8 @@ impl Shell {
         // 共享 store 只需首窗导入一次；撕离/后续窗口跳过阻塞导入（关键路径提速）
         if !COOKIES_LOADED.with(|f| f.get()) {
             crate::cookies::import_blocking(&sh.data_store);
+            // 磁盘模式启动时按三档策略清掉不允许持久化的域（黑名单/关开关的常规域）
+            crate::cookies::enforce_disk_policy(&sh.data_store);
             COOKIES_LOADED.with(|f| f.set(true));
         }
         crate::cookies::start(&sh.data_store);
@@ -1429,6 +1483,29 @@ impl Shell {
     pub fn apply_ua_for_navigation(&self, webview: &WKWebView, url: &str) {
         let ua = self.user_agent_for_url(url).map(|s| NSString::from_str(&s));
         unsafe { webview.setCustomUserAgent(ua.as_deref()) };
+    }
+
+    /// 导航前按三档策略恢复 localStorage（仅内存模式；磁盘模式 WebKit 自己持久化）。
+    /// 只注入主框架：跨域 iframe 的 localStorage 属于它自己的 origin，不能灌父页快照。
+    pub fn apply_localstorage_restore(&self, webview: &WKWebView, url: &str) {
+        if self.prefs.borrow().cache_backend == "disk" {
+            return;
+        }
+        if !self.prefs.borrow().persist_policy(url).1 {
+            return;
+        }
+        let Some(origin) = crate::localstore::origin_of(url) else { return };
+        let Some(src) = crate::localstore::restore_script(&origin) else { return };
+        let mtm = MainThreadMarker::new().unwrap();
+        unsafe {
+            let us = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                WKUserScript::alloc(mtm),
+                &NSString::from_str(&src),
+                WKUserScriptInjectionTime::AtDocumentStart,
+                true,
+            );
+            webview.configuration().userContentController().addUserScript(&us);
+        }
     }
 
     /// 按目标 URL 重建用户脚本注入（主框架导航前调用）。
@@ -2745,6 +2822,27 @@ impl Shell {
     /// 无论哪种模式都删掉持久化的 cookies.enc。
     pub fn clear_site_data(&self, include_cache: bool) {
         crate::cookies::clear_all(&self.data_store);
+        // localStorage 快照：白名单保留（不受清理影响），其余删除；
+        // 已开标签的活 localStorage 也即时清掉（白名单域跳过）
+        let wl = lite_core::whitelist::parse(&self.prefs.borrow().clear_whitelist);
+        crate::localstore::clear_except(&wl);
+        for sh in all_shells() {
+            let tabs: Vec<Rc<Tab>> = sh.tabs.borrow().iter().cloned().collect();
+            for t in tabs {
+                let url = t.url.borrow().clone();
+                if lite_core::whitelist::url_allowed(&url, &wl) {
+                    continue;
+                }
+                if let Some(w) = t.webview() {
+                    unsafe {
+                        w.evaluateJavaScript_completionHandler(
+                            &NSString::from_str(crate::localstore::CLEAR_EXPR),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
         if include_cache {
             use objc2_foundation::{NSArray, NSDate, NSMutableArray, NSSet, NSString};
             let arr = NSMutableArray::<NSString>::array();

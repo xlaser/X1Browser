@@ -37,8 +37,10 @@ struct SettingsWindow {
     adblock_enabled: Retained<NSButton>,
     /// 后台标签休眠
     tab_sleep: Retained<NSButton>,
-    /// 内存模式也保存 Cookie
+    /// Cookie 持久化开关（常规域；白名单一律存、黑名单一律不存）
     persist_cookies: Retained<NSButton>,
+    /// localStorage 持久化开关（同上三档）
+    persist_localstorage: Retained<NSButton>,
     /// 记录浏览历史
     history_enabled: Retained<NSButton>,
     /// 清理白名单（站点列表；保存成空格分隔）
@@ -138,6 +140,7 @@ fn refresh_values_impl() {
         sw.adblock_enabled.setState(if prefs.adblock_enabled { 1 } else { 0 });
         sw.tab_sleep.setState(if prefs.tab_sleep_enabled { 1 } else { 0 });
         sw.persist_cookies.setState(if prefs.persist_cookies { 1 } else { 0 });
+        sw.persist_localstorage.setState(if prefs.persist_localstorage { 1 } else { 0 });
         sw.history_enabled.setState(if prefs.history_enabled { 1 } else { 0 });
         sw.adblock_subs
             .setStringValue(&NSString::from_str(&prefs.adblock_subscriptions));
@@ -1046,7 +1049,7 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         y += 38.0;
 
         let persist_cookies = NSButton::checkboxWithTitle_target_action(
-            &NSString::from_str("内存模式加密保存 Cookie（重启后保持登录）"),
+            &NSString::from_str("Cookie 持久化保存（重启后保持登录）"),
             None,
             None,
             mtm,
@@ -1055,6 +1058,26 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         persist_cookies.setTag(TAG_WIDE);
         g.addSubview(&persist_cookies);
         y += 30.0;
+
+        let persist_localstorage = NSButton::checkboxWithTitle_target_action(
+            &NSString::from_str("localStorage 持久化保存（重启后保留站点本地数据）"),
+            None,
+            None,
+            mtm,
+        );
+        persist_localstorage.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 20.0)));
+        persist_localstorage.setTag(TAG_WIDE);
+        g.addSubview(&persist_localstorage);
+        y += 26.0;
+
+        let persist_note = label_wide(mtm, "白名单域名一律持久化、黑名单域名一律不落盘，不受以上两个开关影响；开关只作用于其它常规域名。", CARD_PAD, y, 372.0);
+        persist_note.setFont(Some(&*NSFont::systemFontOfSize(11.0)));
+        persist_note.setTextColor(Some(&gray(0.48)));
+        if let Some(c) = persist_note.cell() { c.setWraps(true); }
+        persist_note.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 30.0)));
+        persist_note.setTag(TAG_WIDE);
+        g.addSubview(&persist_note);
+        y += 36.0;
 
         let history_enabled = NSButton::checkboxWithTitle_target_action(
             &NSString::from_str("记录浏览历史（地址与标题加密存储，可随时清空）"),
@@ -1200,6 +1223,7 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
             adblock_enabled,
             tab_sleep,
             persist_cookies,
+            persist_localstorage,
             history_enabled,
             adblock_status,
             adblock_subs,
@@ -1228,6 +1252,7 @@ fn save_and_close_impl() {
         let adblock_enabled = sw.adblock_enabled.state() == 1;
         let tab_sleep = sw.tab_sleep.state() == 1;
         let persist_cookies = sw.persist_cookies.state() == 1;
+        let persist_localstorage = sw.persist_localstorage.state() == 1;
         let history_enabled = sw.history_enabled.state() == 1;
         let new_tab_links = sw.new_tab_links.state() == 1;
         let bookmark_bar = sw.bookmark_bar.state() == 1;
@@ -1266,6 +1291,7 @@ fn save_and_close_impl() {
                 p.adblock_enabled = adblock_enabled;
                 p.tab_sleep_enabled = tab_sleep;
                 p.persist_cookies = persist_cookies;
+                p.persist_localstorage = persist_localstorage;
                 p.history_enabled = history_enabled;
                 p.new_tab_links = new_tab_links;
                 p.bookmark_bar_auto_hide = sw.bookmark_auto_hide.state() == 1;
@@ -1302,13 +1328,21 @@ fn save_and_close_impl() {
             sh.set_history_enabled(history_enabled);
             // 收藏栏开关即时生效（展开/收起并触发布局）
             sh.set_bookmark_bar_visible(bookmark_bar);
-            // Cookie 持久化开关：关掉就删除磁盘备份；打开就立即把当前 Cookie 落盘
-            if persist_cookies {
-                crate::cookies::start(&sh.data_store);
-                crate::cookies::flush_blocking(&sh.data_store);
-            } else {
+            // 持久化三档策略：白名单一律存、黑名单一律不存、常规域跟开关。
+            // Cookie：按策略过滤后立即落盘；没有任何可存域时删掉备份文件
+            crate::cookies::start(&sh.data_store);
+            crate::cookies::flush_blocking(&sh.data_store);
+            if !persist_cookies && sh.prefs.borrow().clear_whitelist.trim().is_empty() {
                 crate::cookies::clear_persisted();
             }
+            // localStorage 快照：黑名单一律删除；开关关掉时删常规域（白名单保留）
+            crate::localstore::remove_matching(&bl_rules);
+            if !persist_localstorage {
+                let wl_rules = lite_core::whitelist::parse(&sh.prefs.borrow().clear_whitelist);
+                crate::localstore::clear_except(&wl_rules);
+            }
+            // 磁盘模式：按新策略清除不允许持久化的域（启动/退出也会各清一次）
+            crate::cookies::enforce_disk_policy(&sh.data_store);
         });
     });
     crate::drawer::hide_settings();

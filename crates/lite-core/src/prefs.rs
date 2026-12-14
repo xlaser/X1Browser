@@ -39,6 +39,8 @@ pub struct Prefs {
     pub bookmark_bar_visible: bool,
     /// 内存缓存模式下也把 Cookie 加密保存到磁盘（重启后保持登录）
     pub persist_cookies: bool,
+    /// localStorage 持久化开关（只作用于常规域名；白名单一律持久化、黑名单一律不落盘）
+    pub persist_localstorage: bool,
     /// 记录浏览历史（地址与标题加密存 SQLite）
     pub history_enabled: bool,
     /// 点击收藏/地址栏回车时在新标签页打开（保留当前页面）
@@ -81,6 +83,7 @@ impl Default for Prefs {
             adblock_subscriptions: crate::adblock::DEFAULT_SUBSCRIPTIONS.to_string(),
             bookmark_bar_visible: true,
             persist_cookies: true,
+            persist_localstorage: true,
             history_enabled: true,
             new_tab_links: false,
             ua_system_sites: crate::ua::DEFAULT_SYSTEM_UA_SITES.to_string(),
@@ -170,6 +173,9 @@ impl Prefs {
                     "bookmark_bar_visible" => {
                         p.bookmark_bar_visible = v.trim() != "false"
                     }
+                    "persist_localstorage" => {
+                        p.persist_localstorage = v.trim() != "false"
+                    }
                     "persist_cookies" => {
                         p.persist_cookies = v.trim() != "false"
                     }
@@ -245,18 +251,37 @@ impl Prefs {
 
     pub fn save(&self) {
         let plain = format!(
-            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\npersist_cookies={}\nhistory_enabled={}\nnew_tab_links={}\nua_system_sites={}\nclear_whitelist={}\nblacklist={}\nblacklist_keep_cookies={}\nbookmark_bar_auto_hide={}\ndrawer_downloads_w={}\ndrawer_bookmarks_w={}\ndrawer_history_w={}\ndrawer_settings_w={}\ndrawer_stats_w={}\ndrawer_scripts_w={}\n",
+            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\npersist_cookies={}\npersist_localstorage={}\nhistory_enabled={}\nnew_tab_links={}\nua_system_sites={}\nclear_whitelist={}\nblacklist={}\nblacklist_keep_cookies={}\nbookmark_bar_auto_hide={}\ndrawer_downloads_w={}\ndrawer_bookmarks_w={}\ndrawer_history_w={}\ndrawer_settings_w={}\ndrawer_stats_w={}\ndrawer_scripts_w={}\n",
             self.auto_switch_new_tab, self.search_engine, self.homepage,
             self.tab_min_width, self.tab_max_width, self.cache_backend, self.cache_quota_mb,
             self.ask_download_path, self.download_dir, self.ua_preset, self.ua_custom_major,
             self.adblock_enabled, self.tab_sleep_enabled, self.adblock_subscriptions,
-            self.bookmark_bar_visible, self.persist_cookies, self.history_enabled,
+            self.bookmark_bar_visible, self.persist_cookies, self.persist_localstorage, self.history_enabled,
             self.new_tab_links, self.ua_system_sites, self.clear_whitelist, self.blacklist, self.blacklist_keep_cookies, self.bookmark_bar_auto_hide,
             self.drawer_downloads_w, self.drawer_bookmarks_w, self.drawer_history_w,
             self.drawer_settings_w, self.drawer_stats_w, self.drawer_scripts_w
         );
         let enc = format!("LSET1:{}", crate::crypto::encrypt_ini(&plain));
         let _ = std::fs::write(Prefs::path(), enc);
+    }
+
+    /// 三档持久化策略，返回 (cookies, localStorage)：
+    /// 黑名单域一律不落盘；白名单域一律持久化（不受开关与清理影响）；
+    /// 其余常规域跟随两个开关。入参可以是 URL 或裸域名。
+    pub fn persist_policy(&self, url_or_host: &str) -> (bool, bool) {
+        let host = crate::whitelist::url_host(url_or_host);
+        if host.is_empty() {
+            return (false, false);
+        }
+        let bl = crate::whitelist::parse(&self.blacklist);
+        if crate::whitelist::host_allowed(&host, &bl) {
+            return (false, false);
+        }
+        let wl = crate::whitelist::parse(&self.clear_whitelist);
+        if crate::whitelist::host_allowed(&host, &wl) {
+            return (true, true);
+        }
+        (self.persist_cookies, self.persist_localstorage)
     }
 
     pub fn search_prefix(&self) -> &'static str {

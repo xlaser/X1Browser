@@ -9,10 +9,13 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_foundation::{
-    NSData, NSDictionary, NSHTTPCookie, NSHTTPCookiePropertyKey, NSMutableArray,
+    NSData, NSDictionary, NSHTTPCookie, NSHTTPCookiePropertyKey, NSMutableArray, NSSet,
     NSPropertyListFormat, NSPropertyListMutabilityOptions, NSPropertyListSerialization, NSString,
 };
-use objc2_web_kit::{WKHTTPCookieStore, WKHTTPCookieStoreObserver, WKWebsiteDataStore};
+use objc2_web_kit::{
+    WKHTTPCookieStore, WKHTTPCookieStoreObserver, WKWebsiteDataRecord, WKWebsiteDataStore,
+    WKWebsiteDataTypeCookies, WKWebsiteDataTypeLocalStorage,
+};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -29,12 +32,18 @@ fn path() -> PathBuf {
 
 fn enabled() -> bool {
     // 只对内存缓存模式有意义：磁盘模式下 WebKit 自己会把 Cookie 持久化，
-    // 再导入导出反而可能用旧文件覆盖新登录态。
+    // 再导入导出反而可能用旧文件覆盖新登录态（磁盘模式的清除走 enforce_disk_policy）。
+    // 开关关掉但白名单非空时仍要工作：白名单域一律持久化，不受开关影响。
     crate::shell::with_shell(|sh| {
         let p = sh.prefs.borrow();
-        p.persist_cookies && p.cache_backend != "disk"
+        p.cache_backend != "disk" && (p.persist_cookies || !p.clear_whitelist.trim().is_empty())
     })
     .unwrap_or(false)
+}
+
+/// 当前 prefs 快照（导出/导入按三档策略过滤用）
+fn prefs_snapshot() -> lite_core::prefs::Prefs {
+    crate::shell::with_shell(|sh| sh.prefs.borrow().clone()).unwrap_or_default()
 }
 
 thread_local! {
@@ -116,7 +125,12 @@ fn save_cookies(cookies: &objc2_foundation::NSArray<NSHTTPCookie>) {
         return;
     }
     let arr = NSMutableArray::<NSDictionary<NSHTTPCookiePropertyKey, AnyObject>>::array();
+    let prefs = prefs_snapshot();
     for cookie in cookies.iter() {
+        // 三档策略：黑名单不落盘、白名单一律存、常规域跟开关
+        if !prefs.persist_policy(&cookie.domain().to_string()).0 {
+            continue;
+        }
         if let Some(props) = cookie.properties() {
             arr.addObject(&props);
         }
@@ -178,8 +192,13 @@ pub fn import_blocking(store: &WKWebsiteDataStore) {
             >)
     };
     let mut cookies = Vec::new();
+    let prefs = prefs_snapshot();
     for props in dicts.iter() {
         if let Some(cookie) = unsafe { NSHTTPCookie::cookieWithProperties(&props) } {
+            // 旧文件里可能还有如今已关开关/已进黑名单的域：导入时按当前策略再滤一遍
+            if !prefs.persist_policy(&cookie.domain().to_string()).0 {
+                continue;
+            }
             cookies.push(cookie);
         }
     }
@@ -352,4 +371,96 @@ pub fn clear_all(store: &WKWebsiteDataStore) {
         pump(0.02);
     }
     flush_blocking(store);
+}
+
+/// 磁盘模式：WebKit 自己把 Cookie/localStorage 落盘，对「策略不允许持久化」的域
+/// （黑名单、或开关关掉的常规域）按数据类型删除其记录；白名单不受影响。
+/// 启动 / 退出 / 设置保存时调用；有界等待，失败不阻塞启动退出。
+/// 说明：磁盘模式下会话期间 WebKit 仍会临时写盘，清除发生在这些时机点。
+pub fn enforce_disk_policy(store: &WKWebsiteDataStore) {
+    let prefs = prefs_snapshot();
+    if prefs.cache_backend != "disk" {
+        return;
+    }
+    let s2 = retain_store(store);
+    let listed = Rc::new(Cell::new(false));
+    let pending = Rc::new(Cell::new(0usize));
+    let fetch = {
+        let listed = listed.clone();
+        let pending = pending.clone();
+        let s3 = s2.clone();
+        block2::RcBlock::new(
+            move |records: std::ptr::NonNull<objc2_foundation::NSArray<WKWebsiteDataRecord>>| {
+                let records = unsafe { records.as_ref() };
+                let mut c_recs: Vec<Retained<WKWebsiteDataRecord>> = Vec::new();
+                let mut l_recs: Vec<Retained<WKWebsiteDataRecord>> = Vec::new();
+                for r in records.iter() {
+                    let host = unsafe { r.displayName() }.to_string();
+                    let (c, l) = prefs.persist_policy(&host);
+                    if !c {
+                        c_recs.push(r.clone());
+                    }
+                    if !l {
+                        l_recs.push(r.clone());
+                    }
+                }
+                let mut n = 0usize;
+                if !c_recs.is_empty() {
+                    n += 1;
+                }
+                if !l_recs.is_empty() {
+                    n += 1;
+                }
+                pending.set(n);
+                listed.set(true);
+                if !c_recs.is_empty() {
+                    let p = pending.clone();
+                    let done = block2::RcBlock::new(move || {
+                        p.set(p.get().saturating_sub(1));
+                    });
+                    let set_arr = NSMutableArray::<NSString>::array();
+                    let arr = NSMutableArray::<WKWebsiteDataRecord>::array();
+                    unsafe {
+                        set_arr.addObject(WKWebsiteDataTypeCookies);
+                        for r in c_recs {
+                            arr.addObject(&r);
+                        }
+                        let set = NSSet::setWithArray(&set_arr);
+                        s3.removeDataOfTypes_forDataRecords_completionHandler(&set, &arr, &done);
+                    }
+                }
+                if !l_recs.is_empty() {
+                    let p = pending.clone();
+                    let done = block2::RcBlock::new(move || {
+                        p.set(p.get().saturating_sub(1));
+                    });
+                    let set_arr = NSMutableArray::<NSString>::array();
+                    let arr = NSMutableArray::<WKWebsiteDataRecord>::array();
+                    unsafe {
+                        set_arr.addObject(WKWebsiteDataTypeLocalStorage);
+                        for r in l_recs {
+                            arr.addObject(&r);
+                        }
+                        let set = NSSet::setWithArray(&set_arr);
+                        s3.removeDataOfTypes_forDataRecords_completionHandler(&set, &arr, &done);
+                    }
+                }
+            },
+        )
+    };
+    let types_arr = NSMutableArray::<NSString>::array();
+    unsafe {
+        types_arr.addObject(WKWebsiteDataTypeCookies);
+        types_arr.addObject(WKWebsiteDataTypeLocalStorage);
+    }
+    let types = NSSet::setWithArray(&types_arr);
+    unsafe { store.fetchDataRecordsOfTypes_completionHandler(&types, &fetch) };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !listed.get() && Instant::now() < deadline {
+        pump(0.02);
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pending.get() > 0 && Instant::now() < deadline {
+        pump(0.02);
+    }
 }

@@ -33,6 +33,7 @@ mod settings;
 #[path = "../src/site_list_editor.rs"]
 mod site_list_editor;
 #[path = "../src/scripts_panel.rs"] mod scripts_panel;
+#[path = "../src/localstore.rs"] mod localstore;
 #[path = "../src/shell.rs"]
 mod shell;
 #[path = "../src/stats.rs"]

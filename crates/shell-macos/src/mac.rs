@@ -252,6 +252,7 @@ define_class! {
             for sh in crate::shell::all_shells() {
                 sh.poll_current();
             }
+            crate::shell::poll_localstorage_snapshots();
         }
     }
 
@@ -262,7 +263,11 @@ define_class! {
         /// 退出前把 Cookie 变化同步落盘（最多等 1 秒）
         #[unsafe(method(applicationWillTerminate:))]
         unsafe fn application_will_terminate(&self, _notification: &objc2_foundation::NSNotification) {
-            with_shell(|sh| crate::cookies::flush_blocking(&sh.data_store));
+            with_shell(|sh| {
+                crate::cookies::flush_blocking(&sh.data_store);
+                // 磁盘模式：退出时清掉不允许持久化的域（会话期间 WebKit 的临时写盘到此为止）
+                crate::cookies::enforce_disk_policy(&sh.data_store);
+            });
         }
 
         #[unsafe(method(applicationShouldTerminate:))]

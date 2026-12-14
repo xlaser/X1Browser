@@ -16,6 +16,8 @@
 //!   2. window.open("/opened") 开新标签，相对地址按页面基准解析成了绝对地址，而且真的加载完；
 //!   3. window.open("about:blank") 返回的窗口句柄可用：给它设 location 能把新标签带到目标页
 //!      （第三方登录弹窗就是这个写法）。
+//!   4. 脚本开出的页面里 window.close() 能关掉该标签（webViewDidClose 回调；
+//!      学习平台播放页右上角 ✖ 的收尾就是这条路径）。
 //! 通过标准：以下各项都成立。
 
 // 自检用 #[path] 把整个源码模块包进来，只调用其中一小部分：没被调用的函数在这里是正常的
@@ -309,6 +311,28 @@ fn main() {
             }
         } else {
             failed.push("window.open('about:blank') 没有开出新标签".into());
+        }
+
+        // 4. window.close()：脚本开出来的页面能自关（学习平台播放页 ✖ 的收尾路径）
+        let before = sh.tabs.borrow().len();
+        tab0.webview().unwrap().evaluateJavaScript_completionHandler(
+            &NSString::from_str("window.open('/opened');"),
+            None,
+        );
+        if wait_until(3.0, || sh.tabs.borrow().len() > before) {
+            let t = sh.tabs.borrow()[before].clone();
+            let _ = wait_until(10.0, || title_of(&t.webview().unwrap()).as_deref() == Some("opened page"));
+            t.webview().unwrap().evaluateJavaScript_completionHandler(
+                &NSString::from_str("window.close();"),
+                None,
+            );
+            if wait_until(3.0, || sh.tabs.borrow().len() == before) {
+                println!("✓ window.close() 关掉了脚本开出的标签");
+            } else {
+                failed.push("window.close() 没有关掉标签（webViewDidClose 没接上？）".into());
+            }
+        } else {
+            failed.push("用例4：window.open 没有开出新标签".into());
         }
 
         if failed.is_empty() && !with_rules {

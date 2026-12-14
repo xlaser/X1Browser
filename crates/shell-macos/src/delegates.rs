@@ -226,6 +226,23 @@ define_class! {
                 .map(Retained::autorelease_ptr)
                 .unwrap_or(std::ptr::null_mut())
         }
+
+        /// 脚本 window.close()：WebKit 只允许「脚本开出来的页面」自关，并回调这里。
+        /// 关掉该 webview 所属标签（最后一个标签时 close_tab 语义关窗）。
+        /// 不实现的话页面里 window.close() 没反应——学习平台播放页的 ✖ 就走这条路径。
+        #[unsafe(method(webViewDidClose:))]
+        unsafe fn web_view_did_close(&self, web_view: &WKWebView) {
+            with_shell_for_webview(web_view, |sh| {
+                let idx = sh.tabs.borrow().iter().position(|t| {
+                    t.webview().is_some_and(|w| {
+                        Retained::as_ptr(&w) == web_view as *const WKWebView
+                    })
+                });
+                if let Some(idx) = idx {
+                    sh.close_tab(idx);
+                }
+            });
+        }
     }
 
     unsafe impl NSObjectProtocol for LiteUIDelegate {}

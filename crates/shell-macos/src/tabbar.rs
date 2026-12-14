@@ -640,7 +640,7 @@ impl TabBar {
             Target::Plus => {
                 let _ = self.own_shell().map(|sh| {
                     let home = sh.prefs.borrow().homepage.clone();
-                    sh.new_tab(&home);
+                    sh.new_tab_focused(&home);
                 });
             }
             Target::Chevron => {

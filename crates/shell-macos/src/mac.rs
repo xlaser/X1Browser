@@ -32,7 +32,7 @@ define_class! {
         unsafe fn lite_new_tab(&self, _sender: Option<&AnyObject>) {
             with_shell(|sh| {
                 let home = sh.prefs.borrow().homepage.clone();
-                sh.new_tab(&home);
+                sh.new_tab_focused(&home);
             });
         }
 
@@ -67,9 +67,7 @@ define_class! {
 
         #[unsafe(method(liteFocusAddress:))]
         unsafe fn lite_focus_address(&self, _sender: Option<&AnyObject>) {
-            with_shell(|sh| {
-                sh.window.makeFirstResponder(Some(&sh.entry));
-            });
+            with_shell(|sh| sh.focus_address());
         }
 
         #[unsafe(method(liteShowBookmarks:))]

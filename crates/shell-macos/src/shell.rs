@@ -1215,6 +1215,22 @@ impl Shell {
         self.settle_tab(idx, &tab);
     }
 
+    /// 显式新建标签（加号按钮 / Cmd+T）：建好后焦点落地址栏，直接可输入。
+    /// 只有新标签真正切到前台才聚焦（尊重「自动切换新标签」偏好）；
+    /// 收藏/历史/链接开新标签走 new_tab，不抢焦点。
+    pub fn new_tab_focused(&self, url: &str) {
+        let idx = self.tabs.borrow().len();
+        self.new_tab(url);
+        if self.current.get() == idx {
+            self.focus_address();
+        }
+    }
+
+    /// 焦点落地址栏（AddressField 聚焦时自动全选，可直接覆盖输入）
+    pub fn focus_address(&self) {
+        self.window.makeFirstResponder(Some(&self.entry));
+    }
+
     /// 规则就绪（或失败）后释放暂缓的导航/刷新。先给既有 WebView 同步规则，再发请求。
     pub fn load_deferred_tabs(&self) {
         let tabs: Vec<Rc<Tab>> = self.tabs.borrow().iter().cloned().collect();

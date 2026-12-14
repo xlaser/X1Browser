@@ -11,6 +11,11 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+/// 页内引擎 bundle（可移植 JS；分层与生命周期见 docs/automation-design.md）
+pub const ENGINE_JS: &str = include_str!("automation/engine.js");
+/// 引擎版本（与 engine.js 内 ENGINE_VERSION 同步递增）
+pub const ENGINE_VERSION: u32 = 1;
+
 /// 每 origin 的 trace 环缓上限（§5.4）
 pub const TRACE_CAP: usize = 200;
 /// fallback 链上限：主候选 + 3（§5.2）

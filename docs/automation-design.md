@@ -6,6 +6,9 @@
 （三档持久化）、`examples/shawcoder_script_selftest.rs`（复刻页 harness 原型）。
 
 **修订记录**
+- v2.1（2026-12-15）：审定通过。对齐口径——§5.5 急停顺序与 §5.1 一致；§5.3 补
+  target 字符串/内联对象解析与 `{var}` 插值、`valueFrom` 取值；§7/§10 统一为全量
+  错误分类（8 类）；§5.2 trace 草图字段名同步 tMs/durMs。
 - v2（2026-12-15）：按评审补四处规范——①时钟域与页面状态域分离及复刻页推进协议
   （§5.2）；②注入/导航/SPA/急停生命周期与竞态顺序（§5.1/§5.5）；③清单包装方式、
   校验与异常兜底、重试优先级（§5.3/§5.2）；④出处标注与 trace 字段改名（§1/§5.4）。
@@ -183,7 +186,7 @@ LB.flow = {
   run(manifest)   // 步骤表执行器：step = {do: wait|act|ls|hook|loop|branch, …, retry?, once?, cooldownMs?}
   stop()          // 急停：置标志，当前拍结束后不再调度
 }
-LB.trace(entry)   // {t, step, action, locatorVia, ms, error?, note?} → postMessage 回 native
+LB.trace(entry)   // {tMs, step, action, locatorVia, durMs, error?, note?} → postMessage 回 native
 ```
 
 **错误分类（定死，trace 与重试决策共用）**
@@ -256,6 +259,11 @@ return {
 };
 ```
 
+**target 解析与插值（v2.1 补，评审对齐）**：flow 执行 act 时，`target` 为字符串则按
+`manifest.locators[key]` 解析；为对象则按内联定位器处理。内联对象的 `css`/`text`
+支持 `{var}` 占位插值（取自 hooks 写入的 `ctx`，如 `input[name=subject][value="{ans}"]`）；
+`valueFrom` 取 `ctx[key]` 作为 type/check 的 payload。
+
 配置/代码边界：**配置**=匹配/定位器/fallback/参数/步骤表；**代码**=hooks 与
 `if` 谓词函数（可选）。步骤表只保留顺序/loop/branch/wait/act/hook 六种节点，
 **固定语义、不做表达式引擎**（N3；v2 采纳评审落地建议）；更复杂的控制流写
@@ -289,8 +297,9 @@ native 环缓每 origin 200 条；S1 提供 `debug_trace()` 查询；S2 接抽�
 - **幂等**：`once: key` 存 **sessionStorage**（键 `__lbOnce_<manifestId>_<key>`）——
   同标签内跨 SPA 路由/刷新保留、关标签即清；跨文档冷启动不丢守卫（v2 补）。
   shawcoder 关页守卫即此。
-- **急停**：native `stop()` = remove_all + 对所有匹配标签 eval 置 `__lbAutoStop`；
-  引擎每拍检查标志。设置/抽屉提供总开关（S2 UI，S1 经 debug/接口）。
+- **急停**：native `stop()` 顺序 = ① 对所有匹配标签 eval 置 `__lbAutoStop=true`；
+  ② remove_all（与 §5.1 一致，先标志后移除，不漏在飞文档）。引擎每拍开头与每次
+  act 前置校验都检查标志 → `PolicyDenied`。设置/抽屉提供总开关（S2 UI，S1 经 debug/接口）。
 - **红线**：引擎 API 面只有真实 DOM 操作/等待/localStorage；**不存在**修改计时、
   伪造心跳/进度的能力（N1 由能力面缺失保证，不靠自觉）。
 
@@ -324,7 +333,7 @@ native 环缓每 origin 200 条；S1 提供 `debug_trace()` 查询；S2 接抽�
   5 once 守卫：播完关页只点一次（跨拍）；cooldown 限速生效；
   6 frame 作用域：父页 ✖ 与 iframe 视频各命中；跨域 iframe→FrameGone；
   7 急停：stop 后引擎不再产生 act；导航离开匹配域引擎自停；
-  8 trace 环缓上限与分类齐全；时钟 shim 下全链路确定性（无真实 sleep 依赖）；
+  8 trace 环缓上限与全量错误分类（8 类）齐全；时钟 shim 下全链路确定性（无真实 sleep 依赖）；
   9 shawcoder 清单在复刻页跑通「答题→关提示→续播→播完关页」且与旧 1.js 行为等价。
 - **回归**：scripts_selftest / shawcoder_script_selftest / persist_selftest /
   memory_disk_selftest 保持绿；三目标（bin debug/release/examples）零警告。
@@ -355,6 +364,6 @@ frame 丢失/急停五种故障模式断言 trace 归因正确（§7 断言 2/4/
 - 引擎 JS 缺陷面覆盖所有匹配站点 → 作用域复核+急停+复刻页回归+版本化（§5.5/§7/§9）。
 - 快照时间差 → 原子 check-and-act 根除（§5.2）；快照仅决策/trace。
 - DSL 退化 → 步骤表六节点封顶 + hooks 一等公民（§5.3）。
-- 排查心智 → 错误五分类 + trace.locatorVia + fallback≤3（§5.2/§5.4）。
+- 排查心智 → 全量错误分类（8 类）+ trace.locatorVia + fallback≤3（§5.2/§5.4）。
 - **服务端计时/风控不变**：架构只解决复用/移植/可维护/可测试（N1/N2）。
 - 跨域 iframe、Shadow DOM 为已知能力边界，显式报错而非静默失败（S3 再扩）。

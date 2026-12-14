@@ -32,6 +32,7 @@ mod site_list_editor;
 mod favicon;
 #[path = "../src/scripts_panel.rs"] mod scripts_panel;
 #[path = "../src/localstore.rs"] mod localstore;
+#[path = "../src/automation_bridge.rs"] mod automation_bridge;
 #[path = "../src/shell.rs"]
 mod shell;
 #[path = "../src/stats.rs"]

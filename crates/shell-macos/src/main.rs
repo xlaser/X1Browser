@@ -5,6 +5,8 @@
 #[cfg(target_os = "macos")]
 mod adblock;
 #[cfg(target_os = "macos")]
+mod automation_bridge;
+#[cfg(target_os = "macos")]
 mod bookmark_bar;
 #[cfg(target_os = "macos")]
 mod bookmarks_panel;

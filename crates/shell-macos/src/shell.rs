@@ -261,7 +261,7 @@ pub fn refresh_all_user_scripts() {
         for t in tabs {
             if let Some(w) = t.webview() {
                 let url = t.url.borrow().clone();
-                sh.apply_user_scripts(&w, &url);
+                sh.rebuild_page_injections(&w, &url);
             }
         }
     }
@@ -1512,12 +1512,24 @@ impl Shell {
     /// configuration() 返回的是副本，但 userContentController 是同一个对象，
     /// 在这里增删脚本对该 webview 的后续导航生效。
     /// forMainFrameOnly=false：学习视频常嵌在 iframe 里，子框架也要注入。
-    pub fn apply_user_scripts(&self, webview: &WKWebView, url: &str) {
+    /// 统一重建页面注入（导航前调用）：用户脚本 + localStorage 恢复 + 自动化清单 + 临时注入。
+    /// 一次 removeAll 后整体装配，避免多来源互相清除。
+    pub fn rebuild_page_injections(&self, webview: &WKWebView, url: &str) {
+        unsafe {
+            webview.configuration().userContentController().removeAllUserScripts();
+        }
+        self.add_user_scripts(webview, url);
+        self.apply_localstorage_restore(webview, url);
+        crate::automation_bridge::add_manifest_scripts(webview, url);
+        crate::automation_bridge::add_adhoc(webview);
+    }
+
+    /// 装配用户脚本（不清除；清除由 rebuild_page_injections 统一做）
+    fn add_user_scripts(&self, webview: &WKWebView, url: &str) {
         let scripts = scripts_store().matching(url);
         let mtm = MainThreadMarker::new().unwrap();
         unsafe {
             let controller = webview.configuration().userContentController();
-            controller.removeAllUserScripts();
             for s in scripts {
                 let time = match s.run_at {
                     lite_core::scripts::RunAt::Start => WKUserScriptInjectionTime::AtDocumentStart,

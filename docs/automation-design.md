@@ -187,6 +187,7 @@ LB.flow = {
   stop()          // 急停：置标志，当前拍结束后不再调度
 }
 LB.trace(entry)   // {tMs, step, action, locatorVia, durMs, error?, note?} → postMessage 回 native
+LB._debug()       // 当前 runner 状态快照（stack/retry/wait/now/video），自检与 S2 trace UI 用
 ```
 
 **错误分类（定死，trace 与重试决策共用）**
@@ -243,7 +244,7 @@ return {
     { do: "loop", every: "tickMs", body: [
       { do: "branch", if: { present: "question" }, then: [
         { do: "hook", call: "answerFor", args: [{ snapshotText: "qtitle" }], into: "ans" },
-        { do: "act", target: { css: "input[name=subject]", valueFrom: "ans" }, action: "check" },
+        { do: "act", target: { css: "input[name=subject][value=\"{ans}\"]", frame: ["#course_frame"] }, action: "check" },
         { do: "act", target: "submit", action: "click" },
       ]},
       { do: "branch", if: { present: "layerOk" }, then: [

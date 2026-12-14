@@ -10,6 +10,7 @@
 - **用户脚本（自动化）**：新增「脚本」抽屉（工具栏 {} 按钮 / 查看菜单）——按域名通配匹配注入自定义 JS，支持文档加载前/后两种时机，iframe 同样注入；内置「防失焦暂停 / 视频自动播放 / 自动点继续·下一节」三个挂机模板。脚本明文存于配置目录 scripts/（每脚本一个 .js，Tampermonkey 式元数据头），可用外部编辑器修改，重开抽屉即加载；保存/启停后所有窗口即时重建注入。
 - 编辑收藏对话框：标题行在上、网址行在下。
 - 修复：页面脚本 `window.close()` 无效（如学习平台播放页右上角 ✕ 关不掉页面）——接上 WKWebView 的 `webViewDidClose` 回调，脚本开出的标签可自关，最后一个标签时按既有关窗语义处理。
+- **页面自动化引擎（S1，设计 docs/automation-design.md）**：页内可移植 JS 引擎（clock/locator/ops/flow/trace 分层）+ mac 桥接（WKWebView 实现 AutomationBridge trait）+ 明文清单（`automation/<id>.js`，@match/@enabled/@version）。原子 check-and-act、条件等待、重试预算、once/cooldown/限速/急停、SPA 路由重置、错误 8 分类与 trace 环缓。shawcoder 挂机迁移为首份清单（automation/1.js），旧脚本置停用留作对照；现有用户脚本保留为逃生舱。
 - **localStorage 持久化 + 三档持久化策略**：内存模式下 localStorage 加密快照落盘（`localstorage.enc`），重启后按 origin 自动恢复（修复学习平台等依赖 localStorage 的站点重开报「授权码过期」）。设置「缓存与下载」新增「Cookie 持久化保存」「localStorage 持久化保存」两个开关（默认开），只作用于常规域名；**白名单域名一律持久化（不受开关与清理影响）、黑名单域名一律不落盘（不受开关影响）**。清理 Cookie 与缓存时同步清 localStorage 快照与已开标签的活数据（白名单保留）。磁盘模式下黑名单/关开关的域在启动、退出、设置保存时按数据类型清除。
 
 ## 0.8.0（2026-12-14，发布截止提交 `ac0646c` / tag `v0.8.0`）

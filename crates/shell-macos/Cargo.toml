@@ -23,7 +23,7 @@ objc2-foundation = { version = "0.3", features = [
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSApplication", "NSEvent", "NSResponder", "NSView", "NSWindow",
-    "NSButton", "NSTextField", "NSTextFieldCell", "NSTokenField", "NSTokenFieldCell", "NSText", "NSControl", "NSGraphicsContext", "NSColor",
+    "NSButton", "NSTextField", "NSTextFieldCell", "NSTokenField", "NSTokenFieldCell", "NSText", "NSTextView", "NSTextContainer", "NSControl", "NSGraphicsContext", "NSColor",
     "NSFont", "NSCursor", "NSMenu", "NSMenuItem", "NSRunningApplication",
     "NSBezierPath", "NSStringDrawing", "NSAttributedString",
     "NSSavePanel", "NSOpenPanel", "NSAlert", "NSPopUpButton", "NSGraphics", "NSPanel",

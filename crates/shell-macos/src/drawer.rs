@@ -521,6 +521,7 @@ pub enum Drawer {
     History,
     Settings,
     Stats,
+    Scripts,
 }
 
 /// 滚动区里内容的可视尺寸。列表要按它排版，而不是按滚动视图的外框：

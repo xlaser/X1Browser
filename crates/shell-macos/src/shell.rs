@@ -22,7 +22,9 @@ use objc2_app_kit::{
 use objc2_foundation::{
     NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest,
 };
-use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
+use objc2_web_kit::{
+    WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
+};
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 use std::cell::Cell as StdCell;
@@ -130,6 +132,10 @@ pub struct Shell {
     pub history_drawer: Retained<crate::drawer::DrawerShell>,
     /// 历史按钮（工具栏）
     pub history_btn: Retained<NSButton>,
+    /// 脚本抽屉（用户脚本列表 + 编辑器）
+    pub scripts_drawer: Retained<crate::drawer::DrawerShell>,
+    /// 脚本按钮（工具栏）
+    pub scripts_btn: Retained<NSButton>,
     /// 抽屉左边缘的宽度拖拽手柄/边线
     pub drawer_resize: Retained<crate::drawer::DrawerResizeHandle>,
     /// 状态按钮（内存占用面板）
@@ -174,6 +180,8 @@ thread_local! {
     static MEMORY_STORE: RefCell<Option<Retained<WKWebsiteDataStore>>> = const { RefCell::new(None) };
     /// 收藏全进程一份：任一窗口增删，其它窗口的收藏栏刷新即可见
     static GLOBAL_BOOKMARKS: RefCell<Option<Rc<Bookmarks>>> = const { RefCell::new(None) };
+    /// 用户脚本全进程一份：任一窗口编辑，所有窗口的注入都跟着变
+    static GLOBAL_SCRIPTS: RefCell<Option<Rc<lite_core::scripts::Scripts>>> = const { RefCell::new(None) };
     /// 全局鼠标监听只装一次，按事件所属窗口分发
     static BM_MONITOR: RefCell<Option<Retained<objc2::runtime::AnyObject>>> = const { RefCell::new(None) };
     static COOKIES_LOADED: Cell<bool> = const { Cell::new(false) };
@@ -182,6 +190,29 @@ thread_local! {
 /// 全部窗口（后台窗口的轮询/回调用）
 pub fn all_shells() -> Vec<Rc<Shell>> {
     WINDOWS.with(|w| w.borrow().clone())
+}
+
+/// 进程级共享的用户脚本库（多窗口同一份脚本）
+pub fn scripts_store() -> Rc<lite_core::scripts::Scripts> {
+    GLOBAL_SCRIPTS.with(|b| {
+        b.borrow_mut()
+            .get_or_insert_with(lite_core::scripts::Scripts::new)
+            .clone()
+    })
+}
+
+/// 脚本保存/启用/停用/删除后：所有窗口所有标签重建注入（下一次导航生效；
+/// 已打开的页面刷新一下立即生效）
+pub fn refresh_all_user_scripts() {
+    for sh in all_shells() {
+        let tabs: Vec<Rc<Tab>> = sh.tabs.borrow().iter().cloned().collect();
+        for t in tabs {
+            if let Some(w) = t.webview() {
+                let url = t.url.borrow().clone();
+                sh.apply_user_scripts(&w, &url);
+            }
+        }
+    }
 }
 
 /// 活动窗口的 Shell；没有活动记录时取最近一个
@@ -359,6 +390,7 @@ define_class! {
                         &sh.download as &NSView,
                         &sh.stats_btn as &NSView,
                         &sh.history_btn as &NSView,
+                        &sh.scripts_btn as &NSView,
                         &sh.gear as &NSView,
                     ] {
                         let bp = btn.convertPoint_fromView(p, None);
@@ -373,6 +405,7 @@ define_class! {
                         &sh.history_drawer as &NSView,
                         &sh.settings_drawer as &NSView,
                         &sh.stats_drawer as &NSView,
+                        &sh.scripts_drawer as &NSView,
                     ] {
                         if d.isHidden() {
                             continue;
@@ -393,6 +426,7 @@ define_class! {
                         sh.history_drawer.setHidden(true);
                         sh.settings_drawer.setHidden(true);
                         sh.stats_drawer.setHidden(true);
+                        sh.scripts_drawer.setHidden(true);
                         sh.apply_layout();
                     });
                 }
@@ -835,7 +869,7 @@ impl Shell {
             unsafe { WKWebsiteDataStore::defaultDataStore(mtm) }
         };
 
-        let (window, tabbar, content, entry, back, fwd, reload, star, gear, download, stats_btn, drawer, settings_drawer, stats_drawer, bookmarks_drawer, history_drawer, history_btn, drawer_resize, bm_container, bmbar, status) = unsafe {
+        let (window, tabbar, content, entry, back, fwd, reload, star, gear, download, stats_btn, drawer, settings_drawer, stats_drawer, bookmarks_drawer, history_drawer, history_btn, scripts_drawer, scripts_btn, drawer_resize, bm_container, bmbar, status) = unsafe {
             // 子类不自动继承父类的构造方法，按 Objective-C 的写法直接调同一个构造器
             let window: Retained<LiteWindow> = msg_send![
                 super(LiteWindow::alloc(mtm).set_ivars(())),
@@ -895,7 +929,7 @@ impl Shell {
             reload.setFrame(NSRect::new(NSPoint::new(80.0, ty), NSSize::new(32.0, 28.0)));
 
             let entry = AddressField::new(mtm).into_super();
-            entry.setFrame(NSRect::new(NSPoint::new(120.0, ty), NSSize::new(w - 316.0, 28.0)));
+            entry.setFrame(NSRect::new(NSPoint::new(120.0, ty), NSSize::new(w - 352.0, 28.0)));
             entry.setEditable(true);
             entry.setSelectable(true);
             entry.setPlaceholderString(Some(&NSString::from_str("输入网址或搜索词，回车打开")));
@@ -923,6 +957,11 @@ impl Shell {
             history_btn.setFrame(NSRect::new(NSPoint::new(w - 188.0, ty), NSSize::new(32.0, 28.0)));
             history_btn.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
 
+            // 脚本按钮（用户脚本抽屉）：历史左边
+            let scripts_btn = icon_btn("curlybraces", sel!(liteShowScripts:), mtm);
+            scripts_btn.setFrame(NSRect::new(NSPoint::new(w - 224.0, ty), NSSize::new(32.0, 28.0)));
+            scripts_btn.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
+
             root.addSubview(&back);
             root.addSubview(&fwd);
             root.addSubview(&reload);
@@ -931,6 +970,7 @@ impl Shell {
             root.addSubview(&download);
             root.addSubview(&stats_btn);
             root.addSubview(&history_btn);
+            root.addSubview(&scripts_btn);
             root.addSubview(&gear);
 
             let bmbar = FlippedView::new(mtm);
@@ -996,6 +1036,14 @@ impl Shell {
             history_drawer.setHidden(true);
             root.addSubview(&history_drawer);
 
+            let scripts_drawer = crate::drawer::DrawerShell::new(mtm, "脚本");
+            scripts_drawer.setFrame(NSRect::new(
+                NSPoint::new(w - crate::drawer::DRAWER_W, cy),
+                NSSize::new(crate::drawer::DRAWER_W, h - cy),
+            ));
+            scripts_drawer.setHidden(true);
+            root.addSubview(&scripts_drawer);
+
             let drawer_resize = crate::drawer::DrawerResizeHandle::new(mtm);
             root.addSubview(&drawer_resize);
 
@@ -1011,7 +1059,7 @@ impl Shell {
             );
             root.addSubview(&status);
 
-            (window, tabbar, content, entry, back, fwd, reload, star, gear, download, stats_btn, drawer, settings_drawer, stats_drawer, bookmarks_drawer, history_drawer, history_btn, drawer_resize, bm_container, bmbar, status)
+            (window, tabbar, content, entry, back, fwd, reload, star, gear, download, stats_btn, drawer, settings_drawer, stats_drawer, bookmarks_drawer, history_drawer, history_btn, scripts_drawer, scripts_btn, drawer_resize, bm_container, bmbar, status)
         };
 
         let history = if prefs.history_enabled {
@@ -1039,6 +1087,8 @@ impl Shell {
             bookmarks_drawer,
             history_drawer,
             history_btn,
+            scripts_drawer,
+            scripts_btn,
             drawer_resize,
             bm_container: bm_container.into_super(),
             bmbar,
@@ -1179,6 +1229,7 @@ impl Shell {
             self.gear.setTarget(Some(target));
             self.stats_btn.setTarget(Some(target));
             self.history_btn.setTarget(Some(target));
+            self.scripts_btn.setTarget(Some(target));
             // 关主窗口 = 退出应用（处理在 mac.rs 的 liteWindowWillClose:）
             let window: &objc2::runtime::AnyObject =
                 &*(Retained::as_ptr(&self.window) as *const objc2::runtime::AnyObject);
@@ -1380,6 +1431,32 @@ impl Shell {
         unsafe { webview.setCustomUserAgent(ua.as_deref()) };
     }
 
+    /// 按目标 URL 重建用户脚本注入（主框架导航前调用）。
+    /// configuration() 返回的是副本，但 userContentController 是同一个对象，
+    /// 在这里增删脚本对该 webview 的后续导航生效。
+    /// forMainFrameOnly=false：学习视频常嵌在 iframe 里，子框架也要注入。
+    pub fn apply_user_scripts(&self, webview: &WKWebView, url: &str) {
+        let scripts = scripts_store().matching(url);
+        let mtm = MainThreadMarker::new().unwrap();
+        unsafe {
+            let controller = webview.configuration().userContentController();
+            controller.removeAllUserScripts();
+            for s in scripts {
+                let time = match s.run_at {
+                    lite_core::scripts::RunAt::Start => WKUserScriptInjectionTime::AtDocumentStart,
+                    lite_core::scripts::RunAt::End => WKUserScriptInjectionTime::AtDocumentEnd,
+                };
+                let us = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                    WKUserScript::alloc(mtm),
+                    &NSString::from_str(&s.code),
+                    time,
+                    false,
+                );
+                controller.addUserScript(&us);
+            }
+        }
+    }
+
     /// 给所有已开标签换上当前标识（设置保存后调用；对后续请求生效，不重载页面）
     pub fn apply_user_agent_all(&self) {
         for t in self.tabs.borrow().iter() {
@@ -1448,6 +1525,7 @@ impl Shell {
             (&self.history_drawer, crate::drawer::Drawer::History),
             (&self.settings_drawer, crate::drawer::Drawer::Settings),
             (&self.stats_drawer, crate::drawer::Drawer::Stats),
+            (&self.scripts_drawer, crate::drawer::Drawer::Scripts),
         ] {
             let w = self.drawer_width(kind).min(b.size.width);
             view.setFrame(NSRect::new(
@@ -1491,6 +1569,8 @@ impl Shell {
             Some(crate::drawer::Drawer::Settings)
         } else if !self.stats_drawer.isHidden() {
             Some(crate::drawer::Drawer::Stats)
+        } else if !self.scripts_drawer.isHidden() {
+            Some(crate::drawer::Drawer::Scripts)
         } else {
             None
         }
@@ -1505,6 +1585,7 @@ impl Shell {
             crate::drawer::Drawer::History => p.drawer_history_w,
             crate::drawer::Drawer::Settings => p.drawer_settings_w,
             crate::drawer::Drawer::Stats => p.drawer_stats_w,
+            crate::drawer::Drawer::Scripts => p.drawer_scripts_w,
         }) as f64
     }
 
@@ -1537,6 +1618,8 @@ impl Shell {
         match kind {
             // 设置表单按 440 排版，窄了会裁控件
             crate::drawer::Drawer::Settings => 440.0,
+            // 脚本编辑区（名称/规则/代码）窄了没法写
+            crate::drawer::Drawer::Scripts => 380.0,
             _ => 320.0,
         }
     }
@@ -1556,6 +1639,7 @@ impl Shell {
                 crate::drawer::Drawer::History => p.drawer_history_w = width,
                 crate::drawer::Drawer::Settings => p.drawer_settings_w = width,
                 crate::drawer::Drawer::Stats => p.drawer_stats_w = width,
+                crate::drawer::Drawer::Scripts => p.drawer_scripts_w = width,
             }
         }
         self.apply_layout();
@@ -1564,6 +1648,7 @@ impl Shell {
             crate::drawer::Drawer::Bookmarks => crate::bookmarks_panel::relayout_width_for(self.id),
             crate::drawer::Drawer::History => crate::history_panel::relayout_width_for(self.id),
             crate::drawer::Drawer::Stats => crate::stats::update_layout(),
+            crate::drawer::Drawer::Scripts => crate::scripts_panel::relayout_width_for(self.id),
             // 设置页由 SettingsRoot 的布局回调 + autoresizing 适配宽度
             crate::drawer::Drawer::Settings => {}
         }
@@ -1580,6 +1665,7 @@ impl Shell {
             || !self.history_drawer.isHidden()
             || !self.settings_drawer.isHidden()
             || !self.stats_drawer.isHidden()
+            || !self.scripts_drawer.isHidden()
     }
 
     /// 显示某个抽屉（隐藏其它两个），并重新布局
@@ -1593,6 +1679,7 @@ impl Shell {
             Drawer::History => &self.history_drawer,
             Drawer::Settings => &self.settings_drawer,
             Drawer::Stats => &self.stats_drawer,
+            Drawer::Scripts => &self.scripts_drawer,
         };
         if drawer.has_content() {
             return;
@@ -1603,6 +1690,7 @@ impl Shell {
             Drawer::History => crate::history_panel::build_content_for(mtm, self.id),
             Drawer::Settings => crate::settings::build_content_for(mtm, self.id),
             Drawer::Stats => crate::stats::build_content_for(mtm, self.id),
+            Drawer::Scripts => crate::scripts_panel::build_content_for(mtm, self.id),
         };
         drawer.set_content(&view);
     }
@@ -1614,6 +1702,7 @@ impl Shell {
         self.history_drawer.setHidden(true);
         self.settings_drawer.setHidden(true);
         self.stats_drawer.setHidden(true);
+        self.scripts_drawer.setHidden(true);
         match which {
             crate::drawer::Drawer::Downloads => {
                 self.download_drawer.setHidden(false);
@@ -1637,6 +1726,10 @@ impl Shell {
                 self.stats_drawer.setHidden(false);
                 crate::stats::refresh_data();
             }
+            crate::drawer::Drawer::Scripts => {
+                self.scripts_drawer.setHidden(false);
+                crate::scripts_panel::refresh_for(self.id);
+            }
         }
         self.apply_layout();
     }
@@ -1648,6 +1741,7 @@ impl Shell {
             crate::drawer::Drawer::History => self.history_drawer.setHidden(true),
             crate::drawer::Drawer::Settings => self.settings_drawer.setHidden(true),
             crate::drawer::Drawer::Stats => self.stats_drawer.setHidden(true),
+            crate::drawer::Drawer::Scripts => self.scripts_drawer.setHidden(true),
         }
         self.apply_layout();
     }
@@ -1659,6 +1753,7 @@ impl Shell {
             crate::drawer::Drawer::History => !self.history_drawer.isHidden(),
             crate::drawer::Drawer::Settings => !self.settings_drawer.isHidden(),
             crate::drawer::Drawer::Stats => !self.stats_drawer.isHidden(),
+            crate::drawer::Drawer::Scripts => !self.scripts_drawer.isHidden(),
         };
         if visible {
             self.hide_drawer(which);
@@ -3010,14 +3105,15 @@ impl Shell {
             f.setDrawsBackground(false);
             accessory.addSubview(&f);
         };
-        mk_label("标题", 68.0);
-        mk_label("网址", 30.0);
+        // 容器是翻转坐标（y 向下）：小 y 在上。标题行在上、网址行在下
+        mk_label("标题", 30.0);
+        mk_label("网址", 68.0);
         let title_field = NSTextField::new(mtm);
-        title_field.setFrame(NSRect::new(NSPoint::new(44.0, 64.0), NSSize::new(300.0, 24.0)));
+        title_field.setFrame(NSRect::new(NSPoint::new(44.0, 26.0), NSSize::new(300.0, 24.0)));
         title_field.setStringValue(&NSString::from_str(&b.title));
         accessory.addSubview(&title_field);
         let url_field = NSTextField::new(mtm);
-        url_field.setFrame(NSRect::new(NSPoint::new(44.0, 26.0), NSSize::new(300.0, 24.0)));
+        url_field.setFrame(NSRect::new(NSPoint::new(44.0, 64.0), NSSize::new(300.0, 24.0)));
         url_field.setStringValue(&NSString::from_str(&b.url));
         accessory.addSubview(&url_field);
         alert.setAccessoryView(Some(&accessory));

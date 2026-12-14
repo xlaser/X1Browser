@@ -21,6 +21,7 @@
 #[path = "../src/site_list_editor.rs"] mod site_list_editor;
 #[path = "../src/favicon.rs"]
 mod favicon;
+#[path = "../src/scripts_panel.rs"] mod scripts_panel;
 #[path = "../src/shell.rs"] mod shell;
 #[path = "../src/stats.rs"] mod stats;
 #[path = "../src/tabbar.rs"] mod tabbar;

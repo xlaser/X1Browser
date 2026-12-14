@@ -13,6 +13,7 @@ pub mod history;
 pub mod icons;
 pub mod paths;
 pub mod prefs;
+pub mod scripts;
 pub mod secure;
 pub mod session;
 pub mod site_list;

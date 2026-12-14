@@ -189,6 +189,11 @@ define_class! {
             with_shell(|sh| sh.toggle_drawer(crate::drawer::Drawer::Stats));
         }
 
+        #[unsafe(method(liteShowScripts:))]
+        unsafe fn lite_show_scripts(&self, _sender: Option<&AnyObject>) {
+            with_shell(|sh| sh.toggle_drawer(crate::drawer::Drawer::Scripts));
+        }
+
         #[unsafe(method(liteAdblockUpdate:))]
         unsafe fn lite_adblock_update(&self, _sender: Option<&AnyObject>) {
             crate::settings::update_adblock();
@@ -409,6 +414,8 @@ pub fn build_main_menu() {
         view_menu.addItem(&NSMenuItem::separatorItem(mtm));
         mk(&view_menu, ns_string!("全屏"), sel!(liteFullScreen:), &fn_key(0xF70E));
         mk(&view_menu, ns_string!("刷新页面"), sel!(liteReload:), &fn_key(0xF704));
+        view_menu.addItem(&NSMenuItem::separatorItem(mtm));
+        mk(&view_menu, ns_string!("用户脚本"), sel!(liteShowScripts:), ns_string!(""));
         view_item.setSubmenu(Some(&view_menu));
         main_menu.addItem(&view_item);
 

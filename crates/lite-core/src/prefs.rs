@@ -59,6 +59,7 @@ pub struct Prefs {
     pub drawer_history_w: i32,
     pub drawer_settings_w: i32,
     pub drawer_stats_w: i32,
+    pub drawer_scripts_w: i32,
 }
 
 impl Default for Prefs {
@@ -92,6 +93,8 @@ impl Default for Prefs {
             drawer_history_w: 440,
             drawer_settings_w: 440,
             drawer_stats_w: 440,
+            // 脚本抽屉带代码编辑区，默认宽一点
+            drawer_scripts_w: 480,
         }
     }
 }
@@ -216,6 +219,11 @@ impl Prefs {
                             if (280..=5000).contains(&n) { p.drawer_stats_w = n; }
                         }
                     }
+                    "drawer_scripts_w" => {
+                        if let Ok(n) = v.trim().parse::<i32>() {
+                            if (280..=5000).contains(&n) { p.drawer_scripts_w = n; }
+                        }
+                    }
                     "ua_custom_major" => {
                         if let Ok(n) = v.trim().parse::<u32>() {
                             // 版本号至少为 1；上限只防手滑多敲几位
@@ -237,7 +245,7 @@ impl Prefs {
 
     pub fn save(&self) {
         let plain = format!(
-            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\npersist_cookies={}\nhistory_enabled={}\nnew_tab_links={}\nua_system_sites={}\nclear_whitelist={}\nblacklist={}\nblacklist_keep_cookies={}\nbookmark_bar_auto_hide={}\ndrawer_downloads_w={}\ndrawer_bookmarks_w={}\ndrawer_history_w={}\ndrawer_settings_w={}\ndrawer_stats_w={}\n",
+            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\npersist_cookies={}\nhistory_enabled={}\nnew_tab_links={}\nua_system_sites={}\nclear_whitelist={}\nblacklist={}\nblacklist_keep_cookies={}\nbookmark_bar_auto_hide={}\ndrawer_downloads_w={}\ndrawer_bookmarks_w={}\ndrawer_history_w={}\ndrawer_settings_w={}\ndrawer_stats_w={}\ndrawer_scripts_w={}\n",
             self.auto_switch_new_tab, self.search_engine, self.homepage,
             self.tab_min_width, self.tab_max_width, self.cache_backend, self.cache_quota_mb,
             self.ask_download_path, self.download_dir, self.ua_preset, self.ua_custom_major,
@@ -245,7 +253,7 @@ impl Prefs {
             self.bookmark_bar_visible, self.persist_cookies, self.history_enabled,
             self.new_tab_links, self.ua_system_sites, self.clear_whitelist, self.blacklist, self.blacklist_keep_cookies, self.bookmark_bar_auto_hide,
             self.drawer_downloads_w, self.drawer_bookmarks_w, self.drawer_history_w,
-            self.drawer_settings_w, self.drawer_stats_w
+            self.drawer_settings_w, self.drawer_stats_w, self.drawer_scripts_w
         );
         let enc = format!("LSET1:{}", crate::crypto::encrypt_ini(&plain));
         let _ = std::fs::write(Prefs::path(), enc);

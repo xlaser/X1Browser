@@ -5,6 +5,7 @@
 //! `paths::test_support` 串行并在结束时恢复原值，直接 `cargo test` 即可，无需额外参数。
 
 pub mod adblock;
+pub mod automation;
 pub mod bookmarks;
 pub mod cache;
 pub mod crypto;

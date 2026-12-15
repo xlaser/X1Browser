@@ -16,6 +16,7 @@ use lite_core::prefs::Prefs;
 use lite_core::ua::{self, Installed, Preset};
 use lite_core::url::{normalize_input, start_page_html, START_URL};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -61,9 +62,11 @@ pub enum Action {
     RulesChanged,
     /// 弹出窗口的页面引擎建好了，交给浏览器（webview.rs 投递）
     OpenPopup,
+    /// 退出浏览器（Ctrl+Q，对应 macOS 的 Cmd+Q）
+    Quit,
 }
 
-const ACTIONS: [Action; 22] = [
+const ACTIONS: [Action; 23] = [
     Action::NewTab,
     Action::CloseCurrent,
     Action::CloseTab,
@@ -86,6 +89,7 @@ const ACTIONS: [Action; 22] = [
     Action::ShowStartPage,
     Action::RulesChanged,
     Action::OpenPopup,
+    Action::Quit,
 ];
 
 /// 标签页：一个 WebView2 + 显示状态
@@ -93,6 +97,8 @@ pub struct Tab {
     /// 稳定 ID：回调靠它找回标签（下标会因拖拽、关闭而变）
     pub id: u64,
     pub webview: RefCell<Option<WebView>>,
+    /// 控制器正在异步创建；环境重复就绪时不能再给同一标签接一个
+    pub attaching: Cell<bool>,
     pub title: RefCell<String>,
     /// 地址栏里显示的地址（内置起始页显示成 about:start）
     pub url: RefCell<String>,
@@ -153,6 +159,8 @@ pub struct Shell {
 
 thread_local! {
     static SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+    /// 同一 UI 线程里的全部窗口；标签回调按 ID 在这张表里找回所属窗口
+    static SHELLS: RefCell<HashMap<isize, Rc<Shell>>> = RefCell::new(HashMap::new());
     static NEXT_TAB_ID: Cell<u64> = const { Cell::new(1) };
     /// 最近一次主框架导航结束时的结果（自检用来看下载那次导航报的是什么）
     static LAST_NAVIGATION: Cell<(bool, i32)> = const { Cell::new((true, 0)) };
@@ -162,6 +170,31 @@ thread_local! {
 pub fn with_shell<R>(f: impl FnOnce(&Shell) -> R) -> Option<R> {
     let sh = SHELL.with_borrow(|slot| slot.clone())?;
     Some(f(&sh))
+}
+
+/// 主窗口 / 浮层收到消息时切到所属窗口的 Shell。没有注册过的句柄只是暂时没有壳
+pub fn activate_window(hwnd: HWND) {
+    let next = SHELLS.with_borrow(|shells| shells.get(&(hwnd.0 as isize)).cloned());
+    SHELL.with_borrow_mut(|slot| *slot = next);
+}
+
+/// 所有窗口的 Shell（多窗口撕离 / 环境就绪时一起接上）
+pub fn all_shells() -> Vec<Rc<Shell>> {
+    SHELLS.with_borrow(|shells| shells.values().cloned().collect())
+}
+
+/// WebView 回调只带标签 ID：先找回所属窗口，再执行回调，避免一个窗口的导航写到另一个窗口
+pub fn with_tab_shell<R>(id: u64, f: impl FnOnce(&Shell) -> R) -> Option<R> {
+    let sh = SHELLS.with_borrow(|shells| {
+        shells.values().find(|sh| sh.tabs.borrow().iter().any(|tab| tab.id == id)).cloned()
+    })?;
+    let previous = window::window();
+    window::set_context(sh.hwnd);
+    let result = f(&sh);
+    // 源窗口的界面按这次事件刷新，再把当前上下文还给用户正在看的窗口
+    window::chrome_changed();
+    window::set_context(previous);
+    Some(result)
 }
 
 pub fn post(action: Action) {
@@ -203,7 +236,8 @@ pub fn create(hwnd: HWND, address: HWND) {
         drawer_pinned: Cell::new(false),
         status: RefCell::new(None),
     });
-    SHELL.with_borrow_mut(|slot| *slot = Some(sh));
+    SHELLS.with_borrow_mut(|shells| shells.insert(hwnd.0 as isize, sh.clone()));
+    activate_window(hwnd);
     // 上次下好的广告过滤规则：状态读出来（设置里那一行要有条数和时间）
     crate::adblock::init();
 }
@@ -217,15 +251,23 @@ pub fn start(initial: Option<String>) {
 
 /// 窗口要没了：把该留的 Cookie 写进加密备份，再把页面都关掉、放掉引擎
 pub fn shutdown() {
-    // 趁页面引擎还在（最多等 1 秒）
+    // Cookie 收尾会跑消息循环，先固定销毁对象，不能让嵌套消息把 teardown 切到别的窗口
+    let Some(sh) = SHELL.with_borrow(|slot| slot.clone()) else { return };
+    let hwnd = sh.hwnd;
     crate::cookies::flush_blocking();
-    let tabs = with_shell(|sh| std::mem::take(&mut *sh.tabs.borrow_mut())).unwrap_or_default();
+    let tabs = std::mem::take(&mut *sh.tabs.borrow_mut());
     for tab in tabs {
         drop(tab.webview.borrow_mut().take());
     }
     webview::drain_close_queue();
-    webview::shutdown();
-    SHELL.with_borrow_mut(|slot| *slot = None);
+    SHELLS.with_borrow_mut(|shells| shells.remove(&(hwnd.0 as isize)));
+    // 最后一个窗口关掉才释放共享的页面引擎；还有窗口时只是这个 Shell 没了
+    if SHELLS.with_borrow(|shells| shells.is_empty()) {
+        webview::shutdown();
+        SHELL.with_borrow_mut(|slot| *slot = None);
+    } else if let Some(next) = all_shells().first() {
+        window::set_context(next.hwnd);
+    }
 }
 
 // ---- WebView2 环境与标签的接驳 ----
@@ -237,19 +279,25 @@ fn on_environment_ready(ok: bool) {
         window::content_changed();
         return;
     }
-    // 环境建好之前开的标签都在排队，现在一起接上
-    with_shell(|sh| {
+    // 环境建好之前开的标签都在排队，现在一起接上（每个窗口各自的一份）
+    let previous = window::window();
+    for sh in all_shells() {
+        window::set_context(sh.hwnd);
         let tabs: Vec<Rc<Tab>> = sh.tabs.borrow().clone();
         for tab in tabs {
             sh.attach(&tab);
         }
-    });
+    }
+    window::set_context(previous);
 }
 
 /// 标签的 WebView2 建好了
 fn on_webview_attached(id: u64, made: Option<WebView>) {
     let Some(wv) = made else {
-        with_shell(|sh| {
+        with_tab_shell(id, |sh| {
+            if let Some(tab) = sh.tab_by_id(id) {
+                tab.attaching.set(false);
+            }
             let none = sh.tabs.borrow().iter().all(|t| t.webview.borrow().is_none());
             if none {
                 sh.engine_failed.set(true);
@@ -258,12 +306,17 @@ fn on_webview_attached(id: u64, made: Option<WebView>) {
         window::content_changed();
         return;
     };
-    with_shell(|sh| {
+    with_tab_shell(id, |sh| {
         let Some(tab) = sh.tab_by_id(id) else {
-            // 排队期间用户把这个标签关了
             webview::close_later(wv);
             return;
         };
+        tab.attaching.set(false);
+        // 迟到的重复结果不能顶掉正在显示的页面
+        if tab.webview.borrow().is_some() {
+            webview::close_later(wv);
+            return;
+        }
         sh.adopt(&tab, wv);
         let queued = tab.queued_url.borrow_mut().take();
         sh.layout_webviews();
@@ -291,6 +344,7 @@ impl Tab {
             can_go_forward: Cell::new(false),
             fullscreen: Cell::new(false),
             suspended: Cell::new(false),
+            attaching: Cell::new(false),
             last_active: Cell::new(Instant::now()),
             queued_url: RefCell::new(Some(url)),
             pending_url: RefCell::new(None),
@@ -365,9 +419,10 @@ impl Shell {
             self.switch_tab(idx);
         }
         self.attach(&tab);
-        // 新标签是空白的起始页：下一步多半是输地址，焦点放地址栏（和 Chrome 一致）
+        // 新标签是空白的起始页：下一步多半是输地址，焦点放地址栏并全选（和 Chrome 一致）。
+        // 启动后地址栏可能一直都有焦点：这时没有 WM_SETFOCUS，全选要由这里保证
         if make_current {
-            window::focus_address();
+            window::focus_address_all();
         }
         window::chrome_changed();
     }
@@ -375,7 +430,10 @@ impl Shell {
     /// 给标签建 WebView2（异步，建好后 on_webview_attached 补上排队的那次加载）。
     /// 环境还没建好就先不建：on_environment_ready 会把所有没页面的标签一起接上
     fn attach(&self, tab: &Tab) {
-        if webview::environment().is_none() {
+        if webview::environment().is_none()
+            || tab.webview.borrow().is_some()
+            || tab.attaching.replace(true)
+        {
             return;
         }
         let (id, parent, private) = (tab.id, self.hwnd, self.in_private());
@@ -459,7 +517,8 @@ impl Shell {
     /// 标签的地址写进地址栏（只有当前标签的才写）
     fn sync_address(&self, tab: &Tab) {
         if self.is_current(tab) {
-            window::replace_address(&shown_url(&tab.url.borrow()));
+            // 后台导航只在用户没改地址时写回；用户正在输入的那段由提交 / 切换标签结束
+            window::set_address(&shown_url(&tab.url.borrow()));
         }
     }
 
@@ -483,6 +542,8 @@ impl Shell {
         }
         self.current.set(idx);
         tab.last_active.set(Instant::now());
+        // 切换标签结束上一段地址编辑，地址栏换成新标签的地址
+        crate::address::end_edit();
         self.sync_address(&tab);
         self.sync_title(&tab);
         window::ensure_tab_visible(idx);
@@ -677,7 +738,8 @@ impl Shell {
             Action::Back => self.with_current_webview(WebView::go_back),
             Action::Forward => self.with_current_webview(WebView::go_forward),
             Action::Stop => self.with_current_webview(WebView::stop),
-            Action::FocusAddress => window::focus_address(),
+            // Ctrl+L：地址栏已经有焦点时也整段选中，接着敲的是替换
+            Action::FocusAddress => window::focus_address_all(),
             Action::ToggleBookmark => self.toggle_bookmark(),
             Action::ToggleFullscreen => window::toggle_fullscreen(),
             Action::Zoom => self.zoom_by(arg as f64 / 10.0),
@@ -690,6 +752,7 @@ impl Shell {
             Action::ShowStartPage => self.show_start_page(arg as u64),
             Action::RulesChanged => self.adblock_changed(),
             Action::OpenPopup => webview::open_popups(),
+            Action::Quit => window::quit(),
         }
     }
 
@@ -722,6 +785,8 @@ impl Shell {
 
 /// 地址栏回车
 pub fn submit_address() {
+    // 回车提交就是结束这次编辑：随后导航提交 / 重定向都要能把真实地址写回来
+    crate::address::end_edit();
     let text = with_shell(|sh| crate::win::window_text(sh.address)).unwrap_or_default();
     with_shell(|sh| sh.navigate(&text));
 }
@@ -738,6 +803,7 @@ pub fn address_blur() {
 }
 
 fn restore_address() {
+    crate::address::end_edit();
     with_shell(|sh| {
         if let Some(tab) = sh.current_tab() {
             window::replace_address(&shown_url(&tab.url.borrow()));
@@ -797,14 +863,19 @@ impl Shell {
     }
 }
 
-/// 本机装了的浏览器主版本（注册表里记的版本号），进程内读一次
+/// 本机装了的浏览器主版本（注册表里记的版本号）。导航用缓存，设置界面打开时用 installed_browsers_now 重读
 pub fn installed_browsers() -> Installed {
     static CACHED: OnceLock<Installed> = OnceLock::new();
-    *CACHED.get_or_init(|| Installed {
+    *CACHED.get_or_init(installed_browsers_now)
+}
+
+/// 此刻注册表里实际记的版本：设置界面每次打开都重算标题，进程运行期间升级了浏览器也不会拿到旧标题
+pub fn installed_browsers_now() -> Installed {
+    Installed {
         chrome: reg_major(HKEY_CURRENT_USER, r"Software\Google\Chrome\BLBeacon"),
         edge: reg_major(HKEY_CURRENT_USER, r"Software\Microsoft\Edge\BLBeacon"),
         firefox: reg_major(HKEY_LOCAL_MACHINE, r"Software\Mozilla\Mozilla Firefox"),
-    })
+    }
 }
 
 /// 注册表里一个字符串值开头的版本号："158.0.8127.38" → 158。
@@ -832,7 +903,7 @@ fn reg_major(root: HKEY, subkey: &str) -> Option<u32> {
 
 /// 主框架开始导航
 pub fn on_navigation_starting(tab_id: u64, uri: &str, _cancel: &mut bool) {
-    with_shell(|sh| {
+    with_tab_shell(tab_id, |sh| {
         let Some(tab) = sh.tab_by_id(tab_id) else { return };
         tab.loading.set(true);
         // 内置起始页是画在 about:blank 上的，不算一次导航
@@ -863,7 +934,7 @@ pub fn cookie_response_received() {
 
 /// 页面提交到了新地址（点链接、重定向、后退前进）：地址栏立刻显示真实地址
 pub fn on_source_changed(tab_id: u64) {
-    with_shell(|sh| {
+    with_tab_shell(tab_id, |sh| {
         let Some(tab) = sh.tab_by_id(tab_id) else { return };
         let wv = tab.webview.borrow();
         let Some(wv) = wv.as_ref() else { return };
@@ -896,7 +967,7 @@ pub fn on_source_changed(tab_id: u64) {
 }
 
 pub fn on_history_changed(tab_id: u64) {
-    with_shell(|sh| {
+    with_tab_shell(tab_id, |sh| {
         let Some(tab) = sh.tab_by_id(tab_id) else { return };
         let wv = tab.webview.borrow();
         if let Some(wv) = wv.as_ref() {
@@ -908,7 +979,7 @@ pub fn on_history_changed(tab_id: u64) {
 }
 
 pub fn on_title_changed(tab_id: u64) {
-    with_shell(|sh| {
+    with_tab_shell(tab_id, |sh| {
         let Some(tab) = sh.tab_by_id(tab_id) else { return };
         let title = {
             let wv = tab.webview.borrow();
@@ -927,7 +998,7 @@ pub fn on_navigation_completed(tab_id: u64, is_success: bool, error_status: i32)
     // COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
     const OPERATION_CANCELED: i32 = 14;
     LAST_NAVIGATION.with(|last| last.set((is_success, error_status)));
-    with_shell(|sh| {
+    with_tab_shell(tab_id, |sh| {
         let Some(tab) = sh.tab_by_id(tab_id) else { return };
         tab.loading.set(false);
         *tab.pending_url.borrow_mut() = None;
@@ -978,6 +1049,7 @@ fn load_error_text(status: i32) -> &'static str {
 /// 新窗口请求（target=_blank、window.open）：先同步留出一个标签。页面引擎由 webview.rs 建，
 /// 建好、接好线再交给浏览器去导航，最后由 finish_new_tab 接进这个标签
 pub fn reserve_new_tab(uri: &str, _is_user_initiated: bool) -> Option<(u64, bool)> {
+    // 新窗口请求发生在哪个窗口，当前上下文就是哪个窗口（由窗口过程先设置）
     with_shell(|sh| {
         let private = sh.in_private();
         let tab = Rc::new(Tab::new(uri.to_string()));
@@ -997,7 +1069,7 @@ pub fn reserve_new_tab(uri: &str, _is_user_initiated: bool) -> Option<(u64, bool
 pub fn prepare_new_webview(new_id: Option<u64>, uri: &str, wv: &WebView) {
     wv.sync_adblock();
     let Some(id) = new_id else { return };
-    with_shell(|sh| {
+    with_tab_shell(id, |sh| {
         let Some(tab) = sh.tab_by_id(id) else { return };
         let ua = sh.user_agent_for(uri);
         wv.set_user_agent(ua.as_deref());
@@ -1009,10 +1081,10 @@ pub fn prepare_new_webview(new_id: Option<u64>, uri: &str, wv: &WebView) {
 pub fn finish_new_tab(new_id: Option<u64>, made: Option<WebView>) {
     let Some(id) = new_id else { return };
     let Some(wv) = made else {
-        with_shell(|sh| sh.close_tab_by_id(id));
+        with_tab_shell(id, |sh| sh.close_tab_by_id(id));
         return;
     };
-    with_shell(|sh| {
+    with_tab_shell(id, |sh| {
         let Some(tab) = sh.tab_by_id(id) else {
             webview::close_later(wv);
             return;
@@ -1034,7 +1106,7 @@ pub fn finish_new_tab(new_id: Option<u64>, made: Option<WebView>) {
 
 /// 网页进出全屏（Fullscreen API）：当前标签的话，界面收起来让页面占满窗口
 pub fn on_fullscreen_changed(tab_id: u64, contains: bool) {
-    with_shell(|sh| {
+    with_tab_shell(tab_id, |sh| {
         let Some(tab) = sh.tab_by_id(tab_id) else { return };
         tab.fullscreen.set(contains);
         if sh.is_current(&tab) {
@@ -1051,10 +1123,11 @@ pub fn on_process_failed(tab_id: u64, kind: i32) {
         return;
     }
     // 页面渲染进程退出后 WebView2 不会自己重载：当前标签刷新一次
-    let current = with_shell(|sh| sh.tab_by_id(tab_id).is_some_and(|t| sh.is_current(&t))).unwrap_or(false);
-    if current {
-        post(Action::Reload);
-    }
+    with_tab_shell(tab_id, |sh| {
+        if sh.tab_by_id(tab_id).is_some_and(|t| sh.is_current(&t)) {
+            post(Action::Reload);
+        }
+    });
 }
 
 /// 页面有焦点时的组合键（Ctrl+T/W/L、F5、F11 这些由壳处理，不交给网页）。
@@ -1062,56 +1135,54 @@ pub fn on_process_failed(tab_id: u64, kind: i32) {
 pub fn on_accelerator(tab_id: u64, kind: i32, vk: u32, handled: &mut bool) {
     const KEY_DOWN: i32 = 0;
     const SYSTEM_KEY_DOWN: i32 = 2;
-    // 只管当前标签的按键
-    let current = with_shell(|sh| sh.tab_by_id(tab_id).is_some_and(|t| sh.is_current(&t))).unwrap_or(false);
-    if !current {
-        return;
-    }
-    if let Some((action, arg)) = window::shortcut(vk as i32) {
-        if kind == KEY_DOWN || kind == SYSTEM_KEY_DOWN {
-            post_arg(action, arg);
+    with_tab_shell(tab_id, |sh| {
+        // 只管这个窗口当前标签的按键
+        if !sh.tab_by_id(tab_id).is_some_and(|t| sh.is_current(&t)) {
+            return;
         }
-        *handled = true;
-    }
+        if let Some((action, arg)) = window::shortcut(vk as i32) {
+            if kind == KEY_DOWN || kind == SYSTEM_KEY_DOWN {
+                post_arg(action, arg);
+            }
+            *handled = true;
+        }
+    });
 }
 
 /// 在页面里按 Tab 走到头 / 倒退到头：焦点交回地址栏
-pub fn on_move_focus_requested(_tab_id: u64, _next: bool) {
-    window::focus_address();
+pub fn on_move_focus_requested(tab_id: u64, _next: bool) {
+    with_tab_shell(tab_id, |_| window::focus_address());
 }
 
 /// 网页要求关掉自己所在的窗口：页面调用 window.close()，或者一个还没提交过页面的窗口第一次导航就变成了下载。
 /// 和浏览器的规矩一样，只有网页自己弹出来的标签才听它的——用户自己建的标签，网页没权关
 /// （那种标签下载完把起始页放回去就行，见 [`Shell::on_download_navigation`]）。关标签要投递出去做，不在回调里关
 pub fn on_window_close_requested(tab_id: u64) {
-    let by_page = with_shell(|sh| sh.tab_by_id(tab_id).is_some_and(|t| t.opened_by_page.get())).unwrap_or(false);
-    if by_page {
-        post_arg(Action::CloseTab, tab_id as i64);
-    }
+    with_tab_shell(tab_id, |sh| {
+        if sh.tab_by_id(tab_id).is_some_and(|t| t.opened_by_page.get()) {
+            post_arg(Action::CloseTab, tab_id as i64);
+        }
+    });
 }
 
 /// WebView2 要发一个请求：广告过滤拦不拦（过滤器开着才会被问到）。
 /// 所在的页面取主框架正在去的那个地址——页面的资源在导航结束前就开始发了；主文档自己那次请求
 /// 页面就是它自己（导航开始时记下的正是它），第一方、域名限定都按它算
 pub fn on_resource_requested(tab_id: u64, uri: &str, context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> bool {
-    let kind = crate::adblock::Kind::from_context(context);
-    let page = with_shell(|sh| {
+    with_tab_shell(tab_id, |sh| {
+        let kind = crate::adblock::Kind::from_context(context);
         let tab = sh.tab_by_id(tab_id)?;
         let current = tab.url.borrow().starts_with("http").then(|| tab.url.borrow().clone());
-        let pending = tab.pending_url.borrow().clone();
-        pending.or(current)
+        let page = tab.pending_url.borrow().clone().or(current);
+        let blocked = crate::adblock::should_block(uri, page.as_deref(), kind);
+        // 主文档被 $document 规则拦下：随后的「导航失败」不报成加载错误，报一句是规则拦的
+        if blocked && kind == crate::adblock::Kind::Document && page.as_deref() == Some(uri) {
+            tab.blocked_page.set(true);
+        }
+        Some(blocked)
     })
-    .flatten();
-    let blocked = crate::adblock::should_block(uri, page.as_deref(), kind);
-    // 主文档被 $document 规则拦下：随后的「导航失败」不报成加载错误，报一句是规则拦的
-    if blocked && kind == crate::adblock::Kind::Document && page.as_deref() == Some(uri) {
-        with_shell(|sh| {
-            if let Some(tab) = sh.tab_by_id(tab_id) {
-                tab.blocked_page.set(true);
-            }
-        });
-    }
-    blocked
+    .flatten()
+    .unwrap_or(false)
 }
 
 // ---- 轮询 / 历史记录 ----
@@ -1133,27 +1204,28 @@ pub fn poll() {
 /// WebView2 要开始一个下载（webview.rs 的 DownloadStarting 回调，带着发起它的标签）。
 /// 它自带的下载界面不要：进度和按钮都画在壳的抽屉里
 pub fn on_download_starting(tab_id: u64, args: &ICoreWebView2DownloadStartingEventArgs) -> windows::core::Result<()> {
-    // 先接下来说明自带的界面不弹；之后处理不下去（问不出下载对象之类）就取消这次下载，
-    // 不能让它按系统的默认做法悄悄下到「下载」文件夹里
-    unsafe { args.SetHandled(true)? };
-    let mut raw = PWSTR::null();
-    let uri = unsafe { args.DownloadOperation()?.Uri(&mut raw) }
-        .map(|_| webview2_com::take_pwstr(raw))
-        .unwrap_or_default();
-    // 这次下载要是这个标签的主框架导航变来的，那次导航不会再报「结束」（WebView2 就是这样）：标签的状态由这边收
-    let navigated =
-        with_shell(|sh| sh.tab_by_id(tab_id).filter(|tab| tab.navigating_to(&uri)).is_some_and(|tab| sh.on_download_navigation(&tab)))
-            == Some(true);
-    if navigated {
-        window::chrome_changed();
-    }
-    if let Err(e) = crate::downloads::on_starting(args) {
-        unsafe {
-            let _ = args.SetCancel(true);
+    with_tab_shell(tab_id, |sh| {
+        // 先接下来说明自带的界面不弹；之后处理不下去（问不出下载对象之类）就取消这次下载，
+        // 不能让它按系统的默认做法悄悄下到「下载」文件夹里
+        unsafe { args.SetHandled(true)? };
+        let mut raw = PWSTR::null();
+        let uri = unsafe { args.DownloadOperation()?.Uri(&mut raw) }
+            .map(|_| webview2_com::take_pwstr(raw))
+            .unwrap_or_default();
+        // 这次下载要是这个标签的主框架导航变来的，那次导航不会再报「结束」（WebView2 就是这样）：标签的状态由这边收
+        let navigated = sh.tab_by_id(tab_id).filter(|tab| tab.navigating_to(&uri)).is_some_and(|tab| sh.on_download_navigation(&tab));
+        if navigated {
+            window::chrome_changed();
         }
-        return Err(e);
-    }
-    Ok(())
+        let result = crate::downloads::on_starting(args);
+        if result.is_err() {
+            unsafe {
+                let _ = args.SetCancel(true);
+            }
+        }
+        result
+    })
+    .unwrap_or(Ok(()))
 }
 
 impl Shell {
@@ -1291,12 +1363,10 @@ impl Shell {
         self.set_status("↻ 标签已从休眠中恢复");
     }
 
-    /// 记进历史（加密存 SQLite）。内部页不记；地址和标题都没变的那条不重复写
+    /// 记进历史（加密存 SQLite）。开关、内部页、历史黑名单由 lite-core 统一判定；
+    /// 地址和标题都没变的那条不重复写
     fn record(&self, url: &str, title: &str) {
-        if !self.prefs.borrow().history_enabled {
-            return;
-        }
-        if url.is_empty() || url == START_URL || url.starts_with("data:") || url.starts_with("about:") {
+        if !self.prefs.borrow().should_record_history(url) {
             return;
         }
         {
@@ -1587,6 +1657,8 @@ pub fn notify_moved() {
 impl Shell {
     /// 打开一个外部地址（历史 / 收藏用）：new_tab = false 时在当前标签打开
     pub fn open_url(&self, url: &str, new_tab: bool) {
+        // 从收藏 / 历史打开是明确的新导航：上一段没提交的地址不再挡地址同步
+        crate::address::end_edit();
         if new_tab {
             self.new_tab(url, true);
         } else if let Some(tab) = self.current_tab() {
@@ -1617,6 +1689,82 @@ impl Shell {
             self.with_current_webview(|wv| wv.clear_cache());
         }
     }
+}
+
+/// 从 chevron 的隐藏标签菜单选中：按 macOS 的规则移到最左并切过去，保证它立即可见
+pub fn select_overflow_tab(index: usize) {
+    with_shell(|sh| {
+        sh.move_tab(index, 0);
+        sh.switch_tab(0);
+    });
+}
+
+/// 标签撕离到新窗口：COM 的 WebView 不跨窗口搬，按原地址在新窗口重新加载；标题和图标先带过去
+pub fn tear_off_tab(index: usize) -> bool {
+    tear_off_tab_impl(index, true)
+}
+
+fn tear_off_tab_impl(index: usize, show: bool) -> bool {
+    let Some((source, url, title, icon)) = with_shell(|sh| {
+        let tabs = sh.tabs.borrow();
+        // 单标签拖走只会留下一个空壳；合并到已有窗口是另一动作，不受此限
+        if tabs.len() < 2 {
+            return None;
+        }
+        tabs.get(index).map(|tab| (sh.hwnd, tab.url.borrow().clone(), tab.title.borrow().clone(), tab.favicon.borrow().clone()))
+    }).flatten() else {
+        return false;
+    };
+    if !window::create(Some(if url.is_empty() { START_URL.to_string() } else { url }), show) {
+        return false;
+    }
+    if let Some(tab) = with_shell(|sh| sh.current_tab()).flatten() {
+        *tab.title.borrow_mut() = title;
+        *tab.favicon.borrow_mut() = icon;
+    }
+    window::set_context(source);
+    with_shell(|sh| sh.close_tab(index));
+    true
+}
+
+/// 把一个标签合并到已经存在的另一个窗口：目标窗口按原地址新建并加载，源窗口关闭这个标签
+pub fn merge_tab_into(index: usize, target: HWND) -> bool {
+    if target.is_invalid() {
+        return false;
+    }
+    let Some((source, url, title, icon)) = with_shell(|sh| {
+        sh.tabs.borrow().get(index).map(|tab| (sh.hwnd, tab.url.borrow().clone(), tab.title.borrow().clone(), tab.favicon.borrow().clone()))
+    }).flatten() else {
+        return false;
+    };
+    if source == target {
+        with_shell(|sh| sh.move_tab(index, 0));
+        return true;
+    }
+    // 拖动期间目标窗可能已关闭；没有目标 Shell 时绝不能关掉源标签
+    if !all_shells().iter().any(|sh| sh.hwnd == target) {
+        return false;
+    }
+    window::set_context(target);
+    let created = with_shell(|sh| {
+        if sh.hwnd != target {
+            return false;
+        }
+        let before = sh.tabs.borrow().len();
+        sh.new_tab(&url, true);
+        sh.tabs.borrow().len() == before + 1
+    }).unwrap_or(false);
+    if !created {
+        window::set_context(source);
+        return false;
+    }
+    if let Some(tab) = with_shell(|sh| sh.current_tab()).flatten() {
+        *tab.title.borrow_mut() = title;
+        *tab.favicon.borrow_mut() = icon;
+    }
+    window::set_context(source);
+    with_shell(|sh| sh.close_tab(index));
+    true
 }
 
 /// 打开一个外部地址（历史 / 收藏用）：new_tab = false 时在当前标签打开
@@ -1895,6 +2043,19 @@ pub mod testing {
     /// 历史库里的条数
     pub fn history_count() -> usize {
         with_shell(|sh| sh.history.borrow().as_ref().map_or(0, |h| h.count())).unwrap_or(0)
+    }
+
+    /// 多窗口自检：不上屏地撕离 / 合并（生产入口 tear_off_tab / merge_tab_into 的同一实现）
+    pub fn tear_off_tab(index: usize) -> bool {
+        tear_off_tab_impl(index, false)
+    }
+
+    pub fn merge_tab_into(index: usize, target: HWND) -> bool {
+        crate::shell::merge_tab_into(index, target)
+    }
+
+    pub fn window_count() -> usize {
+        all_shells().len()
     }
 
     /// 最近一次主框架导航结束时的结果：(成功没有, WebView2 的错误码)

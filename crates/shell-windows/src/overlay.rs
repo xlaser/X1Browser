@@ -12,6 +12,7 @@ use crate::gfx::{self, Canvas, Font};
 use crate::shell;
 use crate::win::{self, Scale};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -20,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
     GetWindowRgn, HDC, HGDIOBJ, PAINTSTRUCT, PtInRegion, RGN_OR, ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VIRTUAL_KEY,
+    GetFocus, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -60,6 +61,20 @@ struct Mouse {
     tracking: bool,
 }
 
+struct OverlayState {
+    window: HWND,
+    parent: HWND,
+    mouse: Mouse,
+    shown: Option<Drawer>,
+    guide: HWND,
+}
+
+impl OverlayState {
+    fn new(parent: HWND) -> Self {
+        OverlayState { window: HWND::default(), parent, mouse: Mouse::default(), shown: None, guide: HWND::default() }
+    }
+}
+
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static PARENT: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
@@ -68,6 +83,47 @@ thread_local! {
     static SHOWN: Cell<Option<Drawer>> = const { Cell::new(None) };
     /// 拖宽时的示意线窗口（见 [`guide_to`]）
     static GUIDE: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static STATES: RefCell<HashMap<isize, OverlayState>> = RefCell::new(HashMap::new());
+    static CURRENT: Cell<isize> = const { Cell::new(0) };
+}
+
+/// 浮层消息先切到父窗口对应的状态：每个窗口有自己的抽屉、悬停和拖宽状态
+pub(crate) fn set_context(id: isize) {
+    let previous = CURRENT.with(|slot| slot.replace(id));
+    if previous == id {
+        return;
+    }
+    STATES.with_borrow_mut(|states| {
+        if previous != 0 {
+            let old = OverlayState {
+                window: WINDOW.with(Cell::get),
+                parent: PARENT.with(Cell::get),
+                mouse: MOUSE.with_borrow_mut(|mouse| std::mem::take(mouse)),
+                shown: SHOWN.with(Cell::get),
+                guide: GUIDE.with(Cell::get),
+            };
+            states.insert(previous, old);
+        }
+        let next = states.remove(&id).unwrap_or_else(|| OverlayState::new(HWND(id as *mut c_void)));
+        WINDOW.with(|slot| slot.set(next.window));
+        PARENT.with(|slot| slot.set(next.parent));
+        MOUSE.with_borrow_mut(|mouse| *mouse = next.mouse);
+        SHOWN.with(|slot| slot.set(next.shown));
+        GUIDE.with(|slot| slot.set(next.guide));
+    });
+}
+
+/// 新建浮层后把句柄记进这张表；以后切回来恢复
+fn save_context() {
+    let id = CURRENT.with(Cell::get);
+    let state = OverlayState {
+        window: WINDOW.with(Cell::get),
+        parent: PARENT.with(Cell::get),
+        mouse: MOUSE.with_borrow_mut(|mouse| std::mem::take(mouse)),
+        shown: SHOWN.with(Cell::get),
+        guide: GUIDE.with(Cell::get),
+    };
+    STATES.with_borrow_mut(|states| states.insert(id, state));
 }
 
 /// 此刻浮层上有哪些东西、各在哪儿（逻辑像素）
@@ -124,6 +180,7 @@ fn to_rect(s: Scale, r: Rect) -> RECT {
 
 /// 建浮层窗口（主窗口的客户区上盖一个一样大的子窗口），建好后是藏着的
 pub fn create(parent: HWND) -> HWND {
+    set_context(parent.0 as isize);
     let class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(proc),
@@ -158,6 +215,8 @@ pub fn create(parent: HWND) -> HWND {
             }
         }
         guide_create(parent);
+        crate::tooltip::attach(hwnd);
+        save_context();
         hwnd
     }
 }
@@ -168,7 +227,11 @@ pub fn shutdown() {
         kind.panel().close();
     }
     guide_hide();
+    crate::tooltip::detach(WINDOW.with(Cell::get));
+    STATES.with_borrow_mut(|states| states.remove(&CURRENT.with(Cell::get)));
+    CURRENT.with(|slot| slot.set(0));
     WINDOW.with(|w| w.set(HWND::default()));
+    PARENT.with(|p| p.set(HWND::default()));
 }
 
 /// Z 序上紧挨着浮层上面的那个兄弟窗口；浮层已经在最上面时是 None
@@ -237,6 +300,16 @@ pub fn update() {
         }
         if let Some(new) = shown {
             new.panel().open();
+        }
+        // 抽屉打开时让浮层拿到键盘焦点：设置里的 Enter = 保存、Esc = 取消在浮层处理。
+        // 焦点已经落在面板自己的输入控件上时不抢；关闭后焦点不能留在已经藏起来的浮层上
+        if shown.is_some() {
+            let focused = unsafe { GetFocus() };
+            if !owns(focused) {
+                win::set_focus(hwnd);
+            }
+        } else if old.is_some() && owns(unsafe { GetFocus() }) {
+            crate::window::focus_page();
         }
     }
     let (w, h) = win::client_size(parent);
@@ -435,6 +508,10 @@ fn draw_status(c: &Canvas, s: Scale, r: Rect, text: &str) {
 // ---- 窗口过程 ----
 
 extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::window::set_context(PARENT.with(Cell::get));
+    if msg == WM_NOTIFY && crate::tooltip::notify(hwnd, lp) {
+        return win::OK;
+    }
     match msg {
         // 整块画进内存位图再贴上去，背景不用系统擦
         WM_ERASEBKGND => return LRESULT(1),

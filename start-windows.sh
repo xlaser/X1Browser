@@ -9,7 +9,7 @@
 # platform/windows/make-dist.sh；只有“清理”是本脚本自己的逻辑。
 # 没有“发布”这一项：Windows 版没有签名流程，构建出来的目录就是分发物。
 #
-# 版本号和 macOS 版读同一处：产品版本号的单一来源是 crates/shell-macos/Cargo.toml。
+# 版本号和 macOS 版读同一处：产品版本号的单一来源是工作区根 Cargo.toml 的 workspace.package。
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # cargo 装在 ~/.cargo/bin；从资源管理器或其他程序启动时可能不在 PATH 里。
@@ -42,7 +42,7 @@ EOF
 }
 
 app_version() {
-  sed -nE 's/^version *= *"([^"]+)"/\1/p' "${DIR}/crates/shell-macos/Cargo.toml" | head -n 1
+  sed -nE 's/^version *= *"([^"]+)"/\1/p' "${DIR}/Cargo.toml" | head -n 1
 }
 
 # 标题行：版本号 + 分支与短提交号（不在 git 仓库里时省略后者）

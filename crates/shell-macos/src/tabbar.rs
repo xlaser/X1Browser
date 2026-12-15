@@ -1157,20 +1157,9 @@ struct TabLayout {
     plus_x: f64,
 }
 fn tab_layout(n: usize, total: f64) -> TabLayout {
-    let avail0 = (total - TAB_START - PLUS_W).max(TAB_MIN);
-    if n == 0 {
-        return TabLayout { w: TAB_MAX, visible: 0, overflow: false, chevron_x: TAB_START, plus_x: TAB_START };
-    }
-    if avail0 / n as f64 >= TAB_MIN {
-        let w = (avail0 / n as f64).clamp(TAB_MIN, TAB_MAX);
-        let end = TAB_START + n as f64 * w;
-        return TabLayout { w, visible: n, overflow: false, chevron_x: end, plus_x: end };
-    }
-    let avail1 = (avail0 - CHEVRON_W).max(TAB_MIN);
-    let visible = ((avail1 / TAB_MIN) as usize).max(1).min(n);
-    let w = (avail1 / visible as f64).clamp(TAB_MIN, TAB_MAX);
-    let chevron_x = TAB_START + visible as f64 * w;
-    TabLayout { w, visible, overflow: true, chevron_x, plus_x: chevron_x + CHEVRON_W }
+    // 与 Windows 共用同一份布局算法（lite-core），避免两端的溢出策略再分叉
+    let lay = lite_core::tab_layout::plan(n, total - TAB_START - PLUS_W, lite_core::tab_layout::CHROME);
+    TabLayout { w: lay.width, visible: lay.visible, overflow: lay.overflow, chevron_x: lay.chevron_x, plus_x: lay.plus_x }
 }
 fn tab_width(n: usize, total: f64) -> f64 {
     tab_layout(n, total).w

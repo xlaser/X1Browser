@@ -24,8 +24,10 @@ pub fn data_dir() -> std::path::PathBuf {
 }
 
 /// 进程级准备。设置、历史、页面引擎的数据都指到临时目录：自检不碰用户真实的那一份。
-/// 收藏栏的自动展开会去看真的鼠标位置：自检里把它定在窗口外面，谁也别受影响
+/// 收藏栏的自动展开会去看真的鼠标位置：自检里把它定在窗口外面，谁也别受影响。
+/// 自检窗口不上屏，也不能抢用户的前台（见 keep_foreground_where_it_was）
 pub fn init() {
+    keep_foreground_where_it_was();
     let dir = data_dir();
     let _ = std::fs::create_dir_all(&dir);
     std::env::set_var("APPDATA", &dir);
@@ -33,7 +35,34 @@ pub fn init() {
     // 配置是空的：别让「第一次启动拿随包带的规则起头」把四份订阅拷进来（要试这条路的自检自己打开）
     shell_windows::adblock::testing::bundled(false);
     shell_windows::init().expect("初始化失败");
+    window::testing::isolate_instance();
     shell_windows::bookmark_bar::testing::mouse(-1000.0, -1000.0);
+}
+
+/// 自检不上屏，却不该抢用户的前台。从终端跑自检时系统允许这个进程激活自己：页面引擎建好、取焦点的
+/// 时候，那个看不见的窗口真会变成前台窗口，用户手里正用的程序就丢了键盘（2026-12-15 看到）。
+/// 看门狗线程盯着前台窗口：一旦落到本进程头上，就还给自检启动前的那个
+fn keep_foreground_where_it_was() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow};
+    // 句柄按整数带进线程（HWND 本身不能跨线程）
+    let before = unsafe { GetForegroundWindow() }.0 as isize;
+    let mine = std::process::id();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let now = unsafe { GetForegroundWindow() };
+        if now.is_invalid() || now.0 as isize == before {
+            continue;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(now, Some(&mut pid));
+            // 这一刻本进程就是前台进程，系统允许它把前台让出去
+            if pid == mine {
+                let _ = SetForegroundWindow(HWND(before as *mut std::ffi::c_void));
+            }
+        }
+    });
 }
 
 /// 断言：失败只记一笔，接着往下跑，最后一起报

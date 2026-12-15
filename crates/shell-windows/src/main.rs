@@ -27,6 +27,9 @@ fn report(message: &str) {
 
 #[cfg(target_os = "windows")]
 fn launch() -> Result<(), String> {
+    if shell_windows::window::activate_existing() {
+        return Ok(());
+    }
     shell_windows::init()?;
     // 命令行第一个参数是要打开的地址（没有就开内置起始页）
     let initial = std::env::args().nth(1);

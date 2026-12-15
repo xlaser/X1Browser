@@ -46,7 +46,11 @@ pub mod stats;
 #[cfg(target_os = "windows")]
 pub mod tabbar;
 #[cfg(target_os = "windows")]
+pub mod tear_preview;
+#[cfg(target_os = "windows")]
 pub mod toolbar;
+#[cfg(target_os = "windows")]
+pub mod tooltip;
 #[cfg(target_os = "windows")]
 pub mod webview;
 #[cfg(target_os = "windows")]

@@ -282,6 +282,8 @@ impl Default for DashboardState {
     }
 }
 
+// 这些状态变更也直接给各个自检用；产品路径和测试路径共用，不额外包一层测试专用状态
+#[allow(dead_code)]
 impl DashboardState {
     pub fn set_trend_range(&mut self, range: TrendRange) {
         self.trend_range = range;

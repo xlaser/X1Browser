@@ -103,6 +103,22 @@ impl Default for Prefs {
 }
 
 impl Prefs {
+    /// 历史黑名单的规则列表（`*.example.com` 含子域）。两个壳共用同一份解析
+    pub fn blacklist_rules(&self) -> Vec<String> {
+        crate::whitelist::parse(&self.blacklist)
+    }
+
+    /// 这个地址该不该记进历史：开关、内部页、黑名单三处规则都收在这里，
+    /// macOS / Windows 的记录路径只调这一个判定，避免一端漏掉黑名单
+    pub fn should_record_history(&self, url: &str) -> bool {
+        self.history_enabled
+            && !url.is_empty()
+            && url != crate::url::START_URL
+            && !url.starts_with("data:")
+            && !url.starts_with("about:")
+            && !crate::whitelist::url_allowed(url, &self.blacklist_rules())
+    }
+
     fn path() -> std::path::PathBuf {
         crate::paths::config_dir().join("settings.ini")
     }
@@ -325,6 +341,24 @@ mod tests {
         assert_eq!(q.drawer_history_w, 610);
         assert_eq!(q.drawer_settings_w, 440);
         assert_eq!(q.drawer_stats_w, 480);
+    }
+
+    #[test]
+    fn history_recording_honours_the_switch_internal_pages_and_blacklist() {
+        let mut p = Prefs::default();
+        assert!(p.should_record_history("https://example.com/a"));
+        assert!(!p.should_record_history(""));
+        assert!(!p.should_record_history(crate::url::START_URL));
+        assert!(!p.should_record_history("data:text/html,x"));
+        assert!(!p.should_record_history("about:blank"));
+        p.blacklist = "example.com *.test.org".into();
+        assert!(!p.should_record_history("https://example.com/a"));
+        assert!(!p.should_record_history("https://a.test.org/"));
+        assert!(!p.should_record_history("https://test.org/"));
+        assert!(p.should_record_history("https://other.example/"));
+        assert_eq!(p.blacklist_rules(), vec!["example.com", "*.test.org"]);
+        p.history_enabled = false;
+        assert!(!p.should_record_history("https://other.example/"));
     }
 
     #[test]

@@ -18,10 +18,11 @@ mod support;
 
 use shell_windows::drawer::{self, Drawer};
 use shell_windows::history_panel::testing as hist;
-use shell_windows::overlay::testing as ov;
+use shell_windows::overlay::{self, testing as ov};
 use shell_windows::shell;
 use shell_windows::tabbar::TABBAR_H;
 use shell_windows::toolbar::{self, Tool};
+use shell_windows::tooltip;
 use shell_windows::window::testing as ui;
 use std::time::{SystemTime, UNIX_EPOCH};
 use support::check;
@@ -279,6 +280,125 @@ fn main() {
     shell::testing::set_pref(|p| p.clear_whitelist = String::new());
     hist::clear_history();
     check(hist::entries().is_empty() && status().as_deref() == Some("✓ 已清空浏览记录"), "没有白名单：全清");
+
+    // ---- 「全部」档热力条：桶计数、色档、悬停读数 ----
+    for i in 0..12 {
+        shell::testing::add_history(&format!("https://heat.example/{i}"), "热力", n - 100_000 + i * 3600);
+    }
+    hist::set_range(3, 0, 0);
+    let (tiers, buckets) = hist::heat();
+    check(tiers.len() == buckets.len() && buckets.len() >= 8, "热力条按时间段分成至少 8 段");
+    check(buckets.iter().map(|(_, _, count)| *count).sum::<usize>() == 12, "所有热力桶合起来正好是 12 条");
+    hist::hover_heat(Some(1));
+    let tip = hist::heat_tip().unwrap_or_default();
+    check(tip.contains(" ~ ") && tip.ends_with(" 条"), format!("悬停热力段显示起止时间和条数：{tip}"));
+    hist::hover_heat(None);
+
+    // 读数很长：合并开关右边放得下才画进右侧标签；默认宽度放不下，改由指针旁的 tooltip 显示，
+    // 不压到「合并相同网站」上
+    let spot = hist::heat_spot(1);
+    check(spot.is_some(), "热力条上取得到段的位置");
+    let (hx, hy) = spot.unwrap_or_default();
+    ov::move_to(hx, hy);
+    let hovered = hist::heat_tip().is_some();
+    let boxed = tooltip::text(overlay::hwnd());
+    check(hovered && !hist::heat_tip_in_label(), "默认宽度：鼠标落在热力段上，读数不画进右侧标签");
+    check(
+        boxed.as_deref().is_some_and(|text| text.contains(" ~ ") && text.ends_with(" 条")),
+        format!("默认宽度：读数改由 tooltip 显示：{}", boxed.unwrap_or_default()),
+    );
+    // 原地不动再来一条移动消息：同一条消息里收藏栏先清悬停（收起 tooltip），面板再把它同步回来。
+    // 真收一下再显示，系统会补发一条原地不动的移动消息，于是再收再显示——提示就一直闪
+    let hides = tooltip::hides();
+    ov::move_to(hx, hy);
+    ov::move_to(hx, hy);
+    check(
+        tooltip::text(overlay::hwnd()).is_some() && tooltip::hides() == hides,
+        "原地不动的移动消息：tooltip 不收起重显示（否则会一直闪）",
+    );
+    // 自检的窗口不上屏，系统马上补一条「鼠标离开」：悬停和 tooltip 一起收掉（收起排到消息处理完才执行）
+    support::run_for(120);
+    check(
+        hist::heat_tip().is_none() && tooltip::text(overlay::hwnd()).is_none() && tooltip::hides() > hides,
+        "鼠标离开面板：热力段悬停和 tooltip 收掉",
+    );
+    // 拉宽到放得下：读数回到右侧标签，不用 tooltip
+    shell::resize_drawer(Drawer::History, 760.0);
+    support::run_for(120);
+    hist::hover_heat(Some(1));
+    check(
+        hist::heat_tip_in_label() && tooltip::text(overlay::hwnd()).is_none(),
+        "拉宽抽屉：读数画回右侧标签，tooltip 不出现",
+    );
+    // 悬停中把抽屉拉窄：读数改走 tooltip
+    shell::resize_drawer(Drawer::History, 440.0);
+    support::run_for(120);
+    check(
+        !hist::heat_tip_in_label() && tooltip::text(overlay::hwnd()).is_some(),
+        "悬停中把抽屉拉窄：读数改走 tooltip",
+    );
+    hist::hover_heat(None);
+
+    // ---- 合并相同网站：子域归主域，展开只铺当前页 ----
+    hist::clear_history();
+    shell::testing::add_history("https://www.163.com/a", "163 A", n - 100);
+    shell::testing::add_history("https://example.com/x", "example X", n - 200);
+    shell::testing::add_history("https://dy.163.com/b", "163 B", n - 300);
+    shell::testing::add_history("https://news.example.com/y", "example Y", n - 400);
+    shell::testing::add_history("https://other.com/z", "other Z", n - 500);
+    hist::set_range(3, 0, 0);
+    hist::toggle_merge();
+    let kinds = hist::item_kinds();
+    check(
+        kinds == ["site:163.com:2:false", "site:example.com:2:false", "site:other.com:1:false"],
+        format!("合并后按站点分组（{:?}）", kinds),
+    );
+    check(hist::page_info() == (0, 1, 3, 100), "合并模式分页的总数是站点组数");
+    hist::toggle_site("163.com");
+    let kinds = hist::item_kinds();
+    check(
+        hist::site_expanded("163.com")
+            && kinds.contains(&"child:https://www.163.com/a".to_string())
+            && kinds.contains(&"child:https://dy.163.com/b".to_string())
+            && !kinds.contains(&"child:https://example.com/x".to_string()),
+        "展开 163.com：只铺它的两条子记录",
+    );
+    hist::set_page_size(1);
+    check(hist::page_info() == (0, 3, 3, 1), "每组一页：第一页 1 / 3");
+    hist::page_next();
+    check(hist::page_info().0 == 1 && !hist::item_kinds().iter().any(|k| k.starts_with("child:https://www.163.com")), "下一页不再带上一站的子记录");
+    hist::page_next();
+    check(hist::page_info().0 == 2, "翻到最后一组");
+    hist::page_next();
+    check(hist::page_info().0 == 2, "再往后不会越过最后一页");
+    hist::page_prev();
+    check(hist::page_info().0 == 1, "上一页回到第二组");
+    hist::set_page_size(200);
+    check(hist::page_info() == (0, 1, 3, 200), "每页 200：站点组重新合成一页");
+    hist::toggle_merge();
+    check(!hist::merge(), "关掉合并：回到按日期分组的普通列表");
+
+    // ---- 250 条普通记录的分页：100 / 200 / 500 与页码夹取 ----
+    hist::clear_history();
+    hist::set_page_size(100);
+    for i in 0..250 {
+        shell::testing::add_history(&format!("https://page.example/{i}"), "分页", n - 200_000 - i * 60);
+    }
+    hist::set_range(3, 0, 0);
+    check(hist::page_info() == (0, 3, 250, 100), "250 条、每页 100：共 3 页");
+    check(hist::entries().len() == 100, "第一页正好 100 条");
+    hist::page_next();
+    hist::page_next();
+    check(hist::page_info().0 == 2 && hist::entries().len() == 50, "最后一页 50 条");
+    hist::page_next();
+    check(hist::page_info().0 == 2, "最后一页再点下一页不动");
+    hist::page_prev();
+    check(hist::page_info().0 == 1, "上一页回到第二页");
+    hist::set_page_size(200);
+    check(hist::page_info() == (0, 2, 250, 200), "每页 200：共 2 页");
+    hist::set_page_size(500);
+    check(hist::page_info() == (0, 1, 250, 500) && hist::entries().len() == 250, "每页 500：全部回到一页");
+    hist::clear_history();
 
     // ---- 每次打开抽屉回到浏览模式 ----
     hist::toggle_edit();

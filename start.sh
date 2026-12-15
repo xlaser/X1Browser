@@ -33,7 +33,7 @@ EOF
 }
 
 app_version() {
-  sed -nE 's/^version *= *"([^"]+)"/\1/p' "${DIR}/crates/shell-macos/Cargo.toml" | head -n 1
+  sed -nE 's/^version *= *"([^"]+)"/\1/p' "${DIR}/Cargo.toml" | head -n 1
 }
 
 # 标题行：版本号 + 分支与短提交号（不在 git 仓库里时省略后者）

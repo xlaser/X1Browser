@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["crates/lite-core", "crates/shell-macos", "crates/shell-windows"]
+
+# 产品版本号的单一来源：两个壳都用 version.workspace = true 继承
+[workspace.package]
+version = "0.8.1"
 # shell-linux 依赖 vendored cef-rs（已清理），暂不注册；代码保留，恢复时加回
 # vendor/cef-rs 是独立 workspace，排除以防其成员被自动并入本 workspace
 exclude = ["vendor"]

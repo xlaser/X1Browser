@@ -1,0 +1,233 @@
+//! 自绘 tooltip：和系统提示一样的小白框，用现有 GDI+ 画布画，避免依赖 comctl32 的清单。
+//! 一个窗口挂一个提示；悬停目标变化时换文字，离开时隐藏。隐藏的自检窗口不会把提示弹到桌面上。
+
+use crate::gfx::{self, Canvas, Font};
+use crate::win::{self, Scale};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const CLASS_NAME: PCWSTR = w!("X1BrowserTooltip");
+
+/// 提示窗口自己的消息：排队的「收起」轮到了（见 `set_text`）
+const WM_SETTLE: u32 = WM_APP + 2;
+
+thread_local! {
+    static TIPS: RefCell<HashMap<isize, Tip>> = RefCell::new(HashMap::new());
+}
+
+struct Tip {
+    hwnd: HWND,
+    scale: Scale,
+    text: Option<String>,
+    /// 窗口此刻在屏幕上的（文字, 位置和大小）；没显示时为 None
+    on_screen: Option<(String, (i32, i32, i32, i32))>,
+    /// 「收起」已经排进消息队列，还没有轮到
+    hiding: bool,
+}
+
+extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_NCHITTEST => return win::lresult(HTTRANSPARENT),
+        WM_PAINT => {
+            paint(hwnd);
+            return win::OK;
+        }
+        WM_SETTLE => {
+            settle(hwnd);
+            return win::OK;
+        }
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+fn paint(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+    let (w, h) = win::client_size(hwnd);
+    let text = TIPS.with_borrow(|tips| tips.get(&(hwnd_owner(hwnd))).and_then(|tip| tip.text.clone()));
+    let scale = TIPS.with_borrow(|tips| tips.get(&(hwnd_owner(hwnd))).map_or(Scale(1.0), |tip| tip.scale));
+    if let Some(canvas) = Canvas::new(hdc, w, h) {
+        canvas.fill_round(0, 0, w, h, 5, gfx::rgb(0xFF, 0xFF, 0xFF));
+        canvas.stroke_round(0, 0, w, h, 5, gfx::rgb(0xB8, 0xB8, 0xB8));
+        if let Some(text) = text {
+            let font = Font::ui(12.0 * scale.0);
+            for (i, line) in text.lines().enumerate() {
+                canvas.text(line, 8.0 * scale.0, 6.0 * scale.0 + i as f32 * 18.0 * scale.0, font, gfx::rgb(0x20, 0x20, 0x20));
+            }
+        }
+        canvas.bit();
+    }
+    unsafe {
+        let _ = EndPaint(hwnd, &mut ps);
+    }
+}
+
+/// 记录这个提示窗口属于哪个 owner：创建时存的是 owner 的句柄，画图时按它找文字
+fn hwnd_owner(hwnd: HWND) -> isize {
+    TIPS.with_borrow(|tips| tips.iter().find(|(_, tip)| tip.hwnd == hwnd).map(|(owner, _)| *owner).unwrap_or(0))
+}
+
+/// 给一个窗口挂提示。重复调用只建一次；建不出来时只是没有提示，不影响点击
+pub fn attach(owner: HWND) -> bool {
+    if owner.is_invalid() {
+        return false;
+    }
+    TIPS.with_borrow_mut(|tips| {
+        if tips.contains_key(&(owner.0 as isize)) {
+            return true;
+        }
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(proc),
+            hInstance: win::instance(),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+            lpszClassName: CLASS_NAME,
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassExW(&class);
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                CLASS_NAME,
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                Some(owner),
+                None,
+                Some(win::instance()),
+                None,
+            )
+        }
+        .unwrap_or_default();
+        if hwnd.is_invalid() {
+            return false;
+        }
+        tips.insert(owner.0 as isize, Tip { hwnd, scale: Scale::for_window(owner), text: None, on_screen: None, hiding: false });
+        true
+    })
+}
+
+/// 换悬停目标的文字。None = 收起来；同一个目标反复移动不会反复重画
+pub fn set_text(owner: HWND, text: Option<String>) {
+    TIPS.with_borrow_mut(|tips| {
+        let Some(tip) = tips.get_mut(&(owner.0 as isize)) else { return };
+        if tip.text == text {
+            return;
+        }
+        tip.text = text.clone();
+        let Some(text) = text else {
+            // 收起排到当前这条消息处理完之后（见 settle）：同一条鼠标消息里收藏栏先说「收掉」、面板
+            // 接着说「显示」（鼠标在抽屉里时每一下都这样）。真收一下再显示，系统会补发一条原地不动的
+            // 移动消息，于是再收再显示——提示就一直闪（2026-12-15 历史抽屉的热力读数）
+            if !tip.hiding {
+                tip.hiding = true;
+                unsafe {
+                    if PostMessageW(Some(tip.hwnd), WM_SETTLE, WPARAM(0), LPARAM(0)).is_err() {
+                        hide_now(tip);
+                    }
+                }
+            }
+            return;
+        };
+        // 自检的窗口不上屏：只记文字，不弹到用户的桌面上
+        if !unsafe { IsWindowVisible(owner).as_bool() } {
+            return;
+        }
+        let scale = tip.scale;
+        let lines: Vec<&str> = text.lines().collect();
+        let font = Font::ui(12.0 * scale.0);
+        let widest = lines.iter().map(|line| gfx::text_width(line, font)).fold(0.0, f32::max);
+        let width = (widest + 16.0 * scale.0).ceil() as i32;
+        let height = (12.0 * scale.0 + lines.len().max(1) as f32 * 18.0 * scale.0).ceil() as i32;
+        let mut at = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut at);
+        }
+        let (x, y) = clamp_to_work(at.x + 16, at.y + 18, width, height);
+        // 刚才那次「收起」还没执行，窗口就已经在屏幕上这个位置、画的就是这段文字：不用动它
+        let shown = tip.on_screen.as_ref().filter(|(_, at)| *at == (x, y, width, height)).map(|(shown, _)| shown.as_str());
+        if shown == Some(text.as_str()) && unsafe { IsWindowVisible(tip.hwnd).as_bool() } {
+            return;
+        }
+        tip.on_screen = Some((text, (x, y, width, height)));
+        unsafe {
+            let _ = SetWindowPos(tip.hwnd, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            win::invalidate(tip.hwnd);
+        }
+    });
+}
+
+/// 排队的「收起」轮到了：这条消息处理期间没有谁又把文字设回来，才真的收起
+fn settle(hwnd: HWND) {
+    TIPS.with_borrow_mut(|tips| {
+        let Some(tip) = tips.values_mut().find(|tip| tip.hwnd == hwnd) else { return };
+        tip.hiding = false;
+        if tip.text.is_none() {
+            hide_now(tip);
+        }
+    });
+}
+
+fn hide_now(tip: &mut Tip) {
+    HIDES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        let _ = ShowWindow(tip.hwnd, SW_HIDE);
+    }
+    tip.on_screen = None;
+}
+
+/// 真正收起提示窗口的次数（自检查用：原地不动的移动消息不该让它增加）
+static HIDES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn hides() -> usize {
+    HIDES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn clamp_to_work(x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
+    let mut info = MONITORINFO::default();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    if unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
+        let work = info.rcWork;
+        return (
+            x.clamp(work.left, (work.right - width).max(work.left)),
+            y.clamp(work.top, (work.bottom - height).max(work.top)),
+        );
+    }
+    (x, y)
+}
+
+/// 这个窗口的提示控件是否已经挂上（自检查用）
+pub fn attached(owner: HWND) -> bool {
+    TIPS.with_borrow(|tips| tips.contains_key(&(owner.0 as isize)))
+}
+
+/// 当前挂着的文字（自检查用；界面上是否弹出由系统决定）
+pub fn text(owner: HWND) -> Option<String> {
+    TIPS.with_borrow(|tips| tips.get(&(owner.0 as isize)).and_then(|tip| tip.text.clone()))
+}
+
+/// 窗口销毁时撤掉登记并销毁提示窗口
+pub fn detach(owner: HWND) {
+    if let Some(tip) = TIPS.with_borrow_mut(|tips| tips.remove(&(owner.0 as isize))) {
+        unsafe {
+            let _ = DestroyWindow(tip.hwnd);
+        }
+    }
+}
+
+/// 兼容旧的 WM_NOTIFY 入口：自绘提示不需要通知，返回 false 让窗口过程继续
+pub fn notify(_owner: HWND, _lp: LPARAM) -> bool {
+    false
+}

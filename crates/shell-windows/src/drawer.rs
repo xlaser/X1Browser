@@ -87,7 +87,7 @@ impl Drawer {
         matches!(self, Drawer::Downloads)
     }
 
-    /// 抽屉里的面板
+    /// 抽屉里的面板。具体面板按当前 [`crate::window::context_id`] 取主窗口对应的实例
     pub fn panel(self) -> &'static dyn Panel {
         match self {
             Drawer::Downloads => crate::download_panel::panel(),
@@ -265,6 +265,26 @@ mod tests {
         // 按钮只到标题栏里自己的高度（10..34）；再往下不算
         assert_eq!(hit(440.0 - 34.0 + 12.0, 33.0), Some(HeaderHit::Close));
         assert_eq!(hit(440.0 - 34.0 + 12.0, 34.0), None);
+    }
+
+    #[test]
+    fn panels_are_distinct_and_stable_for_each_window() {
+        let (a, b) = (0xD12A, 0xD12B);
+        let settings = crate::settings_panel::testing::for_window(a);
+        assert!(std::ptr::eq(settings, crate::settings_panel::testing::for_window(a)));
+        assert!(!std::ptr::eq(settings, crate::settings_panel::testing::for_window(b)));
+        let history = crate::history_panel::testing::for_window(a);
+        assert!(std::ptr::eq(history, crate::history_panel::testing::for_window(a)));
+        assert!(!std::ptr::eq(history, crate::history_panel::testing::for_window(b)));
+        let bookmarks = crate::bookmarks_panel::testing::for_window(a);
+        assert!(std::ptr::eq(bookmarks, crate::bookmarks_panel::testing::for_window(a)));
+        assert!(!std::ptr::eq(bookmarks, crate::bookmarks_panel::testing::for_window(b)));
+        let downloads = crate::download_panel::testing::for_window(a);
+        assert!(std::ptr::eq(downloads, crate::download_panel::testing::for_window(a)));
+        assert!(!std::ptr::eq(downloads, crate::download_panel::testing::for_window(b)));
+        let stats = crate::stats::testing::for_window(a);
+        assert!(std::ptr::eq(stats, crate::stats::testing::for_window(a)));
+        assert!(!std::ptr::eq(stats, crate::stats::testing::for_window(b)));
     }
 
     #[test]

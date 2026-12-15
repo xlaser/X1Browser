@@ -140,6 +140,21 @@ fn main() {
         shell::testing::current().is_some_and(|c| c.url == two && !c.loading)
     });
 
+    // ---- 地址栏编辑保护：用户改过文字时，后台导航不覆盖；明确的新导航仍照常写回 ----
+    let draft = format!("{home}/draft");
+    ui::set_address_text(&draft);
+    ui::address_user_update();
+    shell::testing::execute(&format!("location.href = '{one}'"));
+    support::wait(15_000, "编辑地址时页面跳到第一个页面", || {
+        shell::testing::current().is_some_and(|c| c.url == one && !c.loading)
+    });
+    check(ui::address_text() == draft, "用户正在编辑的地址不被后台导航覆盖");
+    shell::open_url(&two, false);
+    support::wait(15_000, "明确打开第二个页面", || {
+        shell::testing::current().is_some_and(|c| c.url == two && !c.loading)
+    });
+    check(ui::address_text() == two, "明确的新导航结束编辑并写回真实地址");
+
     // ---- 历史 ----
     // 标题晚到的那条由 0.3 秒一次的轮询补写：让轮询跑过。
     // 库用完就关：句柄留到退出会占着文件，自检的临时目录删不掉

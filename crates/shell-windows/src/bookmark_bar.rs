@@ -12,6 +12,7 @@ use crate::tabbar::{self, TABBAR_H};
 use crate::toolbar::TOOLBAR_H;
 use crate::win::{self, Scale};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -143,8 +144,26 @@ impl State {
 
 thread_local! {
     pub(crate) static STATE: RefCell<State> = RefCell::new(State::default());
+    static STATES: RefCell<HashMap<isize, State>> = RefCell::new(HashMap::new());
+    static CURRENT: Cell<isize> = const { Cell::new(0) };
     /// 自检用：把「鼠标此刻在哪」定住。设了之后轮询按这个位置算，不问系统（见 testing::mouse）
     static PINNED_MOUSE: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
+}
+
+/// 切到另一个主窗口的收藏栏状态（高度、动画、悬停、按下都按窗口保存）
+pub(crate) fn set_context(id: isize) {
+    let previous = CURRENT.with(|slot| slot.replace(id));
+    if previous == id {
+        return;
+    }
+    STATE.with_borrow_mut(|current| {
+        STATES.with_borrow_mut(|states| {
+            if previous != 0 {
+                states.insert(previous, std::mem::replace(current, State::default()));
+            }
+            *current = states.remove(&id).unwrap_or_default();
+        });
+    });
 }
 
 fn pref(f: impl FnOnce(&lite_core::prefs::Prefs) -> bool) -> bool {
@@ -278,6 +297,7 @@ pub fn sync() {
 
 /// 收藏增删改、窗口变宽变窄之后：按钮重排，放不下的收进「»」
 pub fn refresh() {
+    crate::tooltip::set_text(crate::overlay::hwnd(), None);
     sync();
     let n = shell::bookmarks().len();
     // 悬停 / 按着的按钮可能已经不在了
@@ -386,11 +406,27 @@ pub fn poll_mouse() {
 
 // ---- 鼠标 ----
 
+/// 悬停提示：按钮是「完整标题 + 完整网址」，「»」是「更多收藏」
+fn tooltip_for(hit: Option<Hit>) -> Option<String> {
+    match hit {
+        Some(Hit::Bookmark(i)) => shell::bookmarks().get(i).map(|b| {
+            if b.title.is_empty() {
+                b.url.clone()
+            } else {
+                format!("{}\n{}", b.title, b.url)
+            }
+        }),
+        Some(Hit::More) => Some("更多收藏".to_string()),
+        None => None,
+    }
+}
+
 /// 鼠标移到栏上的 (x, y)（浮层坐标）。返回悬停变了没有
 pub fn on_move(x: f32, y: f32) -> bool {
     let (width, _) = metrics();
     note_mouse(x, y, width);
     let hit = hit_test(x, y);
+    crate::tooltip::set_text(crate::overlay::hwnd(), tooltip_for(hit));
     STATE.with_borrow_mut(|s| s.set_hover(hit))
 }
 
@@ -419,6 +455,7 @@ pub fn cancel_press() {
 
 /// 鼠标离开了浮层（走到页面上、或者出了窗口）：悬停清掉。返回有没有东西可清
 pub fn clear_hover() -> bool {
+    crate::tooltip::set_text(crate::overlay::hwnd(), None);
     STATE.with_borrow_mut(|s| s.set_hover(None))
 }
 
@@ -476,6 +513,21 @@ fn overflow_pick(id: u32) {
     }
 }
 
+/// 「»」菜单项的位图：有站点图标用站点的，没有就画一个和栏上一样的地球
+fn menu_icon(url: &str) -> Option<windows::Win32::Graphics::Gdi::HBITMAP> {
+    if let Some(icon) = crate::favicon::site_icon(url) {
+        return icon.image().hbitmap();
+    }
+    let screen = unsafe { windows::Win32::Graphics::Gdi::GetDC(None) };
+    let canvas = Canvas::new(screen, 16, 16)?;
+    unsafe {
+        windows::Win32::Graphics::Gdi::ReleaseDC(None, screen);
+    }
+    canvas.clear(gfx::rgb(0xFF, 0xFF, 0xFF));
+    canvas.icon(crate::tabbar::glyph::GLOBE, 8.0, 8.0, 16.0, gfx::rgb(0x80, 0x80, 0x80));
+    canvas.hbitmap()
+}
+
 /// 「»」：弹出放不下的收藏，每项带子菜单（打开 / 在新标签页打开 / 编辑… / 删除）。
 /// 菜单左上角贴着按钮的左下角，往下展开
 fn popup_overflow() {
@@ -485,15 +537,20 @@ fn popup_overflow() {
     let items = shell::bookmarks();
     let nodes: Vec<win::MenuNode> = (lay.visible.len()..items.len())
         .map(|i| {
-            win::MenuNode::menu(
-                shown_title(&items[i].title),
+            let title = if items[i].title.is_empty() { items[i].url.clone() } else { items[i].title.clone() };
+            let node = win::MenuNode::menu(
+                title,
                 vec![
                     win::MenuNode::item("打开", encode(i, 1)),
                     win::MenuNode::item("在新标签页打开", encode(i, 2)),
                     win::MenuNode::item("编辑…", encode(i, 3)),
                     win::MenuNode::item("删除", encode(i, 4)),
                 ],
-            )
+            );
+            match menu_icon(&items[i].url) {
+                Some(icon) => node.with_icon(icon),
+                None => node,
+            }
         })
         .collect();
     if nodes.is_empty() {

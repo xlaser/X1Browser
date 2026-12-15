@@ -11,6 +11,7 @@ use crate::scroll::Scroll;
 use crate::win::Scale;
 use lite_core::download::State;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -245,12 +246,19 @@ pub struct DownloadPanel {
 }
 
 thread_local! {
-    static PANEL: &'static DownloadPanel = Box::leak(Box::new(DownloadPanel::new()));
+    static PANELS: RefCell<HashMap<isize, &'static DownloadPanel>> = RefCell::new(HashMap::new());
 }
 
-/// 下载面板（进程里就这一个，随抽屉开合复用）
+/// 下载面板（每个主窗口一个，实例随进程存在）
 pub fn panel() -> &'static DownloadPanel {
-    PANEL.with(|p| *p)
+    panel_for(crate::window::context_id())
+}
+
+fn panel_for(id: isize) -> &'static DownloadPanel {
+    PANELS.with(|panels| {
+        let mut panels = panels.borrow_mut();
+        *panels.entry(id).or_insert_with(|| Box::leak(Box::new(DownloadPanel::new())))
+    })
 }
 
 /// 记录变了：开着的抽屉重画，滚动收回来
@@ -526,6 +534,11 @@ impl Panel for DownloadPanel {
 #[doc(hidden)]
 pub mod testing {
     use super::*;
+
+    /// 多窗口测试用：直接取指定主窗口的面板，不改变当前上下文
+    pub fn for_window(id: isize) -> &'static DownloadPanel {
+        panel_for(id)
+    }
 
     /// 此刻的记录：(文件名, 第二行文字, 状态, 进度)
     pub fn rows() -> Vec<(String, String, State, Option<f64>)> {

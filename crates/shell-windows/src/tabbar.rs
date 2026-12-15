@@ -3,10 +3,9 @@
 //! 标签外形是"页签"：顶部两角圆、底部直角；激活标签更高、向两侧展开，颜色与工具栏
 //! 相同，和工具栏连成一体；非激活标签矮一截、左右内缩。
 //!
-//! 宽度策略：最大 200，装不下均分收缩；窄到 60 以下不再放标题，只留图标，下限 40。
-//! 到了下限还放不下（窗口很窄、或标签特别多）就横向滚动：「+」钉在标签区右端，
-//! 滚轮翻动，切到的标签自动滚进可视范围。右端是窗口按钮，标签任何时候都不能挤进去
-//! （macOS 版这里会溢出）。
+//! 宽度策略：与 macOS 共用 lite-core 的布局算法——最大 200、最小 120，装不下时左锚定可见标签，
+//! 其余收进 chevron 菜单；「+」紧跟可见标签 / chevron。右端是窗口按钮，标签任何时候都不能挤进去。
+//! 从隐藏菜单选中时移到最左并切过去，不做横向滚动。
 //!
 //! 这里的几何函数只用逻辑像素（96dpi），点击与 hover 共用同一套命中判定。
 
@@ -71,6 +70,8 @@ pub mod glyph {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Target {
     None,
+    /// 溢出收纳 chevron（隐藏标签下拉菜单）
+    Chevron,
     /// 尾随 "+"
     Plus,
     /// 第 i 个标签的关闭 ×
@@ -121,60 +122,61 @@ pub fn strip_width(total: f32) -> f32 {
     (caption_start(total) - TAB_START - PLUS_W).max(0.0)
 }
 
-/// 标签宽度：全放得下 → 最大宽；放不下 → 均分，最窄 TAB_FLOOR
+/// 标签条布局：与 macOS 共用 lite-core 的算法。装不下时左锚定可见标签，其余收进 chevron
+pub fn layout(n: usize, total: f32) -> lite_core::tab_layout::Layout {
+    lite_core::tab_layout::plan(n, strip_width(total) as f64, lite_core::tab_layout::CHROME)
+}
+
+/// 标签宽度：全放得下 → 均分；溢出时可见标签不窄于 120
 pub fn tab_width(n: usize, total: f32) -> f32 {
     if n == 0 {
         return TAB_MAX;
     }
-    (strip_width(total) / n as f32).clamp(TAB_FLOOR, TAB_MAX)
+    layout(n, total).width as f32
 }
 
-/// 所有标签加起来的宽度
+/// 可见标签的数量（溢出的收进 chevron，不再横向滚动）
+pub fn visible_tabs(n: usize, total: f32) -> usize {
+    layout(n, total).visible
+}
+
+/// chevron 的位置与宽度；没溢出是 None
+pub fn chevron_rect(n: usize, total: f32) -> Option<(f32, f32)> {
+    let lay = layout(n, total);
+    lay.overflow.then_some((lay.chevron_x as f32, 28.0))
+}
+
+/// 可见标签加起来的宽度
 pub fn content_width(n: usize, total: f32) -> f32 {
-    n as f32 * tab_width(n, total)
+    visible_tabs(n, total) as f32 * tab_width(n, total)
 }
 
-/// 最大滚动距离（内容没超出标签区时是 0）
-pub fn max_scroll(n: usize, total: f32) -> f32 {
-    (content_width(n, total) - strip_width(total)).max(0.0)
+/// 左锚定后没有滚动偏移；保留这个入口让壳的状态和旧调用不用改
+pub fn max_scroll(_n: usize, _total: f32) -> f32 {
+    0.0
 }
 
-/// 把滚动距离收进 [0, 最大滚动]
-pub fn clamp_scroll(scroll: f32, n: usize, total: f32) -> f32 {
-    scroll.clamp(0.0, max_scroll(n, total))
+/// 左锚定：滚动距离恒为 0
+pub fn clamp_scroll(_scroll: f32, _n: usize, _total: f32) -> f32 {
+    0.0
 }
 
-/// 第 i 个标签的左边缘（已减去滚动距离）
+/// 第 i 个标签的左边缘（只绘制前 visible_tabs 个）
 pub fn tab_left(i: usize, n: usize, total: f32, scroll: f32) -> f32 {
     TAB_START + i as f32 * tab_width(n, total) - scroll
 }
 
-/// 「+」的左边缘：放得下时紧跟最后一个标签；放不下时钉在标签区右端
+/// 「+」的左边缘：紧跟可见标签；溢出时紧跟 chevron
 pub fn plus_x(n: usize, total: f32) -> f32 {
-    let after_last = TAB_START + content_width(n, total);
-    let pinned = caption_start(total) - PLUS_W;
-    if max_scroll(n, total) > 0.0 {
-        pinned
-    } else {
-        after_last
-    }
+    layout(n, total).plus_x as f32
 }
 
-/// 让第 i 个标签整个落在标签区里：返回调整后的滚动距离（已经在视野里就原样返回）
-pub fn ensure_visible(i: usize, n: usize, total: f32, scroll: f32) -> f32 {
-    let w = tab_width(n, total);
-    let left = tab_left(i, n, total, scroll);
-    let limit = max_scroll(n, total);
-    if left < TAB_START {
-        (scroll + left - TAB_START).clamp(0.0, limit)
-    } else if left + w > TAB_START + strip_width(total) {
-        (scroll + left + w - TAB_START - strip_width(total)).clamp(0.0, limit)
-    } else {
-        scroll
-    }
+/// 左锚定：不再把当前标签滚进视野，隐藏标签从 chevron 菜单选中后移到最左
+pub fn ensure_visible(_i: usize, _n: usize, _total: f32, _scroll: f32) -> f32 {
+    0.0
 }
 
-/// 拖拽时 x 对应要插入的标签槽位（0..n-1）
+/// 拖拽时 x 对应要插入的标签槽位（只算可见槽位）
 pub fn drop_index(x: f32, n: usize, total: f32, scroll: f32) -> usize {
     if n == 0 {
         return 0;
@@ -183,7 +185,7 @@ pub fn drop_index(x: f32, n: usize, total: f32, scroll: f32) -> usize {
     if x <= 0.0 {
         return 0;
     }
-    ((x / tab_width(n, total)) as usize).min(n - 1)
+    ((x / tab_width(n, total)) as usize).min(visible_tabs(n, total).saturating_sub(1)).min(n - 1)
 }
 
 /// 点 (x, y) 处的点击目标：n 个标签、标签栏总宽 total、当前滚动距离 scroll。
@@ -200,23 +202,21 @@ pub fn target_for(x: f32, y: f32, n: usize, total: f32, scroll: f32) -> Target {
             _ => Target::CloseWindow,
         };
     }
-    if n > 0 {
-        let plus = plus_x(n, total);
-        if x >= plus && x < plus + PLUS_W {
-            return Target::Plus;
-        }
-    } else if x >= TAB_START && x < TAB_START + PLUS_W {
+    let lay = layout(n, total);
+    if lay.overflow && x >= lay.chevron_x as f32 && x < lay.chevron_x as f32 + 28.0 {
+        return Target::Chevron;
+    }
+    if x >= lay.plus_x as f32 && x < lay.plus_x as f32 + PLUS_W {
         return Target::Plus;
     }
-    // 只认落在标签区里的点：左边距不算（滚动之后也不算），滚出可视范围的标签点不到
+    // 只认落在可见标签区里的点：溢出的标签在 chevron 菜单里，不在这里命中
     let x = x + scroll - TAB_START;
-    if x < scroll || x - scroll >= strip_width(total) {
+    if x < scroll || x - scroll >= lay.chevron_x as f32 - TAB_START {
         return Target::None;
     }
-    let w = tab_width(n, total);
-    // `as i32` 向零截断，越界判断必须放在截断之前
+    let w = lay.width as f32;
     let idx = (x / w) as i32;
-    if idx >= n as i32 {
+    if idx >= lay.visible as i32 {
         return Target::None;
     }
     if w >= TAB_ICON_ONLY && x >= (idx as f32 + 1.0) * w - CLOSE_W {
@@ -224,6 +224,22 @@ pub fn target_for(x: f32, y: f32, n: usize, total: f32, scroll: f32) -> Target {
     } else {
         Target::Tab(idx)
     }
+}
+
+/// 带上「当前是第几个标签」的命中判定。窄标签只在激活时把图标换成 ×，
+/// 所以只有激活标签中央那个 × 的位置算关闭；没激活的窄标签整个还是切换目标
+pub fn target_for_active(x: f32, y: f32, n: usize, total: f32, scroll: f32, current: usize) -> Target {
+    let target = target_for(x, y, n, total, scroll);
+    let w = tab_width(n, total);
+    if let Target::Tab(i) = target {
+        if i == current as i32 && w < TAB_ICON_ONLY {
+            let center = tab_left(i as usize, n, total, scroll) + w / 2.0;
+            if (x - center).abs() <= CLOSE_W / 2.0 {
+                return Target::Close(i);
+            }
+        }
+    }
+    target
 }
 
 /// 逻辑坐标 [a, b) 换成设备像素的 (起点, 宽度)：相邻两段共用同一个换算，接缝处不留缝
@@ -251,13 +267,10 @@ pub fn render(
     c.fill_at(0, top, s.px(width), s.px(TABBAR_H), BAR_BG);
 
     let n = tabs.len();
-    let w = tab_width(n, width);
-    let scrolling = max_scroll(n, width) > 0.0;
-    // 内容超出标签区：只画标签区里的那一段
-    if scrolling {
-        c.clip(scaled(s, TAB_START, 0.0, strip_width(width), TABBAR_H, top));
-    }
-    for (i, tab) in tabs.iter().enumerate() {
+    let lay = layout(n, width);
+    let w = lay.width as f32;
+    // 只画左锚定的可见标签；其余收进 chevron，不画到按钮区外面
+    for (i, tab) in tabs.iter().take(lay.visible).enumerate() {
         if drag.is_some_and(|(d, _)| d == i) {
             continue; // 被拖的标签画在最上层，原位留空
         }
@@ -295,10 +308,25 @@ pub fn render(
             matches!(hover, Target::Close(j) if j == i as i32),
         );
     }
-    c.reset_clip();
+    // 溢出收纳 chevron（Chrome 式 »）：点击弹出隐藏标签菜单
+    if lay.overflow {
+        let cx = lay.chevron_x as f32;
+        let hot = matches!(hover, Target::Chevron);
+        if hot {
+            let (hx, hw) = span(s, cx + 2.0, cx + 26.0);
+            c.fill_round(hx, top + s.px(6.0), hw, s.px(TABBAR_H - 12.0), s.px(4.0), TAB_HOVER);
+        }
+        c.text_in(
+            "»",
+            RECT { left: s.px(cx), top, right: s.px(cx + 28.0), bottom: top + s.px(TABBAR_H) },
+            Font::ui(14.0 * s.0),
+            if hot { ACCENT } else { TITLE_IDLE },
+            Canvas::CENTER,
+        );
+    }
 
     // "+"：悬停变蓝
-    let plus = if n > 0 { plus_x(n, width) } else { TAB_START };
+    let plus = lay.plus_x as f32;
     let (plus_left, plus_w) = span(s, plus, plus + PLUS_W);
     let hot = matches!(hover, Target::Plus);
     if hot {
@@ -327,11 +355,41 @@ pub fn render(
     }
 }
 
-/// 逻辑矩形 → 设备像素 RECT（y 加上标签栏在画布上的位置）
-fn scaled(s: Scale, x: f32, y: f32, w: f32, h: f32, top: i32) -> RECT {
-    let (x0, w0) = span(s, x, x + w);
-    let (y0, h0) = span(s, y, y + h);
-    RECT { left: x0, top: top + y0, right: x0 + w0, bottom: top + y0 + h0 }
+/// 撕离跟随卡：上方是居中的标签头，下方是和 macOS 同尺寸的页面预览。
+/// 快照尚未回来时保留灰色占位，拖动本身不被异步截图卡住。
+pub fn render_tear_preview(
+    c: &Canvas,
+    s: Scale,
+    tab: &TabView,
+    preview: Option<&Image>,
+    tab_width: f32,
+) {
+    const WIDTH: f32 = 240.0;
+    const CARD_Y: f32 = TABBAR_H + 6.0;
+    const CARD_H: f32 = 150.0;
+    c.clear(gfx::rgb(0xF2, 0xF3, 0xF5));
+    let w = tab_width.clamp(TAB_FLOOR, WIDTH);
+    let left = (WIDTH - w) / 2.0;
+    let (x, tw) = span(s, left, left + w);
+    c.fill_round(x + s.px(1.0), s.px(2.0), tw, s.px(TABBAR_H), s.px(8.0), gfx::rgb(0xD0, 0xD4, 0xDC));
+    c.fill_round(x, 0, tw, s.px(TABBAR_H), s.px(8.0), CHROME_BG);
+    draw_tab_content(c, s, tab, x, 0, tw, s.px(TABBAR_H), w, TITLE_ACTIVE, true, false);
+
+    let (card_w, card_h) = (s.px(WIDTH), s.px(CARD_H));
+    let card_y = s.px(CARD_Y);
+    c.fill_round(s.px(2.0), card_y + s.px(2.0), card_w - s.px(4.0), card_h - s.px(2.0), s.px(8.0), gfx::rgb(0xD0, 0xD4, 0xDC));
+    c.fill_round(0, card_y, card_w, card_h, s.px(8.0), CHROME_BG);
+    let inner = RECT {
+        left: s.px(3.0),
+        top: card_y + s.px(3.0),
+        right: card_w - s.px(3.0),
+        bottom: card_y + card_h - s.px(3.0),
+    };
+    c.fill_round(inner.left, inner.top, inner.right - inner.left, inner.bottom - inner.top, s.px(5.0), gfx::rgb(0xEE, 0xEF, 0xF1));
+    if let Some(image) = preview {
+        c.image(image, inner);
+    }
+    c.stroke_round(0, card_y, card_w, card_h, s.px(8.0), gfx::rgb(0xCC, 0xCC, 0xCC));
 }
 
 /// 一个站点的图标，以 (cx, cy) 为中心、边长 size 的方框里（设备像素）。
@@ -464,22 +522,19 @@ mod tests {
     }
 
     #[test]
-    fn width_full_then_shrink() {
+    fn width_full_then_overflow() {
         // 可用 = 1200 - 8（左沿）- 36（「+」的位置）- 138（窗口按钮）= 1018
         assert!(approx(strip_width(1200.0), 1018.0));
         assert!(approx(tab_width(0, 1200.0), TAB_MAX));
-        // 4 个标签装得下 → 各用最大宽
         assert!(approx(tab_width(4, 1200.0), 200.0));
-        // 5 个还装得下（5 × 200 = 1000）→ 仍用最大宽
         assert!(approx(tab_width(5, 1200.0), 200.0));
-        // 6 个装不下 → 均分
         assert!(approx(tab_width(6, 1200.0), 1018.0 / 6.0));
-        // 25 个均分仍在下限之上，刚好不用滚
-        assert!(tab_width(25, 1200.0) > TAB_FLOOR);
+        // 8 个还装得下；9 个起收纳：可见 8 个，宽度 123.75，滚动偏移恒为 0
+        assert_eq!(visible_tabs(8, 1200.0), 8);
+        assert_eq!(visible_tabs(9, 1200.0), 8);
+        assert!(approx(tab_width(9, 1200.0), 123.75));
+        assert_eq!(visible_tabs(25, 1200.0), 8);
         assert_eq!(max_scroll(25, 1200.0), 0.0);
-        // 26 个：均分已到下限 → 卡在下限（只放得下图标），放不下的部分靠滚动
-        assert!(approx(tab_width(26, 1200.0), TAB_FLOOR));
-        assert!(max_scroll(26, 1200.0) > 0.0);
     }
 
     #[test]
@@ -488,10 +543,11 @@ mod tests {
         for n in [1usize, 5, 12, 25, 40] {
             for total in [1200.0f32, 800.0, 420.0] {
                 assert!(plus_x(n, total) + PLUS_W <= caption_start(total) + 1e-3, "n={n} total={total}");
-                if max_scroll(n, total) > 0.0 {
-                    // 放不下：滚到底时最后一个标签的右边缘正好贴着标签区
-                    let last = tab_left(n - 1, n, total, max_scroll(n, total)) + tab_width(n, total);
-                    assert!(approx(last, TAB_START + strip_width(total)));
+                if let Some((cx, cw)) = chevron_rect(n, total) {
+                    assert!(visible_tabs(n, total) < n, "n={n} total={total} 应收进 chevron");
+                    assert!(approx(plus_x(n, total), cx + cw), "「+」紧跟 chevron");
+                    let last = tab_left(visible_tabs(n, total) - 1, n, total, 0.0) + tab_width(n, total);
+                    assert!(approx(last, cx), "最后一个可见标签右缘就是 chevron 左缘");
                 } else {
                     assert!(TAB_START + content_width(n, total) <= plus_x(n, total) + 1e-3);
                 }
@@ -500,17 +556,16 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_keeps_the_active_tab_visible() {
-        // 40 个标签：每个 40 宽，内容 1600，可视 1018 → 最大滚动 582
+    fn overflow_is_left_anchored_and_scroll_free() {
         let (n, total) = (40, 1200.0);
-        assert!(approx(max_scroll(n, total), 582.0));
+        assert!(visible_tabs(n, total) < n);
+        assert_eq!(max_scroll(n, total), 0.0);
         assert_eq!(ensure_visible(0, n, total, 300.0), 0.0);
-        assert_eq!(ensure_visible(n - 1, n, total, 0.0), 582.0);
-        // 已在视野里的不动
-        assert_eq!(ensure_visible(10, n, total, 300.0), 300.0);
-        // 放得下的时候永远不需要滚
-        assert_eq!(ensure_visible(3, 4, total, 0.0), 0.0);
-        assert_eq!(clamp_scroll(500.0, 4, total), 0.0);
+        assert_eq!(ensure_visible(n - 1, n, total, 0.0), 0.0);
+        assert_eq!(clamp_scroll(500.0, n, total), 0.0);
+        // 可见窗恒从最左开始，隐藏标签不靠滚动显示
+        assert_eq!(visible_tabs(n, total), 8);
+        assert!(approx(tab_left(0, n, total, 0.0), TAB_START));
     }
 
     #[test]
@@ -549,38 +604,34 @@ mod tests {
         // 拖到 "+" 或更右：落在最后一个；拖到最左：第一个
         assert_eq!(drop_index(TAB_START + 900.0, 3, 1200.0, 0.0), 2);
         assert_eq!(drop_index(TAB_START - 5.0, 3, 1200.0, 0.0), 0);
-        // 滚动 400 之后再点 x = TAB_START + 450：内容坐标是 850；8 个标签每个 127.25 宽 → 第 6 个
-        assert_eq!(drop_index(TAB_START + 450.0, 8, 1200.0, 400.0), 6);
+        // 溢出后拖拽只落在可见槽位：最后可见的是第 7 个
+        assert_eq!(drop_index(TAB_START + 900.0, 25, 1200.0, 0.0), 7);
     }
 
     #[test]
-    fn hit_shrunk_and_narrow_tabs() {
-        // 12 个标签均分 84.8 宽：第 3 个占 [3w, 4w)，× 占末尾 22
+    fn hit_visible_hidden_tabs_and_chevron() {
+        // 12 个起溢出：可见 8 个、每个 123.75 宽，关闭 × 仍在标签末尾
         let w = tab_width(12, 1200.0);
-        assert!(w >= TAB_ICON_ONLY);
+        assert!(w >= 120.0);
         assert_eq!(target_for(TAB_START + 3.0 * w + 1.0, 10.0, 12, 1200.0, 0.0), Target::Tab(3));
-        assert_eq!(target_for(TAB_START + 4.0 * w - 23.0, 10.0, 12, 1200.0, 0.0), Target::Tab(3));
         assert_eq!(target_for(TAB_START + 4.0 * w - 21.0, 10.0, 12, 1200.0, 0.0), Target::Close(3));
-        assert_eq!(target_for(TAB_START + 4.0 * w + 1.0, 10.0, 12, 1200.0, 0.0), Target::Tab(4));
-        // 25 个标签窄到放不下标题：整个标签体算一个目标（× 只在激活/悬停时显示）
-        let w = tab_width(25, 1200.0);
-        assert!(w < TAB_ICON_ONLY);
-        assert_eq!(target_for(TAB_START + 5.0 * w + 1.0, 10.0, 25, 1200.0, 0.0), Target::Tab(5));
-        assert_eq!(target_for(TAB_START + 6.0 * w - 1.0, 10.0, 25, 1200.0, 0.0), Target::Tab(5));
+        // 第 8 个起藏进菜单，不再命中标签体；这里已经落在 chevron 上
+        assert_eq!(target_for(TAB_START + 8.0 * w + 1.0, 10.0, 12, 1200.0, 0.0), Target::Chevron);
+        let (cx, cw) = chevron_rect(12, 1200.0).expect("溢出有 chevron");
+        assert_eq!(target_for(cx + cw / 2.0, 10.0, 12, 1200.0, 0.0), Target::Chevron);
+        assert_eq!(target_for(cx + cw + 2.0, 10.0, 12, 1200.0, 0.0), Target::Plus);
     }
 
     #[test]
-    fn scrolled_tabs_follow_the_offset() {
+    fn left_anchored_tabs_have_no_scroll_offset() {
         let (n, total) = (40, 1200.0);
-        // 没滚：第 0 个在最左；滚了 100：整体左移，x = TAB_START + 28 处是第 3 个标签的开头
         assert!(approx(tab_left(0, n, total, 0.0), TAB_START));
-        assert!(approx(tab_left(0, n, total, 100.0), TAB_START - 100.0));
-        assert_eq!(target_for(TAB_START + 20.0, 10.0, n, total, 100.0), Target::Tab(3));
-        // 滚出可视范围的标签点不到
-        assert_eq!(target_for(TAB_START - 5.0, 10.0, n, total, 100.0), Target::None);
-        // 「+」钉在窗口按钮左边，点它不会点到滚出来的标签
-        assert!(approx(plus_x(n, total), caption_start(total) - PLUS_W));
-        assert_eq!(target_for(plus_x(n, total) + 2.0, 10.0, n, total, 300.0), Target::Plus);
+        assert_eq!(target_for(TAB_START + 20.0, 10.0, n, total, 0.0), Target::Tab(0));
+        // 可见范围外是 chevron，不是被滚走的标签
+        let (cx, _) = chevron_rect(n, total).expect("溢出");
+        assert_eq!(target_for(cx - 1.0, 10.0, n, total, 0.0), Target::Close(7));
+        assert!(approx(plus_x(n, total), cx + 28.0));
+        assert_eq!(target_for(plus_x(n, total) + 2.0, 10.0, n, total, 0.0), Target::Plus);
     }
 }
 

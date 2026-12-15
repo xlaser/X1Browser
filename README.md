@@ -81,28 +81,36 @@ LITE_HEARTBEAT=1 ./platform/linux/run.sh # 心跳与 browser 创建日志
 依赖：Rust（MSVC 工具链）、Visual Studio 生成工具（「使用 C++ 的桌面开发」：MSVC、Windows SDK，只要链接器和库）、
 系统的 **WebView2 运行时**（Win11 自带；Win10 随 Edge 一起装）。
 不需要 CEF / Chromium / 界面框架：页面由系统的 WebView2 渲染，界面是 Win32 自绘，
-分发包只有一个 exe 和广告过滤规则，约 6 MB。脚本在 Git Bash 里跑。
+分发包只有一个 exe 和广告过滤规则，约 6 MB。
 
-最省事的方式是根目录的 `./start-windows.sh`：一个菜单，运行 / 运行调试版 / 构建 / 测试 / 清理都在里面，
+脚本每个都有两份、功能相同：`.ps1`（PowerShell，系统自带的 Windows PowerShell 5.1 就能跑）和 `.sh`（Git Bash）。
+下面以 `.ps1` 为主，`.sh` 版的文件名和参数完全一样。
+
+最省事的方式是根目录的 `start-windows`：一个菜单，运行 / 运行调试版 / 构建 / 测试 / 清理都在里面，
 选数字即可。和 macOS 的 `./start.sh` 是同一套设计，只是没有「签名打包发布」（Windows 版没有签名流程）。
+PowerShell 默认的执行策略禁止运行脚本，第一次用任选一种跑法：
 
-```sh
-./start-windows.sh                    # 进入菜单
-./start-windows.sh build              # 不进菜单，直接执行一项后退出；-h 看全部动作
+```powershell
+#   右键 start-windows.ps1 →「使用 PowerShell 运行」
+#   powershell -ExecutionPolicy Bypass -File .\start-windows.ps1
+#   Set-ExecutionPolicy -Scope CurrentUser RemoteSigned   （只设一次，之后直接 .\start-windows.ps1）
+
+.\start-windows.ps1                    # 进入菜单
+.\start-windows.ps1 build              # 不进菜单，直接执行一项后退出；-h 看全部动作
 ```
 
-下面的脚本是菜单背后调用的，需要传网址、`--console` 这类选项时可以直接用：
+下面的脚本是菜单背后调用的，需要传网址、`--console` 这类选项时可以直接用（Git Bash 里把 `.ps1` 换成 `.sh`、`.\` 换成 `./`）：
 
-```sh
-platform/windows/run-windows.sh                        # 启动；源码有改动或还没打包时先自动打包
-                                                       # （浏览器还开着时 exe 被占着、打包会失败：这时不打包，用现有产物启动并提示；
-                                                       #   关掉浏览器再运行一次就重新打包）
-platform/windows/run-windows.sh https://www.baidu.com  # 启动并打开指定网址
-platform/windows/run-windows.sh --help                 # --debug / --console / --build-only / --dry-run
+```powershell
+platform/windows/run-windows.ps1                        # 启动；源码有改动或还没打包时先自动打包
+                                                         # （浏览器还开着时 exe 被占着、打包会失败：这时不打包，用现有产物启动并提示；
+                                                         #   关掉浏览器再运行一次就重新打包）
+platform/windows/run-windows.ps1 https://www.baidu.com  # 启动并打开指定网址
+platform/windows/run-windows.ps1 --help                 # --debug / --console / --build-only / --dry-run
 
 # 只打包不启动
-platform/windows/make-dist.sh                          # release（分发用，不带控制台窗口）
-platform/windows/make-dist.sh debug                    # debug（带控制台窗口）
+platform/windows/make-dist.ps1                          # release（分发用，不带控制台窗口）
+platform/windows/make-dist.ps1 debug                    # debug（带控制台窗口）
 
 # 不经脚本：cargo run -p shell-windows --release [网址]
 ```
@@ -184,7 +192,7 @@ vendor/cef-rs/      CEF Rust 绑定（独立 workspace，gitignore，来源见�
 platform/
   macos/            run-macos.sh / 打包资源
   linux/            run.sh / make-dist.sh / sysroot / .desktop
-  windows/          run-windows.sh / make-dist.sh
+  windows/          run-windows / make-dist（.ps1 与 .sh 各一份）
 cef/                CEF 二进制缓存（gitignore）
 assets/             图标
 docs/               设计文档 / 实施计划 / 麒麟踩坑记录 / 截图
@@ -200,10 +208,11 @@ bash tests/start-sh.test.sh                   # start.sh / release.sh 的 dry-ru
 
 ### Windows
 
-```sh
+```powershell
 cargo test -p lite-core -p shell-windows --lib   # 两个库的单元测试
-./start-windows.sh test                          # 同上，经由菜单入口
-bash tests/start-windows.test.sh                 # start-windows.sh 的 dry-run 测试（不联网、不编译、不启动浏览器）
+.\start-windows.ps1 test                         # 同上，经由菜单入口
+.\tests\start-windows.test.ps1                   # start-windows.ps1 的 dry-run 测试（不联网、不编译、不启动浏览器）
+bash tests/start-windows.test.sh                 # start-windows.sh 的同一套测试，在 Git Bash 里跑
 cargo build -p shell-windows --examples          # 自检程序要单独编
 cargo run -p shell-windows --example <名字>      # 跑一趟自检，名字见 crates/shell-windows/examples/
 ```
@@ -216,7 +225,7 @@ Windows 壳的每个面板都有一趟自检（`crates/shell-windows/examples/*_
 release 版（`cargo build --release -p shell-windows --examples`）跑出来是同一套结果。
 自检给窗口的鼠标、键盘消息是投递 / 发送的，不是真实输入：系统怎么处理真实输入（消息的先后、悬停和「离开」
 通知）只有真窗口上才看得全。碰到「自检全过、真鼠标却不灵」，用调试版带环境变量启动
-（`LITE_LOG_MOUSE=1 ./start-windows.sh` 选「运行（调试版）」），窗口过程收到的鼠标消息会原样打在终端上
+（PowerShell 里先 `$env:LITE_LOG_MOUSE = 1` 再 `.\start-windows.ps1`，Git Bash 里 `LITE_LOG_MOUSE=1 ./start-windows.sh`；都选「运行（调试版）」），窗口过程收到的鼠标消息会原样打在终端上
 （`=2` 连命中测试、移动也记）。
 想看面板画出来是什么样又不想上屏：`cargo test -p shell-windows --lib -- --ignored render_stats_preview --nocapture`
 （设置是 `render_settings_preview`，图标和文字在各档缩放下是 `render_text_preview`），图存在临时目录；

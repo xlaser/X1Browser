@@ -17,6 +17,7 @@ use crate::gfx::{self, Canvas, Font, Painter};
 use crate::scroll::Scroll;
 use crate::win::Scale;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
@@ -183,8 +184,18 @@ const HEADER_CONTROL_HIT_Y: RangeInclusive<f64> =
 const TREND_RANGE_GAP: f64 = 24.0;
 
 thread_local! {
-    /// 量字时用的缩放：面板每次排版、画之前按自己的几何设好，没设过按 1 倍算
-    static SCALE: Cell<f32> = const { Cell::new(1.0) };
+    /// 量字时用的缩放：每个主窗口记自己的值，没设过按 1 倍算
+    static SCALES: RefCell<HashMap<isize, f32>> = RefCell::new(HashMap::new());
+}
+
+fn current_scale() -> f32 {
+    SCALES.with(|scales| scales.borrow().get(&crate::window::context_id()).copied().unwrap_or(1.0))
+}
+
+fn set_scale(scale: f32) {
+    SCALES.with(|scales| {
+        scales.borrow_mut().insert(crate::window::context_id(), scale);
+    });
 }
 
 /// 这边画字用的字号（逻辑像素）：在 macOS 版的字号上各放大两档。
@@ -213,18 +224,18 @@ fn font(px: f64, bold: bool, scale: f32) -> Font {
 
 /// 文字宽度（逻辑像素）
 fn measure(text: &str, px: f64, bold: bool) -> f64 {
-    let scale = SCALE.with(Cell::get);
+    let scale = current_scale();
     gfx::text_width(text, font(px, bold, scale)) as f64 / scale as f64
 }
 
 /// 字的升部（逻辑像素）：基线离文字行顶边多远
 fn ascent(px: f64, bold: bool) -> f64 {
-    let scale = SCALE.with(Cell::get);
+    let scale = current_scale();
     gfx::ascent(font(px, bold, scale)) as f64 / scale as f64
 }
 
 fn descent(px: f64, bold: bool) -> f64 {
-    let scale = SCALE.with(Cell::get);
+    let scale = current_scale();
     gfx::descent(font(px, bold, scale)) as f64 / scale as f64
 }
 
@@ -922,7 +933,7 @@ fn summary_notice(state: &DashboardState) -> Option<&'static str> {
     }
 }
 
-fn render_summary(p: &Painter, frame: Frame) {
+fn render_summary(p: &Painter, frame: Frame, view: ViewState) {
     render_background(p, frame);
     STATS.with(|slot| {
         let state = slot.borrow();
@@ -962,8 +973,8 @@ fn render_summary(p: &Painter, frame: Frame) {
             );
         }
         let total = fmt_bytes(snapshot.total_bytes());
-        let summary = state.history.summary(state.trend_range);
-        let delta = summary_delta_text(state.trend_range, summary);
+        let summary = state.history.summary(view.trend_range);
+        let delta = summary_delta_text(view.trend_range, summary);
         let pressure = format!("系统压力  {}", pressure_text(snapshot.pressure));
         let pressure_color = pressure_color(pressure_style(snapshot.pressure));
         if mode.is_wide() {
@@ -980,7 +991,7 @@ fn render_summary(p: &Painter, frame: Frame) {
     });
 }
 
-fn render_trend(p: &Painter, frame: Frame) {
+fn render_trend(p: &Painter, frame: Frame, view: ViewState) {
     render_background(p, frame);
     STATS.with(|slot| {
         let state = slot.borrow();
@@ -991,14 +1002,14 @@ fn render_trend(p: &Painter, frame: Frame) {
         let title = section_title_geometry(width);
         let dark = gray(0.12);
         let secondary = gray(0.46);
-        let chart_geometry = geometry(&state.history, state.trend_range, chart.w, chart.h);
+        let chart_geometry = geometry(&state.history, view.trend_range, chart.w, chart.h);
         let full_window = state
             .history
-            .summary(state.trend_range)
+            .summary(view.trend_range)
             .is_some_and(|s| s.baseline == Baseline::FullWindow);
         text_baseline(p, "内存趋势", title.left, title.baseline, 12.0, true, dark);
         for segment in trend_range_segments(width) {
-            let selected = segment.range == state.trend_range;
+            let selected = segment.range == view.trend_range;
             let color = if selected { BLUE } else { gray(0.46) };
             text_center_baseline(
                 p,
@@ -1059,7 +1070,7 @@ fn render_trend(p: &Painter, frame: Frame) {
             }
 
             let (left, middle, right) = if full_window {
-                match state.trend_range {
+                match view.trend_range {
                     TrendRange::OneMinute => {
                         ("1 分钟前".to_string(), "30 秒前".to_string(), "现在".to_string())
                     }
@@ -1100,7 +1111,7 @@ fn render_trend(p: &Painter, frame: Frame) {
                 false,
                 secondary,
             );
-            if let Some(point) = state.hover_x.and_then(|x| nearest(g, x)) {
+            if let Some(point) = view.hover_x.and_then(|x| nearest(g, x)) {
                 let x = chart.x + point.x;
                 p.line(x as f32, chart.y as f32, x as f32, (chart.y + chart.h) as f32, 1.0, gray(0.35));
 
@@ -1127,7 +1138,7 @@ fn render_trend(p: &Painter, frame: Frame) {
                 p,
                 &format!(
                     "积累样本后显示 {} 分钟趋势",
-                    state.trend_range.duration().as_secs() / 60
+                    view.trend_range.duration().as_secs() / 60
                 ),
                 chart.x,
                 SECTION_CONTENT_TOP + 48.0,
@@ -1138,8 +1149,8 @@ fn render_trend(p: &Painter, frame: Frame) {
             );
         }
 
-        if let Some(summary) = state.history.summary(state.trend_range) {
-            render_trend_stats(p, width, mode, state.trend_range, summary);
+        if let Some(summary) = state.history.summary(view.trend_range) {
+            render_trend_stats(p, width, mode, view.trend_range, summary);
         }
     });
 }
@@ -1385,12 +1396,64 @@ fn hover_target(
         .map(|point| point.sample)
 }
 
-impl DashboardState {
+/// 一个主窗口自己的状态面板交互状态。采样快照和趋势历史仍在共享 STATS 里。
+#[derive(Clone, Copy, Debug)]
+struct ViewState {
+    trend_range: TrendRange,
+    filter: ProcessFilter,
+    sort: ProcessSort,
+    expanded: bool,
+    hover_x: Option<f64>,
+}
+
+impl Default for ViewState {
+    fn default() -> Self {
+        Self {
+            trend_range: TrendRange::OneMinute,
+            filter: ProcessFilter::default(),
+            sort: ProcessSort::default(),
+            expanded: false,
+            hover_x: None,
+        }
+    }
+}
+
+impl From<&DashboardState> for ViewState {
+    /// 离屏预览沿用测试夹具里的交互状态；运行时各窗口由 Default 独立开始
+    fn from(state: &DashboardState) -> Self {
+        Self {
+            trend_range: state.trend_range,
+            filter: state.filter,
+            sort: state.sort,
+            expanded: state.expanded,
+            hover_x: state.hover_x,
+        }
+    }
+}
+
+impl ViewState {
+    fn set_trend_range(&mut self, range: TrendRange) {
+        self.trend_range = range;
+    }
+
+    fn set_filter(&mut self, filter: ProcessFilter) {
+        self.filter = filter;
+        self.expanded = false;
+    }
+
+    fn set_sort(&mut self, sort: ProcessSort) {
+        self.sort = sort;
+    }
+
+    fn toggle_expanded(&mut self) {
+        self.expanded = !self.expanded;
+    }
+
     /// 记录新的悬停位置，返回读数目标是否变化；没变就不必重绘。
-    fn set_hover_target(&mut self, chart: (f64, f64), hover_x: Option<f64>) -> bool {
-        let target = |x| hover_target(&self.history, self.trend_range, chart, x);
+    fn set_hover_target(&mut self, history: &TrendHistory, chart: (f64, f64), hover_x: Option<f64>) -> bool {
+        let target = |x| hover_target(history, self.trend_range, chart, x);
         let changed = target(self.hover_x) != target(hover_x);
-        self.set_hover_x(hover_x);
+        self.hover_x = hover_x;
         changed
     }
 }
@@ -1585,8 +1648,8 @@ fn draw_process_sort_control(p: &Painter, geometry: ProcessSortGeometry, current
 }
 
 /// 折叠且按内存降序时才是「高占用进程」。
-fn process_title(state: &DashboardState) -> &'static str {
-    if !state.expanded && state.sort == ProcessSort::BY_MEMORY {
+fn process_title(view: ViewState) -> &'static str {
+    if !view.expanded && view.sort == ProcessSort::BY_MEMORY {
         "高占用进程"
     } else {
         "进程明细"
@@ -1598,7 +1661,7 @@ fn render_process_footer(p: &Painter, width: f64, row_count: usize, can_expand: 
     text_rect_baseline(p, PROCESS_FOOTER_TEXT, left, baseline, text_width, 9.0, false, gray(0.52));
 }
 
-fn render_processes(p: &Painter, frame: Frame) {
+fn render_processes(p: &Painter, frame: Frame, view: ViewState) {
     render_background(p, frame);
     STATS.with(|slot| {
         let state = slot.borrow();
@@ -1607,9 +1670,9 @@ fn render_processes(p: &Painter, frame: Frame) {
         let title = section_title_geometry(width);
         let dark = gray(0.12);
         let secondary = gray(0.44);
-        text_baseline(p, process_title(&state), title.left, title.baseline, 12.0, true, dark);
-        draw_process_filters(p, width, state.filter);
-        draw_process_sort_control(p, process_sort_geometry(width), state.sort);
+        text_baseline(p, process_title(view), title.left, title.baseline, 12.0, true, dark);
+        draw_process_filters(p, width, view.filter);
+        draw_process_sort_control(p, process_sort_geometry(width), view.sort);
         let rows_top = process_rows_top(width);
         let Some(snapshot) = state.snapshot.as_ref() else {
             let row = process_row_geometry(width, 0);
@@ -1625,11 +1688,11 @@ fn render_processes(p: &Painter, frame: Frame) {
             render_process_footer(p, width, 0, false);
             return;
         };
-        let rows = visible_processes(snapshot, state.filter, state.sort);
+        let rows = visible_processes(snapshot, view.filter, view.sort);
         let total = rows.len();
         // 排序方向一变第一行就不再是最大值，条形必须按全部行里的最大值换算。
         let max_bytes = rows.iter().map(|row| row.bytes).max().unwrap_or(0);
-        let plan = process_rows_plan(total, state.expanded);
+        let plan = process_rows_plan(total, view.expanded);
         let shown: Vec<_> = rows.iter().copied().take(plan.shown).collect();
         if shown.is_empty() {
             let row = process_row_geometry(width, 0);
@@ -1685,7 +1748,7 @@ fn render_processes(p: &Painter, frame: Frame) {
             );
         }
         if plan.can_expand {
-            let label = if state.expanded {
+            let label = if view.expanded {
                 "收起".to_string()
             } else {
                 format!("查看全部 {total} 个进程 →")
@@ -1707,22 +1770,33 @@ pub struct StatsPanel {
     captured: Cell<bool>,
     /// 最近一次排版：当时内容区的宽度和四个区段（文档坐标，原点在整页的左上角）
     laid: Cell<Option<(f64, [Frame; 4])>>,
+    /// 当前窗口自己的趋势、进程列表和悬停状态
+    view: Cell<ViewState>,
+    /// 这个窗口最后一次呈现所依据的快照；关闭期间的共享采样不更新它
+    presented: RefCell<Option<StatsSnapshot>>,
 }
 
 thread_local! {
-    static PANEL: &'static StatsPanel = Box::leak(Box::new(StatsPanel::new()));
+    static PANELS: RefCell<HashMap<isize, &'static StatsPanel>> = RefCell::new(HashMap::new());
 }
 
-/// 状态面板（进程里就这一个，随抽屉开合复用）
+/// 状态面板（每个主窗口一个，实例随进程存在）
 pub fn panel() -> &'static StatsPanel {
-    PANEL.with(|p| *p)
+    panel_for(crate::window::context_id())
+}
+
+fn panel_for(id: isize) -> &'static StatsPanel {
+    PANELS.with(|panels| {
+        let mut panels = panels.borrow_mut();
+        *panels.entry(id).or_insert_with(|| Box::leak(Box::new(StatsPanel::new())))
+    })
 }
 
 /// 当前状态下四个区段怎么排
-fn frames_for(width: f64) -> [Frame; 4] {
+fn frames_for(width: f64, view: ViewState) -> [Frame; 4] {
     let (row_count, can_expand) = STATS.with(|slot| {
         let state = slot.borrow();
-        process_layout_counts_for(state.snapshot.as_ref(), state.filter, state.expanded)
+        process_layout_counts_for(state.snapshot.as_ref(), view.filter, view.expanded)
     });
     section_frames(width, row_count, can_expand)
 }
@@ -1753,28 +1827,33 @@ pub(super) fn redraw_processes() {
 /// 面板的几何：顺带把它记的缩放设成量字用的那个。面板还没摆过的时候是 None
 fn panel_geometry() -> Option<(Rect, Scale)> {
     let (body, scale) = panel().geom.get()?;
-    SCALE.with(|cell| cell.set(scale.0));
+    set_scale(scale.0);
     Some((body, scale))
 }
 
 /// 按当前状态排版四个区段，滚动位置收进范围。`body` 是内容区的矩形
 fn lay_out(panel: &StatsPanel, body: Rect) {
-    let frames = frames_for(body.2 as f64);
+    let frames = frames_for(body.2 as f64, panel.view.get());
     panel.laid.set(Some((body.2 as f64, frames)));
     panel.scroll.borrow_mut().clamp(body.3, document_height(frames, body.3));
 }
 
 /// 按当前状态重新排版四个区段，滚动位置收进范围
+pub(super) fn relayout_panel(panel: &StatsPanel) {
+    let Some((body, scale)) = panel.geom.get() else { return };
+    set_scale(scale.0);
+    lay_out(panel, body);
+}
+
 pub(super) fn relayout() {
-    let Some((body, _)) = panel_geometry() else { return };
-    lay_out(panel(), body);
+    relayout_panel(panel());
 }
 
 /// 不上屏自检用：四个区段此刻的排法是否与按当前状态算出的期望值一致
 pub(super) fn sections_match_layout() -> bool {
     let Some((body, _)) = panel_geometry() else { return false };
     let Some((width, laid)) = panel().laid.get() else { return false };
-    (width - body.2 as f64).abs() < 0.01 && laid == frames_for(width)
+    (width - body.2 as f64).abs() < 0.01 && laid == frames_for(width, panel().view.get())
 }
 
 impl StatsPanel {
@@ -1784,11 +1863,64 @@ impl StatsPanel {
             geom: Cell::new(None),
             captured: Cell::new(false),
             laid: Cell::new(None),
+            view: Cell::new(ViewState::default()),
+            presented: RefCell::new(None),
         }
     }
 
+    pub(super) fn trend_range(&self) -> TrendRange {
+        self.view.get().trend_range
+    }
+
+    pub(super) fn set_trend_range(&self, range: TrendRange) {
+        let mut view = self.view.get();
+        view.set_trend_range(range);
+        self.view.set(view);
+    }
+
+    pub(super) fn set_filter(&self, filter: ProcessFilter) {
+        let mut view = self.view.get();
+        view.set_filter(filter);
+        self.view.set(view);
+    }
+
+    pub(super) fn sort(&self) -> ProcessSort {
+        self.view.get().sort
+    }
+
+    pub(super) fn set_sort(&self, sort: ProcessSort) {
+        let mut view = self.view.get();
+        view.set_sort(sort);
+        self.view.set(view);
+    }
+
+    pub(super) fn toggle_expanded(&self) {
+        let mut view = self.view.get();
+        view.toggle_expanded();
+        self.view.set(view);
+    }
+
+    pub(super) fn redraw_plan(&self, full: bool) -> RedrawPlan {
+        let view = self.view.get();
+        STATS.with(|slot| {
+            let state = slot.borrow();
+            plan_section_redraw(
+                self.presented.borrow().as_ref(),
+                state.snapshot.as_ref(),
+                view.filter,
+                view.expanded,
+                view.sort,
+                full,
+            )
+        })
+    }
+
+    pub(super) fn present_current(&self) {
+        *self.presented.borrow_mut() = STATS.with(|slot| slot.borrow().snapshot.clone());
+    }
+
     fn content_height(&self, w: f32, h: f32) -> f32 {
-        document_height(frames_for(w as f64), h)
+        document_height(frames_for(w as f64, self.view.get()), h)
     }
 
     /// 按住鼠标（拖滚动条）。鼠标消息是浮层的窗口过程转来的，捕获的也是浮层
@@ -1810,9 +1942,10 @@ impl StatsPanel {
 
     /// 画整页。`draw_at` 让离屏预览把面板画在画布的别处
     fn draw(&self, c: &Canvas, s: Scale, body: Rect) {
-        SCALE.with(|cell| cell.set(s.0));
+        set_scale(s.0);
         let offset = self.scroll.borrow().offset();
-        let frames = frames_for(body.2 as f64);
+        let view_state = self.view.get();
+        let frames = frames_for(body.2 as f64, view_state);
         let content_h = document_height(frames, body.3);
         // 背景和裁剪按内容区来。每个区段各有一支画笔：原点在区段自己的左上角，
         // 区段里的坐标和 macOS 版（每个区段一个视图）完全一样；原点再往上挪一个滚动量
@@ -1828,10 +1961,10 @@ impl StatsPanel {
             let section = Painter::new(c, s, (body.0, body.1 - offset + frame.y as f32));
             let local = Frame::new(0.0, 0.0, frame.w, frame.h);
             match index {
-                0 => render_summary(&section, local),
-                1 => render_trend(&section, local),
+                0 => render_summary(&section, local, view_state),
+                1 => render_trend(&section, local, view_state),
                 2 => render_composition(&section, local),
-                _ => render_processes(&section, local),
+                _ => render_processes(&section, local, view_state),
             }
         }
         c.reset_clip();
@@ -1843,7 +1976,7 @@ impl StatsPanel {
 
     /// 鼠标在第 `section` 个区段里的坐标：加上滚动量换成文档坐标，再减掉区段的顶边
     fn in_section(&self, x: f32, y: f32, offset: f32, section: usize, width: f32) -> (f64, f64) {
-        let top = frames_for(width as f64)[section].y;
+        let top = frames_for(width as f64, self.view.get())[section].y;
         (x as f64, y as f64 + offset as f64 - top)
     }
 
@@ -1854,8 +1987,37 @@ impl StatsPanel {
         let (cx, cy) = self.in_section(x, y, offset, 1, w);
         let chart = trend_chart_rect(w as f64);
         let hover = trend_hover_x((cx, cy), w as f64);
-        changed |= STATS.with(|slot| slot.borrow_mut().set_hover_target((chart.w, chart.h), hover));
+        let mut view = self.view.get();
+        changed |= STATS.with(|slot| {
+            let state = slot.borrow();
+            view.set_hover_target(&state.history, (chart.w, chart.h), hover)
+        });
+        self.view.set(view);
+        // 进程行的完整信息交给系统 tooltip：PID、完整进程名、内存来源
+        crate::tooltip::set_text(crate::overlay::hwnd(), self.process_tip(x, y, offset, w));
         changed
+    }
+
+    /// 指针落在哪个进程行上，就给哪一行挂 tooltip；不在进程行上是 None
+    fn process_tip(&self, x: f32, y: f32, offset: f32, w: f32) -> Option<String> {
+        let view = self.view.get();
+        STATS.with(|slot| {
+            let state = slot.borrow();
+            let snapshot = state.snapshot.as_ref()?;
+            let (row_count, can_expand) = process_layout_counts_for(Some(snapshot), view.filter, view.expanded);
+            let point = self.in_section(x, y, offset, 3, w);
+            let grid = content_grid(w as f64);
+            if point.0 < grid.left || point.0 > grid.right {
+                return None;
+            }
+            let ProcessHit::Row(index) = process_hit(point, w as f64, row_count, can_expand) else {
+                return None;
+            };
+            let shown = if view.expanded { usize::MAX } else { PROCESS_COLLAPSED_ROWS };
+            let display = process_display(snapshot, view.filter, shown, view.sort);
+            let row = display.rows.get(index)?;
+            Some(format!("PID {}\n{}\n{}\n内存来源：专用提交", row.pid, row.name, row.value))
+        })
     }
 
     /// 点在内容区的 (x, y)
@@ -1868,19 +2030,20 @@ impl StatsPanel {
         // 趋势区：时间分段卡
         let point = self.in_section(x, y, offset, 1, w);
         if let Some(range) = trend_range_hit(point, w as f64) {
-            super::set_trend_range(range);
+            super::set_trend_range(self, range);
             return true;
         }
         // 进程区：筛选、排序、展开
+        let view = self.view.get();
         let (row_count, can_expand) = STATS.with(|slot| {
             let state = slot.borrow();
-            process_layout_counts_for(state.snapshot.as_ref(), state.filter, state.expanded)
+            process_layout_counts_for(state.snapshot.as_ref(), view.filter, view.expanded)
         });
         let point = self.in_section(x, y, offset, 3, w);
         match process_hit(point, w as f64, row_count, can_expand) {
-            ProcessHit::Filter(filter) => super::set_filter(filter),
-            ProcessHit::Sort(key) => super::set_sort(STATS.with(|slot| slot.borrow().sort.clicked(key))),
-            ProcessHit::ToggleExpanded => super::toggle_process_expansion(),
+            ProcessHit::Filter(filter) => super::set_filter(self, filter),
+            ProcessHit::Sort(key) => super::set_sort(self, self.sort().clicked(key)),
+            ProcessHit::ToggleExpanded => super::toggle_process_expansion(self),
             ProcessHit::Row(_) | ProcessHit::None => return false,
         }
         true
@@ -1894,8 +2057,15 @@ impl StatsPanel {
 
     /// 鼠标离开了面板：悬停读数收掉
     fn on_leave(&self, w: f32) -> bool {
+        crate::tooltip::set_text(crate::overlay::hwnd(), None);
         let chart = trend_chart_rect(w as f64);
-        STATS.with(|slot| slot.borrow_mut().set_hover_target((chart.w, chart.h), None))
+        let mut view = self.view.get();
+        let changed = STATS.with(|slot| {
+            let state = slot.borrow();
+            view.set_hover_target(&state.history, (chart.w, chart.h), None)
+        });
+        self.view.set(view);
+        changed
     }
 
     fn on_wheel(&self, notches: f32, w: f32, h: f32) -> bool {
@@ -1912,12 +2082,15 @@ impl Panel for StatsPanel {
     }
 
     fn close(&self) {
-        STATS.with(|slot| slot.borrow_mut().set_hover_x(None));
+        crate::tooltip::set_text(crate::overlay::hwnd(), None);
+        let mut view = self.view.get();
+        view.hover_x = None;
+        self.view.set(view);
     }
 
     fn resize(&self, body: Rect, s: Scale) {
         self.geom.set(Some((body, s)));
-        crate::stats::update_layout();
+        relayout_panel(self);
     }
 
     fn render(&self, c: &Canvas, s: Scale, body: Rect) {
@@ -1928,7 +2101,7 @@ impl Panel for StatsPanel {
     fn mouse(&self, msg: Msg, x: f32, y: f32, body: Rect) -> bool {
         // 面板还没摆过（量字要用的缩放还没有）时什么都不接
         let Some((_, scale)) = self.geom.get() else { return false };
-        SCALE.with(|cell| cell.set(scale.0));
+        set_scale(scale.0);
         let (x, y, w, h) = (x - body.0, y - body.1, body.2, body.3);
         match msg {
             Msg::Move => self.on_move(x, y, w, h),
@@ -1953,9 +2126,10 @@ impl Panel for StatsPanel {
         if trend_range_hit(self.in_section(x, y, offset, 1, w), w as f64).is_some() {
             return true;
         }
+        let view = self.view.get();
         let (row_count, can_expand) = STATS.with(|slot| {
             let state = slot.borrow();
-            process_layout_counts_for(state.snapshot.as_ref(), state.filter, state.expanded)
+            process_layout_counts_for(state.snapshot.as_ref(), view.filter, view.expanded)
         });
         !matches!(
             process_hit(self.in_section(x, y, offset, 3, w), w as f64, row_count, can_expand),
@@ -1969,10 +2143,16 @@ impl Panel for StatsPanel {
 pub mod testing {
     use super::*;
 
+    /// 多窗口测试用：直接取指定主窗口的面板，不改变当前上下文
+    pub fn for_window(id: isize) -> &'static StatsPanel {
+        panel_for(id)
+    }
+
     fn counts() -> (usize, bool) {
+        let view = panel().view.get();
         STATS.with(|slot| {
             let state = slot.borrow();
-            process_layout_counts_for(state.snapshot.as_ref(), state.filter, state.expanded)
+            process_layout_counts_for(state.snapshot.as_ref(), view.filter, view.expanded)
         })
     }
 
@@ -1993,7 +2173,7 @@ pub mod testing {
     /// 第 `index` 个区段（0 总览、1 趋势、2 构成、3 进程）
     pub fn section(index: usize) -> Option<Rect> {
         let (body, _) = panel_geometry()?;
-        let frame = frames_for(body.2 as f64)[index];
+        let frame = frames_for(body.2 as f64, panel().view.get())[index];
         placed(index, Frame::new(0.0, 0.0, frame.w, frame.h))
     }
 
@@ -2033,6 +2213,13 @@ pub mod testing {
         placed(3, cell.cell)
     }
 
+    /// 进程区第 `index` 行（用于悬停 tooltip 的自检）
+    pub fn process_row(index: usize) -> Option<Rect> {
+        let (body, _) = panel_geometry()?;
+        let top = process_rows_top(body.2 as f64) + index as f64 * PROCESS_ROW_H;
+        placed(3, Frame::new(PAGE_INSET, top, body.2 as f64 - PAGE_INSET * 2.0, PROCESS_ROW_H))
+    }
+
     /// 进程区的「查看全部 / 收起」那一行；没有可展开的行时是 None
     pub fn expand() -> Option<Rect> {
         let (body, _) = panel_geometry()?;
@@ -2052,38 +2239,41 @@ pub mod testing {
 
     /// 鼠标指着趋势图时的横坐标（相对图表左端）；没指着是 None
     pub fn hover() -> Option<f64> {
-        STATS.with(|slot| slot.borrow().hover_x)
+        panel().view.get().hover_x
     }
 
     /// 此刻选着的时间档位
     pub fn current_trend_range() -> TrendRange {
-        STATS.with(|slot| slot.borrow().trend_range)
+        panel().view.get().trend_range
     }
 
     /// 此刻选着的进程筛选
     pub fn current_filter() -> ProcessFilter {
-        STATS.with(|slot| slot.borrow().filter)
+        panel().view.get().filter
     }
 
     /// 此刻的排序方式
     pub fn current_sort() -> ProcessSort {
-        STATS.with(|slot| slot.borrow().sort)
+        panel().view.get().sort
     }
 
     /// 进程区是不是展开着
     pub fn is_expanded() -> bool {
-        STATS.with(|slot| slot.borrow().expanded)
+        panel().view.get().expanded
     }
 
     /// 新建一个空白面板（离屏预览用，不动接在抽屉上的那一个）
     pub fn fresh() -> StatsPanel {
-        StatsPanel::new()
+        let panel = StatsPanel::new();
+        // 预览的 DashboardState 夹具也描述交互状态；复制到这份独立面板
+        STATS.with(|slot| panel.view.set(ViewState::from(&*slot.borrow())));
+        panel
     }
 
     /// 把面板的内容区摆好：`body` 是浮层（或画布）坐标里的内容区
     pub fn place(panel: &StatsPanel, body: Rect, s: Scale) {
         panel.geom.set(Some((body, s)));
-        SCALE.with(|cell| cell.set(s.0));
+        set_scale(s.0);
         lay_out(panel, body);
     }
 }
@@ -2771,15 +2961,41 @@ mod layout_tests {
 
     #[test]
     fn process_title_only_claims_top_consumers_for_memory_descending() {
-        let mut state = DashboardState::default();
+        let mut state = ViewState::default();
         state.expanded = false;
         state.sort = ProcessSort::BY_MEMORY;
-        assert_eq!(process_title(&state), "高占用进程");
+        assert_eq!(process_title(state), "高占用进程");
         state.sort = ProcessSort::BY_MEMORY.clicked(ProcessSortKey::Memory);
-        assert_eq!(process_title(&state), "进程明细");
+        assert_eq!(process_title(state), "进程明细");
         state.sort = ProcessSort::BY_MEMORY;
         state.expanded = true;
-        assert_eq!(process_title(&state), "进程明细");
+        assert_eq!(process_title(state), "进程明细");
+    }
+
+    #[test]
+    fn panels_keep_view_state_separate_for_each_window() {
+        let first = testing::for_window(0x51A7);
+        let second = testing::for_window(0x51A8);
+        assert!(std::ptr::eq(first, testing::for_window(0x51A7)));
+        assert!(!std::ptr::eq(first, second));
+
+        first.set_trend_range(TrendRange::FiveMinutes);
+        first.set_filter(ProcessFilter::Web);
+        first.set_sort(ProcessSort::BY_NAME);
+        first.toggle_expanded();
+        let mut view = first.view.get();
+        view.hover_x = Some(42.0);
+        first.view.set(view);
+        first.scroll.borrow_mut().jump(120.0, 100.0, 500.0);
+        *first.presented.borrow_mut() = Some(snapshot_for_test(100, 80 * MIB, &[]));
+
+        assert_eq!(second.view.get().trend_range, TrendRange::OneMinute);
+        assert_eq!(second.view.get().filter, ProcessFilter::All);
+        assert_eq!(second.view.get().sort, ProcessSort::BY_MEMORY);
+        assert!(!second.view.get().expanded);
+        assert_eq!(second.view.get().hover_x, None);
+        assert_eq!(second.scroll.borrow().offset(), 0.0);
+        assert!(second.presented.borrow().is_none());
     }
 
     #[test]
@@ -2865,27 +3081,28 @@ mod layout_tests {
 
     #[test]
     fn hover_redraws_only_when_the_nearest_sample_changes() {
-        let mut state = DashboardState::default();
+        let mut history = TrendHistory::default();
         for (seconds, mb) in [(0, 100), (10, 110), (20, 125)] {
-            state.history.push(TrendSample {
+            history.push(TrendSample {
                 wall_time: UNIX_EPOCH + Duration::from_secs(seconds),
                 total_bytes: mb * MIB,
             });
         }
+        let mut state = ViewState::default();
         // 样本落在横轴 0 / 50 / 100 处。
         let chart = (100.0, 50.0);
         assert!(
-            state.set_hover_target(chart, Some(5.0)),
+            state.set_hover_target(&history, chart, Some(5.0)),
             "进入图表：出现读数"
         );
         assert!(
-            !state.set_hover_target(chart, Some(20.0)),
+            !state.set_hover_target(&history, chart, Some(20.0)),
             "同一个样本内移动"
         );
         assert_eq!(state.hover_x, Some(20.0), "仍记录最新位置供下次比较");
-        assert!(state.set_hover_target(chart, Some(35.0)), "跨到相邻样本");
-        assert!(state.set_hover_target(chart, None), "离开图表：清掉读数");
-        assert!(!state.set_hover_target(chart, None), "仍在图表外");
+        assert!(state.set_hover_target(&history, chart, Some(35.0)), "跨到相邻样本");
+        assert!(state.set_hover_target(&history, chart, None), "离开图表：清掉读数");
+        assert!(!state.set_hover_target(&history, chart, None), "仍在图表外");
         assert_eq!(state.hover_x, None);
     }
 
@@ -3060,7 +3277,7 @@ mod layout_tests {
         // 没滚动时，趋势区右上角的时间分段卡
         let cell = trend_range_segments(440.0)[2].cell;
         assert!(panel.on_down((cell.x + cell.w / 2.0) as f32, (frames[1].y + 18.0) as f32, 440.0, 300.0));
-        assert_eq!(STATS.with(|slot| slot.borrow().trend_range), TrendRange::FiveMinutes);
+        assert_eq!(panel.view.get().trend_range, TrendRange::FiveMinutes);
         // 往下卷三格（180）
         assert!(panel.on_wheel(-3.0, 440.0, 300.0));
         assert_eq!(panel.scroll.borrow().offset(), 180.0);
@@ -3068,18 +3285,18 @@ mod layout_tests {
         // 进程区标题行上的筛选
         let centers = process_filter_geometry(440.0).centers;
         assert!(panel.on_down(centers[2] as f32, scrolled(18.0), 440.0, 300.0));
-        assert_eq!(STATS.with(|slot| slot.borrow().filter), ProcessFilter::Web);
+        assert_eq!(panel.view.get().filter, ProcessFilter::Web);
         // 排序：点「名称」
         let sort = process_sort_geometry(440.0).cells[1].cell;
         assert!(panel.on_down((sort.x + sort.w / 2.0) as f32, scrolled(sort.y + sort.h / 2.0), 440.0, 300.0));
-        assert_eq!(STATS.with(|slot| slot.borrow().sort), ProcessSort::BY_NAME);
+        assert_eq!(panel.view.get().sort, ProcessSort::BY_NAME);
         // 「查看全部」那一行
         let expand_y = process_rows_top(440.0) + 5.0 * PROCESS_ROW_H + PROCESS_EXPAND_H / 2.0;
         assert!(panel.on_down(30.0, scrolled(expand_y), 440.0, 300.0));
-        assert!(STATS.with(|slot| slot.borrow().expanded));
+        assert!(panel.view.get().expanded);
         // 筛选换掉之后展开状态收回去：再点筛选「全部」
         assert!(panel.on_down(centers[0] as f32, scrolled(18.0), 440.0, 300.0));
-        assert!(!STATS.with(|slot| slot.borrow().expanded));
+        assert!(!panel.view.get().expanded);
         // 什么都没点着的地方
         assert!(!panel.on_down(30.0, scrolled(5.0), 440.0, 300.0));
     }
@@ -3091,10 +3308,10 @@ mod layout_tests {
         let inside = (frames[1].y + chart.y + 40.0) as f32;
         // 指到图表中间：悬停的横坐标是相对图表左端的
         assert!(panel.on_move(200.0, inside, 440.0, 300.0));
-        assert_eq!(STATS.with(|slot| slot.borrow().hover_x), Some(200.0 - 66.0));
+        assert_eq!(panel.view.get().hover_x, Some(200.0 - 66.0));
         // 图表左边（纵轴刻度那一列）
         assert!(panel.on_move(30.0, inside, 440.0, 300.0));
-        assert_eq!(STATS.with(|slot| slot.borrow().hover_x), None);
+        assert_eq!(panel.view.get().hover_x, None);
         // 离开面板：本来就没有读数，不算变化
         assert!(!panel.on_leave(440.0));
     }

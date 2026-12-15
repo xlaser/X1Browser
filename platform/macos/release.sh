@@ -64,7 +64,7 @@ run() {
 }
 
 app_version() {
-  sed -nE 's/^version *= *"([^"]+)"/\1/p' crates/shell-macos/Cargo.toml | head -n 1
+  sed -nE 's/^version *= *"([^"]+)"/\1/p' Cargo.toml | head -n 1
 }
 
 # 钥匙串里所有有效的代码签名证书名，每行一个（不带引号）
@@ -267,7 +267,7 @@ main() {
   local arch
   [ "$(uname -s)" = "Darwin" ] || die "只能在 macOS 上运行"
   VERSION="$(app_version)"
-  [ -n "${VERSION}" ] || die "读不到版本号：crates/shell-macos/Cargo.toml"
+  [ -n "${VERSION}" ] || die "读不到版本号：Cargo.toml 的 workspace.package"
   arch="$(uname -m)"
   ZIP="${STAGE}/X1Browser-${VERSION}-macos-${arch}.zip"
 

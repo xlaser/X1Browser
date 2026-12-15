@@ -47,7 +47,7 @@
 
 ### 发布（Developer ID 签名 + 公证）
 
-`./start.sh release`（即 `platform/macos/release.sh`）依次做：构建打包 → 用钥匙串里的 Developer ID Application 证书签名（开启 hardened runtime）→ 提交 Apple 公证 → 装订 → 本地校验 → 冒烟启动 → 打成 `target/release-macos/X1Browser-<版本>-macos-arm64.zip`。版本号取自 `crates/shell-macos/Cargo.toml`。日常运行的 `target/bundle/X1Browser.app` 不会被改动。
+`./start.sh release`（即 `platform/macos/release.sh`）依次做：构建打包 → 用钥匙串里的 Developer ID Application 证书签名（开启 hardened runtime）→ 提交 Apple 公证 → 装订 → 本地校验 → 冒烟启动 → 打成 `target/release-macos/X1Browser-<版本>-macos-arm64.zip`。版本号取自工作区根 `Cargo.toml` 的 `[workspace.package]`（macOS / Windows 两个壳都继承，起始页也用它）。日常运行的 `target/bundle/X1Browser.app` 不会被改动。
 
 首次使用要配一次公证凭据，脚本会引导并存进登录钥匙串（配置名 `x1browser-notary`），二选一：
 
@@ -136,18 +136,18 @@ platform/windows/make-dist.sh debug                    # debug（带控制台窗
 - 内存缓存配额滑块（超限按站点 LRU 驱逐，Cookies/IndexedDB 永不驱逐）、/dev/shm 扩容（pkexec）
 - 快捷键：Ctrl+T/W/L/Q/R/D、Ctrl+±/0、Alt+←/→、F5、F11、Ctrl+Tab
 
-**Windows**（Win32 壳，规则与 macOS 版一致，观感按 Windows 的习惯）：
-- 多标签：切换即时显示不重载、拖拽重排、中键关闭、页面链接/弹窗自动开新标签；标签栏兼作标题栏（右端最小化 / 最大化 / 关闭，空白处拖动窗口、双击缩放），标签太多时横向滚动
-- 快捷键：Ctrl+T/W/L/R/D/H/J、Ctrl+±/0 缩放、Ctrl+Tab / Ctrl+1..9 切换、Alt+←/→、F5（刷新）/ F6（地址栏）/ F11（全屏）
+**Windows**（64 位 Windows 原生壳，规则与 macOS 版一致，观感按 Windows 的习惯）：
+- 多标签 / 多窗口：切换即时显示不重载、拖拽重排、中键关闭、页面链接/弹窗自动开新标签；标签栏兼作标题栏（右端最小化 / 最大化 / 关闭，空白处拖动窗口、双击缩放）。标签太多时左锚定，收进 Chrome 式 chevron；多标签窗口撕离时有跟随指针的页面预览卡，单标签窗口不可撕离；标签可跨窗口合并，标签右键可移到新窗口 / 合并到窗口 / 关闭
+- 快捷键：Ctrl+T/W/L/R/D/H/J、Ctrl+Q 退出、Ctrl+, 设置、Ctrl+±/0 缩放、Ctrl+Tab / Ctrl+1..9 切换、Alt+←/→、F5（刷新）/ F6（地址栏）/ F11（全屏）
 - 地址栏和设置里的输入框：Ctrl+A 全选、Ctrl+退格 / Ctrl+Delete 删掉光标旁边的一个词（系统的单行输入框自己不认这几个键，壳补上的）
 - 收藏栏：常显，或鼠标移到地址栏上滑出（自动隐藏）；放不下的收进右端「»」菜单
-- 右侧抽屉（图钉固定后页面让位，否则浮在页面上）：历史（搜索、时间范围滑块、批量删除）、收藏（系统右键菜单）、下载、设置、状态统计；
+- 右侧抽屉（图钉固定后页面让位，否则浮在页面上）：历史（搜索、时间范围滑块、合并相同网站、100/200/500 分页、全部档热力条、批量删除）、收藏（系统右键菜单、按钮 tooltip、溢出菜单完整标题与图标）、下载、设置、状态统计；
   拖左缘调宽度时拖的过程中只画一条示意线，松手才改宽度（鼠标每动一下就重排，页面跟不上会拖出影子）
-- 设置：五张卡片（常规 / 缓存与下载 / 浏览器标识 / 广告过滤 / 隐私与性能），下拉和输入框是系统控件；浏览器标识可声明成 Chrome / Edge / Firefox（版本号自动跟上最新稳定版），「兼容站点」名单里的站点仍用系统标识（解决 Cloudflare 验证）
+- 设置：五张卡片（常规 / 缓存与下载 / 浏览器标识 / 广告过滤 / 隐私与性能），下拉和输入框是系统控件；浏览器标识可声明成 Chrome / Edge / Firefox（版本号自动跟上最新稳定版），「兼容站点」名单里的站点仍用系统标识（解决 Cloudflare 验证）；隐私卡支持历史黑名单（不记历史、保存时清已有记录，Cookie 可保留）
 - 状态：工具栏的仪表盘按钮——浏览器本体和 WebView2 各进程（主进程 / GPU / 辅助 / 沙箱助手 / 页面进程）的专用提交内存，总量趋势图、构成占比、进程排行；开着时 2 秒、关着时 10 秒采样，只重绘变了的那一块。
   字号比 macOS 版大两档（100% 缩放的 1080p 屏上看得清）；界面文字和图标都按 ClearType 画
 - 广告过滤：复用 uBO/EasyList 的 ABP 规则——每个网络请求发出前先由壳判定，命中的回一个空响应，元素隐藏靠注入样式；四个完整订阅随包分发（离线开箱即用），订阅地址与自定义规则可配置，可手动更新
-- 下载：交给系统 WebView2 下（自带 Cookie、代理、浏览器标识，blob: 也能下），壳只管列表——日期分组、进度与速度、取消、中断后继续、点文件名打开、在资源管理器中显示
+- 下载：交给系统 WebView2 下（自带 Cookie、代理、浏览器标识，blob: 也能下），壳只管列表——日期分组、进度与速度、取消后可继续（可恢复暂停）、中断后续传、点文件名打开、在资源管理器中显示
 - 网站图标：标签页图标 + 站点图标库（收藏夹 / 收藏栏 / 历史共用，加密存储）
 - 隐私模式（默认）：每个标签的页面数据只在内存里（InPrivate），重启清空；可选「内存模式加密保存 Cookie」，登录态写进 AES-256-CBC+HMAC 加密的 `cookies.enc`
 - 后台标签休眠：长时间没看的后台标签关掉页面、释放内存，切回时重新加载（可关）
@@ -168,7 +168,9 @@ platform/windows/make-dist.sh debug                    # debug（带控制台窗
   所以状态面板里的页面进程按进程列出，不像 macOS 版那样归到各个标签名下。
 - **Windows 没有安装包和代码签名**：`target/dist/windows/X1Browser/` 是免安装目录，拷走即用；
   没签名的 exe 从网上下载后首次运行会有 SmartScreen 提示。
-- **Windows 每次启动都是新窗口**：不像 macOS 的 `open` 会切到已经开着的那个。
+- **Windows 撕离/合并按地址重载**：多窗口共用同一 UI 线程和 WebView2 环境；标签撕离或合并时不搬 COM 对象，按原地址在新窗口重新加载，标题和已取到的站点图标保留。
+- **Windows 清理白名单只对 Cookie 生效**：WebView2 的磁盘缓存清理接口不支持按域名排除，因此「清缓存」不能像 macOS 那样保留白名单站点的磁盘缓存。
+- **Windows 单实例激活**：再次启动会还原并置前已有窗口；多窗口仍可通过撕离、合并创建。
 
 ## 目录结构
 

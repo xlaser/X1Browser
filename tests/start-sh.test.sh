@@ -5,7 +5,7 @@
 set -uo pipefail   # 不加 -e：某个用例失败后要继续跑完再汇总
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 S="${DIR}/start.sh"
-VERSION="$(sed -nE 's/^version *= *"([^"]+)"/\1/p' "${DIR}/crates/shell-macos/Cargo.toml" | head -n 1)"
+VERSION="$(sed -nE 's/^version *= *"([^"]+)"/\1/p' "${DIR}/Cargo.toml" | head -n 1)"
 PASS=0
 FAIL=0
 
@@ -95,7 +95,7 @@ echo "== 清理：在临时副本里真的删除 =="
 SANDBOX="$(mktemp -d)"
 mkdir -p "${SANDBOX}/crates/shell-macos" "${SANDBOX}/platform/macos"
 mkdir -p "${SANDBOX}/target/bundle" "${SANDBOX}/target/release-macos" "${SANDBOX}/target/debug"
-printf '[package]\nname = "shell-macos"\nversion = "9.9.9"\n' > "${SANDBOX}/crates/shell-macos/Cargo.toml"
+printf '[workspace.package]\nversion = "9.9.9"\n' > "${SANDBOX}/Cargo.toml"
 cp "${S}" "${SANDBOX}/start.sh"
 
 out="$(printf '1\ny\n' | bash "${SANDBOX}/start.sh" clean)"; rc=$?

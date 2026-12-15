@@ -772,8 +772,9 @@ fn finish(b: &mut Item) {
 /// `op` 是 None 时是用户取消后系统一直没改状态、轮询自己收的尾
 fn interrupt(b: &mut Item, op: Option<&ICoreWebView2DownloadOperation>, reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) {
     let cancelled = b.cancelled || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
-    let resumable = !cancelled
-        && op.is_some_and(|op| {
+    // 用户取消也可能能续传：macOS 保留续传数据，这里同样按 WebView2 实际能力判断，
+    // 不再把「用户取消」直接当成终局
+    let resumable = op.is_some_and(|op| {
             let mut can = windows::core::BOOL(0);
             unsafe { op.CanResume(&mut can) }.is_ok() && can.as_bool()
         });
@@ -905,8 +906,10 @@ pub fn cancel_item(id: u64) {
                 b.cancel_at = Some(Instant::now());
             }
             if let Some(op) = op {
+                // 用户「取消」用可恢复暂停，而不是 Cancel：Pause 保留半截数据和 Resume 能力，
+                // 列表里才能像 macOS 一样出现「继续」
                 unsafe {
-                    let _ = op.Cancel();
+                    let _ = op.Pause();
                 }
             }
         }

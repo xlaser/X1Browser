@@ -14,7 +14,7 @@ use crate::tabbar;
 use crate::win::Scale;
 use lite_core::bookmarks::Bookmark;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 
 /// 顶部一条（「添加当前页」「编辑」）
@@ -120,12 +120,19 @@ pub struct BookmarksPanel {
 }
 
 thread_local! {
-    static PANEL: &'static BookmarksPanel = Box::leak(Box::new(BookmarksPanel::new()));
+    static PANELS: RefCell<HashMap<isize, &'static BookmarksPanel>> = RefCell::new(HashMap::new());
 }
 
-/// 收藏面板（进程里就这一个，随抽屉开合复用）
+/// 收藏面板（每个主窗口一个，实例随进程存在）
 pub fn panel() -> &'static BookmarksPanel {
-    PANEL.with(|p| *p)
+    panel_for(crate::window::context_id())
+}
+
+fn panel_for(id: isize) -> &'static BookmarksPanel {
+    PANELS.with(|panels| {
+        let mut panels = panels.borrow_mut();
+        *panels.entry(id).or_insert_with(|| Box::leak(Box::new(BookmarksPanel::new())))
+    })
 }
 
 impl BookmarksPanel {
@@ -700,6 +707,11 @@ impl Panel for BookmarksPanel {
 #[doc(hidden)]
 pub mod testing {
     use super::*;
+
+    /// 多窗口测试用：直接取指定主窗口的面板，不改变当前上下文
+    pub fn for_window(id: isize) -> &'static BookmarksPanel {
+        panel_for(id)
+    }
 
     pub fn editing() -> bool {
         panel().editing.get()

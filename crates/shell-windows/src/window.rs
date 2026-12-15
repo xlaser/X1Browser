@@ -13,13 +13,15 @@ use crate::gfx::{self, Canvas, Font};
 use crate::overlay;
 use crate::shell::{self, Action};
 use crate::tabbar::{self, Target};
+use crate::tear_preview;
 use crate::toolbar::{self, Hit};
 use crate::win::{self, Scale};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM, ERROR_ALREADY_EXISTS};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
@@ -27,7 +29,7 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, MonitorFromWindow, HDC, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, ScreenToClient,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -63,6 +65,10 @@ struct Ui {
     drag: Option<(usize, f32)>,
     /// 拖动时抓住的位置离标签左边缘多远
     drag_grab: f32,
+    /// 拖出标签栏上下缘后进入待撕离；回到栏内松手就取消
+    tear: bool,
+    /// 指针落在另一个窗口的标签栏上：(目标窗口, 插入下标)
+    merge_target: Option<(HWND, usize)>,
     /// 标签栏的横向滚动距离（逻辑像素）：标签放不下时用
     scroll: f32,
     /// F11 全屏
@@ -72,8 +78,6 @@ struct Ui {
     /// 「鼠标离开」的监视开着没有：客户区、非客户区（标签栏空白处报的是标题栏）各一份
     tracking_client: bool,
     tracking_nc: bool,
-    /// 看着「鼠标按在哪个窗口上」的钩子（见 mouse_hook）
-    mouse_hook: Option<HHOOK>,
 }
 
 impl Ui {
@@ -86,18 +90,26 @@ impl Ui {
             press_at: None,
             drag: None,
             drag_grab: 0.0,
+            tear: false,
+            merge_target: None,
             scroll: 0.0,
             fullscreen: false,
             saved_placement: None,
             tracking_client: false,
             tracking_nc: false,
-            mouse_hook: None,
         }
     }
 }
 
 thread_local! {
     static UI: RefCell<Ui> = RefCell::new(Ui::new());
+    /// 每个主窗口的 Ui：切窗时换出当前、换入目标，保持现有绘制和命中代码不用改
+    static UIS: RefCell<HashMap<isize, Ui>> = RefCell::new(HashMap::new());
+    static ADDRESSES: RefCell<HashMap<isize, HWND>> = RefCell::new(HashMap::new());
+    static INSTANCE: Cell<Option<HANDLE>> = const { Cell::new(None) };
+    /// 自检用进程专属互斥体，不能碰用户正在运行的正式实例
+    static TEST_INSTANCE: Cell<bool> = const { Cell::new(false) };
+    static MOUSE_HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static ADDRESS: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     // 自检定住的「指针底下压着哪个窗口」（None = 问系统），见 testing::pin_cursor_over
@@ -109,6 +121,42 @@ static LEAVE_NOTES: AtomicUsize = AtomicUsize::new(0);
 
 fn hwnd() -> HWND {
     WINDOW.with(Cell::get)
+}
+
+/// 当前主窗口的标识（也是各面板按窗口取实例的键）
+pub fn context_id() -> isize {
+    hwnd().0 as isize
+}
+
+/// 主窗口 / 浮层收到消息先切到所属窗口：Ui、地址栏、Shell、浮层和面板都按这个 ID 取。
+/// 同一个 UI 线程里只有当前上下文，切走前把当前状态存回各自的表
+pub fn set_context(hwnd: HWND) {
+    if hwnd.is_invalid() || context_id() == hwnd.0 as isize {
+        return;
+    }
+    let next = hwnd.0 as isize;
+    let previous = context_id();
+    UI.with_borrow_mut(|current| {
+        UIS.with_borrow_mut(|states| {
+            if previous != 0 {
+                states.insert(previous, std::mem::replace(current, Ui::new()));
+            }
+            *current = states.remove(&next).unwrap_or_else(Ui::new);
+        });
+    });
+    WINDOW.with(|slot| slot.set(hwnd));
+    ADDRESS.with(|slot| slot.set(ADDRESSES.with_borrow(|items| items.get(&next).copied().unwrap_or_default())));
+    MAIN_WINDOW.store(hwnd.0, Ordering::Relaxed);
+    shell::activate_window(hwnd);
+    address::set_context(next);
+    bookmark_bar::set_context(next);
+    overlay::set_context(next);
+}
+
+/// WM_CREATE 里地址栏建好之后登记：以后切回这个窗口时还原它的 EDIT 控件
+fn register_address(hwnd: HWND, edit: HWND) {
+    ADDRESSES.with_borrow_mut(|items| items.insert(hwnd.0 as isize, edit));
+    ADDRESS.with(|slot| slot.set(edit));
 }
 
 /// 主窗口的句柄，哪个线程都问得到。thread_local 那一份只有主线程有：后台线程要给主线程捎话
@@ -202,9 +250,9 @@ pub fn content_changed() {
     win::invalidate(hwnd());
 }
 
-/// 页面的地址写进地址栏。用户正在输入时不碰
+/// 页面的地址写进地址栏。用户改过、还没提交时不碰
 pub fn set_address(text: &str) {
-    if address::focused() {
+    if address::user_editing() {
         return;
     }
     replace_address(text);
@@ -216,7 +264,9 @@ pub fn replace_address(text: &str) {
     if edit.is_invalid() || win::window_text(edit) == text {
         return;
     }
+    address::programmatic(true);
     win::set_window_text(edit, text);
+    address::programmatic(false);
     // 没有内容时把控件藏起来，底板上画提示
     show_address(edit, !text.is_empty());
     if !address::focused() {
@@ -242,8 +292,19 @@ pub fn focus_page() {
     });
 }
 
-/// 焦点交给地址栏（全选）：Ctrl+L、点地址栏、页面里按 Tab 走到头
+/// 焦点交给地址栏：控件第一次拿到焦点时自己会全选（点地址栏底板、页面里按 Tab 走到头）；
+/// 已经聚焦时不动光标位置
 pub fn focus_address() {
+    focus_address_inner(false);
+}
+
+/// 焦点交给地址栏，并且一定全选：新标签、Ctrl+L、刚启动——接着敲的地址是替换而不是接在前面。
+/// 焦点本来就在地址栏上时不会再有 WM_SETFOCUS，控件「聚焦时全选」那一下轮不到，得自己补
+pub fn focus_address_all() {
+    focus_address_inner(true);
+}
+
+fn focus_address_inner(select_all_anyway: bool) {
     let edit = address_hwnd();
     if edit.is_invalid() || fullscreen() {
         return;
@@ -251,10 +312,15 @@ pub fn focus_address() {
     // 没有内容时控件是藏着的：藏着的窗口拿不到焦点，先显示
     show_address(edit, true);
     win::set_focus(edit);
+    if select_all_anyway && address::focused() {
+        address::select_all(edit);
+    }
 }
 
 /// 地址栏拿到 / 失去焦点（address.rs 调用）
 pub fn address_focus(focused: bool) {
+    // 焦点进出都是一次新的编辑：聚焦时全选还没输入，失焦后由 address_blur 还原
+    address::end_edit();
     chrome_changed();
     if !focused {
         shell::address_blur();
@@ -272,6 +338,35 @@ fn show_address(edit: HWND, show: bool) {
     }
 }
 
+/// 第二次启动：已有实例就把它的主窗口还原并置前，返回 true；否则留下互斥体，按新实例启动
+pub fn activate_existing() -> bool {
+    let testing = TEST_INSTANCE.with(Cell::get) || std::env::var_os("LITE_SELFTEST_DIR").is_some();
+    let name = if testing {
+        format!("Local\\X1Browser-selftest-{}", std::process::id())
+    } else {
+        "Local\\X1Browser".to_string()
+    };
+    let name = win::wide(&name);
+    let handle = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())).unwrap_or_default() };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // 自检只验证互斥语义，不能 FindWindow 到正式实例，也不能把隐藏窗还原上屏
+        if testing {
+            return true;
+        }
+        if let Ok(hwnd) = unsafe { FindWindowW(CLASS_NAME, PCWSTR::null()) } {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            return true;
+        }
+        // 互斥体还在但窗口还没建出来：当作新实例，不抢已有实例的启动过程
+        return false;
+    }
+    INSTANCE.with(|slot| slot.set(Some(handle)));
+    false
+}
+
 /// 建窗口；初始地址（命令行参数）由 shell 打开。失败返回 false。
 /// `show`：false = 窗口留在后台不上屏（给自检用）
 pub fn create(initial: Option<String>, show: bool) -> bool {
@@ -283,9 +378,9 @@ pub fn create(initial: Option<String>, show: bool) -> bool {
         lpszClassName: CLASS_NAME,
         ..Default::default()
     };
-    if unsafe { RegisterClassExW(&class) } == 0 {
-        eprintln!("[window] 注册窗口类失败");
-        return false;
+    // 类已经注册过时 RegisterClassExW 返回 0；多窗口要允许继续建，真正建窗失败再由 CreateWindowExW 报
+    unsafe {
+        let _ = RegisterClassExW(&class);
     }
     let s = Scale(unsafe { GetDpiForSystem() } as f32 / 96.0);
     let hwnd = match unsafe {
@@ -325,14 +420,16 @@ pub fn create(initial: Option<String>, show: bool) -> bool {
         return true;
     }
     win::show_window(hwnd, SW_SHOW);
-    // 起始页是空白的：下一步多半是输地址，焦点放地址栏
-    focus_address();
+    // 起始页是空白的：下一步多半是输地址，焦点放地址栏（整段选中，直接敲就是替换）
+    focus_address_all();
     true
 }
 
 // ---- 窗口过程 ----
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // 每条消息先找回它属于哪个窗口；回调可能在另一个窗口刚操作过之后到达
+    set_context(hwnd);
     if log_mouse() > 0 {
         note_mouse_msg(msg, wp, lp);
     }
@@ -346,18 +443,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             return hit;
         }
         WM_CREATE => {
-            WINDOW.with(|w| w.set(hwnd));
             MAIN_WINDOW.store(hwnd.0, Ordering::Relaxed);
             // 建窗口时客户区已经是最终大小：地址栏一建出来就放在它该在的位置上
             let scale = Scale::for_window(hwnd);
             let (w, _) = win::client_size(hwnd);
             let edit = address::create(hwnd, scale, toolbar::address_edit_rect(scale.logical(w)));
-            ADDRESS.with(|a| a.set(edit));
+            register_address(hwnd, edit);
             shell::create(hwnd, edit);
             // 浮层盖在页面上面：抽屉、状态提示画在它上面
             overlay::create(hwnd);
             win::set_timer(hwnd, TIMER_POLL, 300);
-            UI.with_borrow_mut(|ui| ui.mouse_hook = install_mouse_hook());
+            if MOUSE_HOOK.with(Cell::get).is_none() {
+                MOUSE_HOOK.with(|slot| slot.set(install_mouse_hook()));
+            }
             return win::OK;
         }
         WM_CLOSE => {
@@ -370,16 +468,36 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             win::kill_timer(hwnd, TIMER_POLL);
             win::kill_timer(hwnd, TIMER_STATUS);
             win::kill_timer(hwnd, TIMER_BAR);
-            if let Some(hook) = UI.with_borrow_mut(|ui| ui.mouse_hook.take()) {
-                unsafe {
-                    let _ = UnhookWindowsHookEx(hook);
-                }
-            }
-            // 面板收尾要用到壳，排在壳销毁之前
+            // 面板和撕离预览收尾要用到壳，排在壳销毁之前
+            tear_preview::cancel();
             overlay::shutdown();
             shell::shutdown();
-            unsafe { PostQuitMessage(0) };
+            // 还有其它窗口时只关自己，不把进程的消息循环退出；最后一个窗口才收钩子和消息循环
+            if shell::all_shells().is_empty() {
+                if let Some(hook) = MOUSE_HOOK.with(|slot| slot.take()) {
+                    unsafe {
+                        let _ = UnhookWindowsHookEx(hook);
+                    }
+                }
+                unsafe { PostQuitMessage(0) };
+            }
             return win::OK;
+        }
+        WM_NCDESTROY => {
+            let result = unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+            ADDRESSES.with_borrow_mut(|items| {
+                items.remove(&(hwnd.0 as isize));
+            });
+            // WM_DESTROY 之后还有这条最后消息。入口的 set_context(hwnd) 已切到无效窗，
+            // 必须再交还存活窗；否则下一次 quit 会投给已销毁句柄
+            if let Some(next) = shell::all_shells().first() {
+                set_context(next.hwnd);
+            }
+            // set_context 会把 previous 存回 UIS，所以无效窗必须在这之后再删
+            UIS.with_borrow_mut(|states| {
+                states.remove(&(hwnd.0 as isize));
+            });
+            return result;
         }
         // 整个窗口画进内存位图再贴上去，背景不用系统擦
         WM_ERASEBKGND => return LRESULT(1),
@@ -427,6 +545,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_ACTION => {
             shell::run(wp.0 as u32, lp.0 as i64);
+            return win::OK;
+        }
+        // 地址栏的内容有更新（EN_UPDATE = 0x0400）：用户改过才标记编辑状态，
+        // 程序写地址由 replace_address 用 address::programmatic 隔开
+        WM_COMMAND if HWND(lp.0 as isize as *mut c_void) == address_hwnd() && (wp.0 >> 16) & 0xFFFF == 0x0400 => {
+            address::note_update();
             return win::OK;
         }
         // 地址栏控件问「文字画成什么颜色、背景刷什么」
@@ -491,6 +615,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if over {
                 toggle_maximize(hwnd);
             }
+            return win::OK;
+        }
+        WM_RBUTTONDOWN => {
+            on_right_down(hwnd, win::pos(lp));
             return win::OK;
         }
         WM_MBUTTONUP => {
@@ -563,7 +691,7 @@ fn on_nchittest(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
         // 最大化时不留调整边：标签栏上除了按钮和标签，拖任何一处空白都应该能「拖下来」
         return match tabbar::target_for(lx, ly, n, width, scroll) {
             Target::Maximize => win::lresult(HTMAXBUTTON as i32),
-            Target::Tab(_) | Target::Close(_) | Target::Plus | Target::Minimize | Target::CloseWindow => {
+            Target::Tab(_) | Target::Close(_) | Target::Plus | Target::Chevron | Target::Minimize | Target::CloseWindow => {
                 win::lresult(HTCLIENT as i32)
             }
             Target::None => win::lresult(HTCAPTION as i32),
@@ -580,7 +708,7 @@ fn on_nchittest(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
     match tabbar::target_for(lx, ly, n, width, scroll) {
         // 标签、关闭 ×、「+」、最小化 / 关闭：普通客户区消息，自己处理
-        Target::Tab(_) | Target::Close(_) | Target::Plus | Target::Minimize | Target::CloseWindow => {
+        Target::Tab(_) | Target::Close(_) | Target::Plus | Target::Chevron | Target::Minimize | Target::CloseWindow => {
             win::lresult(HTCLIENT as i32)
         }
         // Win11 悬停在 HTMAXBUTTON 上会弹贴靠布局；点击走非客户区消息，见窗口过程
@@ -618,9 +746,11 @@ fn draw(c: &Canvas, hwnd: HWND, w: i32, h: i32) {
     }
     let s = Scale::for_window(hwnd);
     let width = s.logical(w);
-    let (hover_tab, pressed_tab, drag, scroll, hover_tool, pressed_tool) = UI.with_borrow(|ui| {
-        (ui.hover_tab, ui.pressed_tab, ui.drag, ui.scroll, ui.hover_tool, ui.pressed_tool)
+    let (hover_tab, pressed_tab, drag, scroll, hover_tool, pressed_tool, tear) = UI.with_borrow(|ui| {
+        (ui.hover_tab, ui.pressed_tab, ui.drag, ui.scroll, ui.hover_tool, ui.pressed_tool, ui.tear)
     });
+    // 栏外由独立预览卡画；源窗口里不再残留一个被裁剪的标签头
+    let drag = if tear { None } else { drag };
     let (titles, icons, current) = shell::tab_views();
     let views: Vec<tabbar::TabView> = titles
         .iter()
@@ -710,7 +840,8 @@ fn where_is(hwnd: HWND, x: f32, y: f32) -> (Target, Hit) {
     }
     if y < tabbar::TABBAR_H {
         let (n, width, scroll) = tab_geometry(hwnd);
-        return (tabbar::target_for(x, y, n, width, scroll), Hit::None);
+        let current = shell::tab_titles().1;
+        return (tabbar::target_for_active(x, y, n, width, scroll, current), Hit::None);
     }
     if y < tabbar::TABBAR_H + toolbar::TOOLBAR_H {
         let (_, width, _) = tab_geometry(hwnd);
@@ -728,6 +859,40 @@ fn tool_enabled(tool: toolbar::Tool) -> bool {
     }
 }
 
+/// 拖出标签栏上下缘多少像素后进入待撕离（macOS 的 TEAR_THRESHOLD 对应值）
+const TEAR_THRESHOLD: f32 = 12.0;
+
+/// 客户区的逻辑坐标 → 屏幕坐标。合成自检消息和真实鼠标消息都能走这里
+fn screen_point(hwnd: HWND, x: f32, y: f32) -> POINT {
+    let s = Scale::for_window(hwnd);
+    let mut pt = POINT { x: s.px(x), y: s.px(y) };
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut pt);
+    }
+    pt
+}
+
+/// 拖动中的标签是否落在另一个窗口的标签栏上；返回目标窗口和插入下标
+fn merge_target_at(hwnd: HWND, x: f32, y: f32) -> Option<(HWND, usize)> {
+    let point = screen_point(hwnd, x, y);
+    for sh in shell::all_shells() {
+        if sh.hwnd == hwnd {
+            continue;
+        }
+        let s = Scale::for_window(sh.hwnd);
+        let (w, _) = win::client_size(sh.hwnd);
+        let origin = screen_point(sh.hwnd, 0.0, 0.0);
+        let bar_h = s.px(tabbar::TABBAR_H);
+        if point.x >= origin.x && point.x < origin.x + w && point.y >= origin.y && point.y < origin.y + bar_h {
+            let n = sh.tabs.borrow().len();
+            let scroll = 0.0;
+            let x = s.logical(point.x - origin.x);
+            return Some((sh.hwnd, tabbar::drop_index(x, n, s.logical(w), scroll)));
+        }
+    }
+    None
+}
+
 /// 鼠标移动：`at` 是这次事件的位置（逻辑坐标）。「离开」的监视由窗口过程按消息来登记（见 track_leave）
 fn on_mouse_move(hwnd: HWND, at: Option<(f32, f32)>) {
     let Some((x, y)) = at else { return };
@@ -743,6 +908,7 @@ fn on_mouse_move(hwnd: HWND, at: Option<(f32, f32)>) {
     }
     let (n, width, scroll) = tab_geometry(hwnd);
     let mut changed = false;
+    let mut preview = None;
     UI.with_borrow_mut(|ui| {
         if ui.hover_tab != target {
             ui.hover_tab = target;
@@ -752,32 +918,45 @@ fn on_mouse_move(hwnd: HWND, at: Option<(f32, f32)>) {
             ui.hover_tool = tool;
             changed = true;
         }
-        // 按住标签移动超过阈值才算拖
+        // 按住标签移动超过阈值才算拖；单标签窗没有可撕离的另一张标签
         if let Some((idx, sx, sy)) = ui.press_at {
             let moved = (x - sx) * (x - sx) + (y - sy) * (y - sy);
             if moved >= tabbar::DRAG_THRESHOLD * tabbar::DRAG_THRESHOLD {
-                let w = tabbar::tab_width(n, width);
-                let left = tabbar::tab_left(idx, n, width, scroll);
-                ui.drag_grab = (sx - left).clamp(0.0, w - 1.0);
-                ui.drag = Some((idx, left));
                 ui.press_at = None;
-                changed = true;
+                if n > 1 {
+                    let w = tabbar::tab_width(n, width);
+                    let left = tabbar::tab_left(idx, n, width, scroll);
+                    ui.drag_grab = (sx - left).clamp(0.0, w - 1.0);
+                    ui.drag = Some((idx, left));
+                    changed = true;
+                }
             }
         }
         if let Some((idx, _)) = ui.drag {
-            // 标签跟着鼠标走；它的中心进了哪个槽位，其余标签就让位
             let left = x - ui.drag_grab;
-            let w = tabbar::tab_width(n, width);
-            let to = tabbar::drop_index(left + w / 2.0, n, width, scroll);
-            if to != idx {
-                shell::with_shell(|sh| sh.move_tab(idx, to));
-                ui.drag = Some((to, left));
+            ui.drag = Some((idx, left));
+            // 先判跨窗合并 / 拖出撕离：进入这两种状态后不再做源窗内的重排
+            ui.merge_target = merge_target_at(hwnd, x, y);
+            ui.tear = ui.merge_target.is_some() || y < -TEAR_THRESHOLD || y > tabbar::TABBAR_H + TEAR_THRESHOLD;
+            if ui.tear {
+                preview = Some((idx, screen_point(hwnd, x, y), ui.drag_grab));
             } else {
-                ui.drag = Some((idx, left));
+                // 标签跟着鼠标走；它的中心进了哪个槽位，其余标签就让位
+                let w = tabbar::tab_width(n, width);
+                let to = tabbar::drop_index(left + w / 2.0, n, width, scroll);
+                if to != idx {
+                    shell::with_shell(|sh| sh.move_tab(idx, to));
+                    ui.drag = Some((to, left));
+                }
             }
             changed = true;
         }
     });
+    if let Some((index, point, grab)) = preview {
+        tear_preview::update(hwnd, index, point, grab);
+    } else {
+        tear_preview::cancel();
+    }
     if changed {
         chrome_changed();
     }
@@ -969,13 +1148,22 @@ fn on_left_down(hwnd: HWND, at: (i32, i32)) {
 }
 
 fn on_left_up(hwnd: HWND, at: (i32, i32)) {
-    let (pressed_tab, pressed_tool, dragged) =
-        UI.with_borrow(|ui| (ui.pressed_tab, ui.pressed_tool, ui.drag.is_some()));
+    let (pressed_tab, pressed_tool, dragged, tear, merge) = UI.with_borrow(|ui| (ui.pressed_tab, ui.pressed_tool, ui.drag, ui.tear, ui.merge_target));
+    tear_preview::cancel();
     // 释放捕获会送来 WM_CAPTURECHANGED，把按下状态清掉
     unsafe {
         let _ = ReleaseCapture();
     }
-    if dragged {
+    if let Some((index, _)) = dragged {
+        // 先合并到另一个窗口的标签栏；其次是栏外撕离。回到栏内松手只保留重排结果
+        if let Some((target, _)) = merge {
+            shell::merge_tab_into(index, target);
+        } else if tear {
+            let (_, y) = point_logical(hwnd, at.0, at.1);
+            if y < 0.0 || y > tabbar::TABBAR_H {
+                shell::tear_off_tab(index);
+            }
+        }
         chrome_changed();
         return;
     }
@@ -991,11 +1179,14 @@ fn on_left_up(hwnd: HWND, at: (i32, i32)) {
 }
 
 fn reset_press() {
+    tear_preview::cancel();
     UI.with_borrow_mut(|ui| {
         ui.pressed_tab = Target::None;
         ui.pressed_tool = Hit::None;
         ui.press_at = None;
         ui.drag = None;
+        ui.tear = false;
+        ui.merge_target = None;
     });
 }
 
@@ -1011,10 +1202,95 @@ fn activate_tab_target(hwnd: HWND, target: Target) {
         Target::Plus => {
             shell::with_shell(|sh| sh.new_tab(lite_core::url::START_URL, true));
         }
+        Target::Chevron => popup_tab_overflow(hwnd),
         Target::Minimize => win::show_window(hwnd, SW_MINIMIZE),
         Target::Maximize => toggle_maximize(hwnd),
         Target::CloseWindow => quit(),
         Target::None => {}
+    }
+}
+
+/// 溢出收纳 chevron：弹出放不下的标签，选中后移到最左并切过去
+fn popup_tab_overflow(hwnd: HWND) {
+    let (n, width, _) = tab_geometry(hwnd);
+    let visible = tabbar::visible_tabs(n, width);
+    if visible >= n {
+        return;
+    }
+    let titles = shell::tab_titles().0;
+    let nodes: Vec<win::MenuNode> = (visible..n)
+        .map(|i| {
+            let title = titles.get(i).filter(|t| !t.is_empty()).map_or("新标签页", String::as_str);
+            win::MenuNode::item(title, i as u32 + 1)
+        })
+        .collect();
+    let Some((x, _)) = tabbar::chevron_rect(n, width) else { return };
+    let s = Scale::for_window(hwnd);
+    let mut pt = POINT { x: s.px(x), y: s.px(tabbar::TABBAR_H) };
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut pt);
+    }
+    if let Some(picked) = win::popup_menu_tree(&nodes, (pt.x, pt.y), hwnd) {
+        shell::select_overflow_tab(picked as usize - 1);
+    }
+}
+
+/// 标签右键：目前先有关闭；撕离 / 合并到其它窗口在实现多窗口后加入同一菜单
+fn on_right_down(hwnd: HWND, at: (i32, i32)) {
+    let (x, y) = point_logical(hwnd, at.0, at.1);
+    let index = match where_is(hwnd, x, y).0 {
+        Target::Tab(i) | Target::Close(i) if i >= 0 => i as usize,
+        _ => return,
+    };
+    let mut pt = POINT { x: at.0, y: at.1 };
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut pt);
+    }
+    let mut nodes = Vec::new();
+    // 下面的编号都对应「收到右键的这个窗口」的第 index 个标签
+    let others: Vec<(HWND, String)> = shell::all_shells()
+        .into_iter()
+        .filter(|sh| sh.hwnd != hwnd)
+        .map(|sh| {
+            // 标题取自那个窗口自己的标签数据，不去问它的窗口：同线程里 GetWindowText 会同步进
+            // 它的窗口过程，而窗口过程对每条消息都先切换「当前窗口」，菜单还没弹当前窗口就换了
+            let title = {
+                let tabs = sh.tabs.borrow();
+                tabs.get(sh.current.get()).map_or_else(String::new, |tab| tab.title.borrow().clone())
+            };
+            (sh.hwnd, if title.is_empty() { "X1 Browser".to_string() } else { title })
+        })
+        .collect();
+    if shell::tab_count() > 1 {
+        nodes.push(win::MenuNode::item("移到新窗口", 1));
+    }
+    if !others.is_empty() {
+        let items = others
+            .iter()
+            .enumerate()
+            .map(|(i, (_, title))| win::MenuNode::item(title.clone(), 100 + i as u32))
+            .collect();
+        nodes.push(win::MenuNode::menu("合并到窗口", items));
+    }
+    nodes.push(win::MenuNode::item("关闭标签", 2));
+    let Some(choice) = win::popup_menu_tree(&nodes, (pt.x, pt.y), hwnd) else {
+        return;
+    };
+    // 菜单是模态的：开着的时候别的窗口的定时器照跑，当前窗口早就不一定是这一个了。
+    // 动作必须落在收到右键的窗口上
+    set_context(hwnd);
+    match choice {
+        1 => {
+            shell::tear_off_tab(index);
+        }
+        2 => {
+            shell::with_shell(|sh| sh.close_tab(index));
+        }
+        other => {
+            if let Some((target, _)) = others.get((other - 100) as usize) {
+                shell::merge_tab_into(index, *target);
+            }
+        }
     }
 }
 
@@ -1113,7 +1389,10 @@ pub fn shortcut_for(vk: i32, ctrl: bool, shift: bool, alt: bool) -> Option<(Acti
         };
     }
     Some(match key {
-        b'T' => (Action::NewTab, 0),
+        // Ctrl+Shift+T 不是新建标签（恢复关闭标签还没实现）；不要把它当成 Ctrl+T
+        b'T' if !shift => (Action::NewTab, 0),
+        b'Q' => (Action::Quit, 0),
+        0xBC => (Action::ShowSettings, 0), // Ctrl+,：打开设置（对应 macOS 的 Cmd+,）
         b'W' => (Action::CloseCurrent, 0),
         b'L' => (Action::FocusAddress, 0),
         b'R' => (Action::Reload, 0),
@@ -1305,6 +1584,11 @@ pub mod testing {
         }
     }
 
+    /// 用进程专属的单实例互斥体，并把激活限制在自检进程内
+    pub fn isolate_instance() {
+        TEST_INSTANCE.with(|flag| flag.set(true));
+    }
+
     /// 建一个不上屏的窗口，打开初始地址
     pub fn hidden_window(initial: Option<String>) -> bool {
         create(initial, false)
@@ -1350,8 +1634,18 @@ pub mod testing {
         mouse_msg(WM_LBUTTONDOWN, x, y, MK_LBUTTON);
     }
 
+    /// 右键点一下（标签右键菜单走这条消息）
+    pub fn right_down(x: f32, y: f32) {
+        mouse_msg(WM_RBUTTONDOWN, x, y, 0);
+    }
+
     pub fn left_up(x: f32, y: f32) {
         mouse_msg(WM_LBUTTONUP, x, y, 0);
+    }
+
+    /// 相当于系统把鼠标捕获交给了别的窗口：撕离预览和按下状态都必须取消
+    pub fn capture_changed() {
+        mouse_msg(WM_CAPTURECHANGED, 0.0, 0.0, 0);
     }
 
     /// 在 (x, y) 点一下左键
@@ -1416,6 +1710,13 @@ pub mod testing {
         }
     }
 
+    /// 地址栏的编辑控件报了一次 EN_UPDATE：相当于用户刚刚改过文字（不是程序写入）
+    pub fn address_user_update() {
+        unsafe {
+            SendMessageW(hwnd(), WM_COMMAND, Some(WPARAM(0x0400 << 16)), Some(LPARAM(address().0 as isize)));
+        }
+    }
+
     /// 往地址栏送一个字符，就是敲键时 TranslateMessage 送出的那种消息：Ctrl+A 送来的是 0x01
     pub fn address_char(c: u32) {
         unsafe {
@@ -1475,9 +1776,19 @@ pub mod testing {
         (start as usize, end as usize)
     }
 
+    /// 地址栏的输入控件此刻有没有键盘焦点（隐藏的自检窗口里焦点去不了输入框，这时是 false）
+    pub fn address_focused() -> bool {
+        address::focused()
+    }
+
     /// 标签栏的滚动距离（逻辑像素）
     pub fn tab_scroll() -> f32 {
         UI.with_borrow(|ui| ui.scroll)
+    }
+
+    /// 销毁窗口的拖拽 / 悬停 / 全屏状态还留在缓存里没有（句柄复用时不能继承）
+    pub fn has_ui_state(window: HWND) -> bool {
+        UIS.with_borrow(|states| states.contains_key(&(window.0 as isize)))
     }
 
     /// 窗口客户区的逻辑宽度
@@ -1511,7 +1822,7 @@ pub mod testing {
 
     /// 鼠标钩子装上了没有（鼠标滑到地址栏上时收藏栏马上展开靠它）
     pub fn mouse_hook_installed() -> bool {
-        UI.with_borrow(|ui| ui.mouse_hook.is_some())
+        MOUSE_HOOK.with(Cell::get).is_some()
     }
 
     /// 主窗口
@@ -1670,6 +1981,9 @@ mod tests {
     fn ctrl_combos_are_browser_actions() {
         let ctrl = |k: i32| shortcut_for(k, true, false, false);
         assert_eq!(ctrl(b'T' as i32), Some((Action::NewTab, 0)));
+        assert_eq!(shortcut_for(b'T' as i32, true, true, false), None);
+        assert_eq!(ctrl(b'Q' as i32), Some((Action::Quit, 0)));
+        assert_eq!(ctrl(0xBC), Some((Action::ShowSettings, 0)));
         assert_eq!(ctrl(b'W' as i32), Some((Action::CloseCurrent, 0)));
         assert_eq!(ctrl(b'L' as i32), Some((Action::FocusAddress, 0)));
         assert_eq!(ctrl(b'R' as i32), Some((Action::Reload, 0)));

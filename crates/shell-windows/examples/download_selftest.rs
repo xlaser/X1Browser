@@ -399,7 +399,7 @@ fn main() {
         dump();
     }
 
-    // ---- 3. 取消是终局 ----
+    // ---- 3. 用户取消也能续传（按 WebView2 的 CanResume）----
     if let Some(row) = begin(&format!("{base}/slow.bin"), "慢速下载开始") {
         wait_row(row.id, 20_000, "慢速下载有进度", |r| r.state == State::Active && r.fraction.unwrap_or(0.0) > 0.1);
         check(
@@ -409,12 +409,12 @@ fn main() {
         ls(&dl, "下载进行中");
         downloads::cancel_item(row.id);
         wait_row(row.id, 5_000, "取消后停下来，记成「已取消」", |r| {
-            r.state == State::Halted { cancelled: true, resumable: false }
+            r.state == State::Halted { cancelled: true, resumable: true }
         });
-        check(row_of(row.id).is_some_and(|r| r.actions == [Action::Cancel]), "取消了的记录只剩「移除」，没有「继续」");
-        check(!dl.join("slow.bin").exists(), "取消后目标路径上没有文件：半截数据系统已经删了");
-        downloads::cancel_item(row.id);
-        support::wait(5_000, "再点一下：记录被移除", || row_of(row.id).is_none());
+        check(row_of(row.id).is_some_and(|r| r.actions.contains(&Action::Resume)), "取消的记录仍有「继续」按钮");
+        downloads::resume_item(row.id);
+        wait_row(row.id, 20_000, "取消后点「继续」：接着下完", |r| r.state == State::Done);
+        check(same_file(&dl.join(&row.filename), &reference("slow.bin")), "取消后续传的文件与服务器一致");
     } else {
         dump();
     }

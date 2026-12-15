@@ -11,7 +11,7 @@ use std::path::Path;
 use std::rc::Rc;
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-    ClearBrowsingDataCompletedHandler, ContainsFullScreenElementChangedEventHandler,
+    CapturePreviewCompletedHandler, ClearBrowsingDataCompletedHandler, ContainsFullScreenElementChangedEventHandler,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
     HistoryChangedEventHandler,
@@ -22,7 +22,9 @@ use webview2_com::{
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::core::{Interface, PCWSTR, PWSTR, BOOL};
-use windows::Win32::Foundation::{E_UNEXPECTED, HWND};
+use windows::Win32::Foundation::{E_UNEXPECTED, HGLOBAL, HWND};
+use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
 
 /// 注入的隐藏脚本：脚本的原文，和 WebView2 给它的 ID（异步回话才有；换规则时先撤掉旧的）
 #[derive(Default)]
@@ -321,6 +323,30 @@ fn open_popup(popup: Popup) {
     shell::finish_new_tab(Some(tab), Some(wv));
 }
 
+/// 把 CapturePreview 写进的内存流读出来。限制尺寸，异常页面/运行时不能把壳的内存吃光
+fn stream_bytes(stream: &IStream) -> Option<Vec<u8>> {
+    const MAX_PREVIEW_BYTES: usize = 32 * 1024 * 1024;
+    unsafe { stream.Seek(0, STREAM_SEEK_SET, None).ok()? };
+    let mut out = Vec::new();
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let mut read = 0u32;
+        let hr = unsafe {
+            stream.Read(buffer.as_mut_ptr().cast(), buffer.len() as u32, Some(&mut read))
+        };
+        if hr.is_err() {
+            return None;
+        }
+        if read == 0 {
+            return Some(out);
+        }
+        if out.len().saturating_add(read as usize) > MAX_PREVIEW_BYTES {
+            return None;
+        }
+        out.extend_from_slice(&buffer[..read as usize]);
+    }
+}
+
 impl WebView {
     fn new(controller: ICoreWebView2Controller) -> windows::core::Result<WebView> {
         let core = unsafe { controller.CoreWebView2()? };
@@ -528,6 +554,27 @@ impl WebView {
         unsafe { self.core.ExecuteScript(PCWSTR(w.as_ptr()), &handler).is_ok() }
     }
 
+    /// 异步抓取当前页面，PNG 字节在主线程交给 `done`。返回 false = 请求没发出去
+    pub fn capture_preview(&self, done: impl FnOnce(Option<Vec<u8>>) + 'static) -> bool {
+        let Ok(stream) = (unsafe { CreateStreamOnHGlobal(HGLOBAL(std::ptr::null_mut()), true) }) else {
+            return false;
+        };
+        let output = stream.clone();
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+            done(if result.is_ok() {
+                stream_bytes(&output)
+            } else {
+                None
+            });
+            Ok(())
+        }));
+        unsafe {
+            self.core
+                .CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler)
+                .is_ok()
+        }
+    }
+
     /// 清磁盘缓存。Cookie 不走这里：要按清理白名单逐条留，见 [`crate::cookies::clear_all`]。
     /// 各个页面共用同一份配置，在一个页面上清等于全清
     pub fn clear_cache(&self) {
@@ -647,8 +694,10 @@ fn wire(tab_id: u64, parent: HWND, wv: &WebView) -> windows::core::Result<()> {
                     let uri = take_pwstr(raw);
                     let mut user = BOOL(0);
                     args.IsUserInitiated(&mut user)?;
+                    // 新窗口请求要落到发起它的那个窗口，不是当前鼠标最后碰过的窗口
+                    shell::with_tab_shell(tab_id, |_| {});
                     let deferral = args.GetDeferral()?;
-                    let reserved = shell::reserve_new_tab(&uri, user.as_bool());
+                    let reserved = shell::with_tab_shell(tab_id, |_| shell::reserve_new_tab(&uri, user.as_bool())).flatten();
                     let (new_id, private) = (reserved.map(|(id, _)| id), reserved.map_or(false, |(_, p)| p));
                     let args = args.clone();
                     create_controller(parent, private, move |made| {

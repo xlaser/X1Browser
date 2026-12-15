@@ -6,9 +6,9 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$DIR"
 PROFILE="${1:-release}"
 
-# 版本号只写在一处：crates/shell-macos/Cargo.toml（release.sh 打 zip 时也读它）
-VERSION="$(sed -nE 's/^version *= *"([^"]+)"/\1/p' crates/shell-macos/Cargo.toml | head -n 1)"
-[ -n "${VERSION}" ] || { echo "读不到版本号: crates/shell-macos/Cargo.toml"; exit 1; }
+# 版本号只写在一处：工作区根 Cargo.toml 的 workspace.package（release.sh 打 zip 时也读它）
+VERSION="$(sed -nE 's/^version *= *"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+[ -n "${VERSION}" ] || { echo "读不到版本号: Cargo.toml"; exit 1; }
 
 case "$PROFILE" in
   release) cargo build --release -p shell-macos ;;

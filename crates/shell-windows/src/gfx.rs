@@ -729,6 +729,29 @@ impl Canvas {
         out
     }
 
+    /// 把画布内容复制成 Win32 位图（菜单图标用）。调用方负责 DeleteObject
+    pub fn hbitmap(&self) -> Option<HBITMAP> {
+        let buffer = self.buffer.as_ref()?;
+        unsafe {
+            let mut bitmap: *mut GpBitmap = std::ptr::null_mut();
+            if GdipCreateBitmapFromScan0(
+                self.width,
+                self.height,
+                buffer.width * 4,
+                PIXEL_FORMAT_ARGB,
+                Some(buffer.bits as *const u8),
+                &mut bitmap,
+            ) != Ok
+            {
+                return None;
+            }
+            let mut handle = HBITMAP::default();
+            let ok = GdipCreateHBITMAPFromBitmap(bitmap, &mut handle, 0xFFFF_FFFF) == Ok;
+            GdipDisposeImage(bitmap as *mut GpImage);
+            ok.then_some(handle)
+        }
+    }
+
     /// 把画好的这一帧贴到窗口
     pub fn bit(&self) {
         if let Some(buffer) = &self.buffer {
@@ -1024,6 +1047,14 @@ impl Image {
             GdipGetImageHeight(self.0 as *mut GpImage, &mut h);
         }
         (w, h)
+    }
+
+    /// 转成 Win32 位图句柄（系统菜单的网站图标用）。调用方负责 DeleteObject
+    pub fn hbitmap(&self) -> Option<HBITMAP> {
+        unsafe {
+            let mut handle = HBITMAP::default();
+            (GdipCreateHBITMAPFromBitmap(self.0, &mut handle, 0xFFFF_FFFF) == Ok).then_some(handle)
+        }
     }
 
     /// (x, y) 处的像素 (红, 绿, 蓝, 透明度)。读不出来是 None

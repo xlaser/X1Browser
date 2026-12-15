@@ -8,7 +8,8 @@
 //! - 点 ×、中键、Ctrl+W（投递的动作）都能关，关完选相邻的标签；
 //! - 按住标签拖过另一个，两个换位，当前标签还是原来那个；
 //! - 循环切换、按序号选中都对；
-//! - 标签多到放不下时可以滚动，切到的标签自动滚进可视范围，左边距不算标签；
+//! - 标签多到放不下时左锚定可见标签，其余收进 chevron；从菜单选中后移到最左，左边距不算标签；
+//! - 标签右键菜单能关闭标签；
 //! - 关掉最后一个标签，程序自己退出。
 //!
 //! 起因（左边距那条）：写测试时发现标签栏滚动之后，最左边 8 像素的留白会被判成滚出来的标签。
@@ -16,6 +17,7 @@
 mod support;
 
 use shell_windows::{shell, tabbar, tabbar::Target};
+use shell_windows::win::testing as win_test;
 use shell_windows::window::testing as ui;
 use support::check;
 use std::time::Duration;
@@ -59,6 +61,37 @@ fn main() {
     check(
         current().is_some_and(|c| c.url == start) && ui::address_text() == start,
         "新标签是起始页，地址栏同步",
+    );
+    // 新标签的地址栏整段选中：接着敲地址就是替换，不会接在 about:start 前后
+    check(
+        ui::address_selection() == (0, start.len()),
+        format!(
+            "新标签的地址栏整段选中（选区 {:?}，有焦点={}）",
+            ui::address_selection(),
+            ui::address_focused()
+        ),
+    );
+    // 起始页的页面引擎是异步接上的：接上、画完之后选区也不能丢
+    support::wait(20_000, "新标签的起始页加载完", || {
+        current().is_some_and(|c| c.url == start && !c.loading)
+    });
+    check(
+        ui::address_selection() == (0, start.len()),
+        format!(
+            "起始页加载完，地址栏仍然整段选中（选区 {:?}，有焦点={}）",
+            ui::address_selection(),
+            ui::address_focused()
+        ),
+    );
+    // 接着输入：第一个字就替换掉整段内容（启动后地址栏一直有焦点时，第一个新标签曾经是接在 about:start 前面）
+    ui::address_char(b'x' as u32);
+    check(ui::address_text() == "x", format!("新标签后直接输入：about:start 被替换（地址栏是「{}」）", ui::address_text()));
+    // Ctrl+L：地址栏已经有焦点、光标停在末尾时也整段选中
+    ui::post_action(shell::Action::FocusAddress, 0);
+    support::run_for(30);
+    check(
+        ui::address_selection() == (0, 1),
+        format!("地址栏已有焦点时 Ctrl+L 仍然整段选中（选区 {:?}）", ui::address_selection()),
     );
 
     // ---- 点标签体切换 ----
@@ -134,41 +167,34 @@ fn main() {
     support::run_for(30);
     check(index() == 1, "越界的序号收到最后一个");
 
-    // ---- 放不下：开到 30 个（每个 40 宽，一共 1200，超出标签区）----
+    // ---- 放不下：左锚定可见标签，其余收进 chevron ----
     for _ in 0..28 {
         new_tab();
     }
-    check(shell::testing::tab_count() == 30 && index() == 29, "开到 30 个标签，当前是最后一个");
-    let max = tabbar::max_scroll(30, width);
-    check(max > 0.0, "30 个标签放不下，需要滚动");
-    check(ui::tab_scroll() == max, "切到最后一个：标签栏滚到底");
-    // 滚轮向上：往回滚一格（一个标签的宽度）
-    ui::wheel(300.0, 18.0, 120);
-    let step = tabbar::tab_width(30, width);
-    check(
-        (ui::tab_scroll() - (max - step)).abs() < 0.01,
-        "滚轮向上一格，往回滚一个标签的宽度",
-    );
-    // 一直往上滚：停在开头
-    for _ in 0..20 {
-        ui::wheel(300.0, 18.0, 120);
-    }
-    check(ui::tab_scroll() == 0.0, "滚到头停在开头");
-    ui::wheel(300.0, 18.0, -120);
-    check(ui::tab_scroll() > 0.0, "滚轮向下：往后滚");
-    // 滚动之后，左边距不算标签（起因见文件头）
+    check(shell::testing::tab_count() == 30 && index() == 29, "开到 30 个标签，当前是最后一个（在隐藏菜单里）");
+    check(tabbar::visible_tabs(30, width) == 8, "可见标签只有最左的 8 个");
+    check(tabbar::max_scroll(30, width) == 0.0 && ui::tab_scroll() == 0.0, "左锚定：没有滚动偏移");
+    let (cx, cw) = tabbar::chevron_rect(30, width).expect("30 个标签有 chevron");
+    ui::move_to(cx + cw / 2.0, 18.0);
+    check(ui::hover().0 == Target::Chevron, "移到 chevron 上：命中溢出收纳");
     ui::move_to(tabbar::TAB_START - 4.0, 18.0);
-    check(ui::hover().0 == Target::None, "滚动之后左边距不算标签");
-    // 切到第一个：滚回开头；再切到最后一个：滚到底
-    ui::post_action(shell::Action::Select, 0);
-    support::run_for(30);
-    check(ui::tab_scroll() == 0.0, "切到第一个标签：滚回开头");
-    ui::post_action(shell::Action::Select, -1);
-    support::run_for(30);
-    check(ui::tab_scroll() == max, "切到最后一个标签：滚到底");
+    check(ui::hover().0 == Target::None, "左边距不算标签");
+    // 从隐藏菜单选最后一个（编号 = 下标 + 1）：移到最左并切过去
+    win_test::menu_choice(Some(30));
+    ui::click(cx + cw / 2.0, 18.0);
+    support::run_for(40);
+    win_test::menu_choice(None);
+    check(index() == 0 && urls().first().is_some_and(|u| u == &start), "从 chevron 选最后一个：移到最左并切过去");
+    check(shell::testing::tab_count() == 30 && ui::tab_scroll() == 0.0, "选中隐藏标签后仍是 30 个、无滚动");
+    // 标签右键菜单：关闭当前第一个（1 = 移到新窗口，2 = 关闭标签）
+    win_test::menu_choice(Some(2));
+    ui::right_down(tabbar::TAB_START + tabbar::tab_width(30, width) / 2.0, 20.0);
+    support::run_for(40);
+    win_test::menu_choice(None);
+    check(shell::testing::tab_count() == 29, "标签右键菜单：关闭标签");
 
     // ---- 关掉所有标签：最后一个关掉时程序自己退出 ----
-    for _ in 0..30 {
+    for _ in 0..29 {
         ui::post_action(shell::Action::CloseCurrent, 0);
     }
     std::thread::sleep(Duration::from_millis(10));

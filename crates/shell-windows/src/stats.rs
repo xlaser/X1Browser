@@ -217,7 +217,7 @@ fn collect_snapshot() -> Result<StatsSnapshot, CollectError> {
 
 /// 状态抽屉此刻是不是显示着的（全屏期间界面上只有页面，不算）
 fn drawer_visible() -> bool {
-    !crate::window::fullscreen() && shell::visible_drawer() == Some(Drawer::Stats)
+    !crate::window::fullscreen() && shell::all_shells().iter().any(|sh| sh.drawer.get() == Some(Drawer::Stats))
 }
 
 fn due_at(last: Option<Duration>, elapsed: Duration, visible: bool) -> bool {
@@ -258,12 +258,10 @@ struct RedrawCounters {
 }
 
 thread_local! {
+    /// 采样数据仍由所有窗口共享；各窗口的交互状态在 StatsPanel 里
     static STATS: RefCell<DashboardState> = RefCell::new(DashboardState::default());
     static SCHEDULE: RefCell<SamplingSchedule> = RefCell::new(SamplingSchedule::new());
     static REDRAW_COUNTERS: Cell<RedrawCounters> = Cell::new(RedrawCounters::default());
-    /// 屏幕上最后一次呈现所依据的快照。关闭期间的采样不更新它：下次可见时要和
-    /// 「画面上已有的内容」比较，而不是和最后一次采样比较。
-    static PRESENTED: RefCell<Option<StatsSnapshot>> = const { RefCell::new(None) };
 }
 
 /// 请求重绘进程区并计数。
@@ -318,33 +316,33 @@ pub fn panel() -> &'static dyn crate::drawer::Panel {
     view::panel()
 }
 
-pub(super) fn set_trend_range(range: TrendRange) {
-    if STATS.with(|slot| slot.borrow().trend_range) == range {
+pub(super) fn set_trend_range(panel: &view::StatsPanel, range: TrendRange) {
+    if panel.trend_range() == range {
         return;
     }
-    STATS.with(|slot| slot.borrow_mut().set_trend_range(range));
+    panel.set_trend_range(range);
     count_redraw(|counters| counters.summary_trend += 1);
     view::redraw_summary_and_trend();
 }
 
-pub(super) fn set_filter(filter: model::ProcessFilter) {
-    STATS.with(|slot| slot.borrow_mut().set_filter(filter));
-    update_layout();
+pub(super) fn set_filter(panel: &view::StatsPanel, filter: model::ProcessFilter) {
+    panel.set_filter(filter);
+    view::relayout_panel(panel);
     request_process_redraw();
 }
 
-pub(super) fn set_sort(sort: ProcessSort) {
-    if STATS.with(|slot| slot.borrow().sort) == sort {
+pub(super) fn set_sort(panel: &view::StatsPanel, sort: ProcessSort) {
+    if panel.sort() == sort {
         return;
     }
-    STATS.with(|slot| slot.borrow_mut().set_sort(sort));
+    panel.set_sort(sort);
     // 行数不变，布局不用动，只重绘进程区。
     request_process_redraw();
 }
 
-pub(super) fn toggle_process_expansion() {
-    STATS.with(|slot| slot.borrow_mut().toggle_expanded());
-    update_layout();
+pub(super) fn toggle_process_expansion(panel: &view::StatsPanel) {
+    panel.toggle_expanded();
+    view::relayout_panel(panel);
     request_process_redraw();
 }
 
@@ -383,39 +381,35 @@ fn sample_and_maybe_redraw(visible: bool, full: bool) {
         return;
     }
 
-    // 以屏幕上已呈现的快照为基准：显示内容没变的区段不必重绘。
-    let plan = PRESENTED.with(|presented| {
-        STATS.with(|slot| {
-            let state = slot.borrow();
-            view::plan_section_redraw(
-                presented.borrow().as_ref(),
-                state.snapshot.as_ref(),
-                state.filter,
-                state.expanded,
-                state.sort,
-                full,
-            )
-        })
-    });
-    PRESENTED.with(|slot| {
-        *slot.borrow_mut() = STATS.with(|slot| slot.borrow().snapshot.clone());
-    });
-    // 每次可见采样都同步一次布局：吸收滚动条出现/消失、抽屉改宽等外部尺寸变化，
-    // 也保证首次打开时按真实行数排版。
-    update_layout();
-    count_redraw(|counters| {
-        counters.batches += 1;
-        counters.summary_trend += 1;
-        counters.composition += u64::from(plan.composition);
-        counters.processes += u64::from(plan.processes);
-    });
-    view::redraw_summary_and_trend();
-    if plan.composition {
-        view::redraw_composition();
+    // 以各个窗口屏幕上已呈现的快照为基准：显示内容没变的区段不必重绘。
+    // 多窗口时，开着状态抽屉的窗口都刷新，最后把当前上下文还给用户正在看的窗口
+    let previous = crate::window::window();
+    for sh in shell::all_shells() {
+        if sh.drawer.get() != Some(Drawer::Stats) {
+            continue;
+        }
+        crate::window::set_context(sh.hwnd);
+        let panel = view::panel();
+        let plan = panel.redraw_plan(full);
+        panel.present_current();
+        // 每次可见采样都同步一次布局：吸收滚动条出现/消失、抽屉改宽等外部尺寸变化，
+        // 也保证首次打开时按真实行数排版。
+        view::relayout_panel(panel);
+        count_redraw(|counters| {
+            counters.batches += 1;
+            counters.summary_trend += 1;
+            counters.composition += u64::from(plan.composition);
+            counters.processes += u64::from(plan.processes);
+        });
+        view::redraw_summary_and_trend();
+        if plan.composition {
+            view::redraw_composition();
+        }
+        if plan.processes {
+            request_process_redraw();
+        }
     }
-    if plan.processes {
-        request_process_redraw();
-    }
+    crate::window::set_context(previous);
 }
 
 fn fmt(bytes: u64) -> String {

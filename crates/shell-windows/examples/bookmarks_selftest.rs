@@ -28,6 +28,7 @@ use shell_windows::overlay::testing as ov;
 use shell_windows::shell::{self, Action};
 use shell_windows::tabbar::TABBAR_H;
 use shell_windows::toolbar::{self, Tool};
+use shell_windows::win::testing as win_test;
 use shell_windows::win::Scale;
 use shell_windows::window::testing as ui;
 use support::check;
@@ -387,10 +388,17 @@ fn main() {
     check(bar::button(4).is_none(), "收进「»」的收藏在栏上没有按钮");
     ov::move_to(b0.0 + 10.0, b0.1 + 12.0);
     check(bar::hover() == Some(Hit::Bookmark(0)), "移到按钮上：悬停");
+    check(shell_windows::tooltip::attached(shell_windows::overlay::hwnd()), "tooltip 控件已挂到浮层");
+    let tip = shell_windows::tooltip::text(shell_windows::overlay::hwnd()).unwrap_or_default();
+    check(
+        tip == format!("{}\n{}", shell::bookmarks()[0].title, shell::bookmarks()[0].url),
+        "收藏按钮 tooltip 是完整标题和完整网址",
+    );
     ov::move_to(b1.0 + 10.0, b1.1 + 12.0);
     check(bar::hover() == Some(Hit::Bookmark(1)), "移到下一个：换一个");
     ov::move_to(more.0 + 14.0, more.1 + 12.0);
     check(bar::hover() == Some(Hit::More), "移到「»」上");
+    check(shell_windows::tooltip::text(shell_windows::overlay::hwnd()).as_deref() == Some("更多收藏"), "「»」的 tooltip 是「更多收藏」");
     // 点按钮：打开那条收藏（当前标签是真实页面、「新标签打开」关着 → 就地打开）
     let n = shell::testing::tab_count();
     ov::click(b1.0 + b1.2 / 2.0, b1.1 + b1.3 / 2.0);
@@ -408,6 +416,18 @@ fn main() {
     // 鼠标走到页面上：悬停清掉
     ov::move_to(600.0, TOP + 200.0);
     check(bar::hover().is_none(), "鼠标离开栏：悬停清掉");
+    check(shell_windows::tooltip::text(shell_windows::overlay::hwnd()).is_none(), "离开栏：tooltip 也收掉");
+    // 真走一次「»」菜单：标题不截断，每一项都带网站图标（没有图标时是地球）
+    let more = bar::more_button().expect("「»」");
+    win_test::menu_choice(Some(0));
+    ov::click(more.0 + more.2 / 2.0, more.1 + more.3 / 2.0);
+    support::run_for(40);
+    win_test::menu_choice(None);
+    let menu = win_test::last_menu();
+    check(
+        menu.len() == 4 && menu[0].0 == shell::bookmarks()[4].title && menu.iter().all(|(_, icon)| *icon),
+        format!("「»」菜单显示完整标题并带网站图标（{:?}）", menu),
+    );
     // 「»」菜单里的四项
     bar::overflow_pick(4, 1);
     support::wait(20_000, "「»」→ 打开", || {

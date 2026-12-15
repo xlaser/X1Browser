@@ -4,6 +4,7 @@
 //! 界面不依赖 comctl32 v6（那需要嵌入清单）：标签栏、工具栏、抽屉、设置表单都由壳自绘，
 //! 文件夹选择用系统的 IFileOpenDialog。
 
+use std::cell::{Cell, RefCell};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT};
 use windows::Win32::Graphics::Gdi::*;
@@ -213,22 +214,30 @@ pub struct MenuNode {
     text: String,
     id: u32,
     children: Vec<MenuNode>,
+    /// 可选的网站图标（HBITMAP，菜单关闭后由这里释放）
+    icon: Option<HBITMAP>,
 }
 
 impl MenuNode {
     /// 一行普通的项。编号从 1 起：0 留给「用户没选」
     pub fn item(text: impl Into<String>, id: u32) -> Self {
-        MenuNode { text: text.into(), id, children: Vec::new() }
+        MenuNode { text: text.into(), id, children: Vec::new(), icon: None }
     }
 
     /// 一条分隔线
     pub fn separator() -> Self {
-        MenuNode::item("-", 0)
+        Self::item("-", 0)
     }
 
     /// 子菜单（鼠标移上去展开 `children`）。自己没有编号：选中的是子项
     pub fn menu(text: impl Into<String>, children: Vec<MenuNode>) -> Self {
-        MenuNode { text: text.into(), id: 0, children }
+        MenuNode { text: text.into(), id: 0, children, icon: None }
+    }
+
+    /// 给这一项配上位图图标（收藏溢出菜单的网站图标）
+    pub fn with_icon(mut self, icon: HBITMAP) -> Self {
+        self.icon = Some(icon);
+        self
     }
 
     fn is_separator(&self) -> bool {
@@ -243,7 +252,7 @@ impl MenuNode {
 
 /// 把节点挂到菜单上。子菜单建好后归这个菜单管（跟着一起销毁）
 unsafe fn append_menu(menu: HMENU, nodes: &[MenuNode]) {
-    for node in nodes {
+    for (position, node) in nodes.iter().enumerate() {
         let text = wide(&node.text);
         if node.children.is_empty() {
             let flags = if node.is_separator() { MF_SEPARATOR } else { MF_STRING };
@@ -253,6 +262,21 @@ unsafe fn append_menu(menu: HMENU, nodes: &[MenuNode]) {
             // MF_POPUP：这一项的「编号」处放的是子菜单的句柄
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(text.as_ptr()));
         }
+        if let Some(icon) = node.icon {
+            let _ = SetMenuItemBitmaps(menu, position as u32, MF_BYPOSITION, Some(icon), Some(icon));
+        }
+    }
+}
+
+/// 菜单关了之后释放节点带的位图（系统不再使用它们）
+fn free_icons(nodes: &[MenuNode]) {
+    for node in nodes {
+        if let Some(icon) = node.icon {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(icon.0));
+            }
+        }
+        free_icons(&node.children);
     }
 }
 
@@ -262,10 +286,32 @@ pub fn popup_menu(items: &[MenuItem], at: (i32, i32), owner: HWND) -> Option<u32
     popup_menu_tree(&nodes, at, owner)
 }
 
+thread_local! {
+    /// 自检用：设了就不真弹模态菜单，直接当作选了这个编号（0 = 取消）
+    static MENU_CHOICE: Cell<Option<u32>> = const { Cell::new(None) };
+    /// 自检用：菜单「开着」的那一会儿顺带发生的事（真菜单是模态循环，期间别的窗口照常收消息）
+    static MENU_OPENED: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    /// 最近一次菜单的根节点：(完整标题, 有没有图标)，自检用来核对，不用于界面
+    static LAST_MENU: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
 /// 在屏幕坐标 `at` 处弹出一个菜单（系统菜单，可以带子菜单，跑到用户选完为止）。
 /// 返回选中的叶子项的编号；按 Esc、点别处关掉、点开的只有子菜单标题是 None。
 /// `owner`：负责让菜单正常打开、正常关掉的窗口
 pub fn popup_menu_tree(nodes: &[MenuNode], at: (i32, i32), owner: HWND) -> Option<u32> {
+    LAST_MENU.with_borrow_mut(|last| {
+        *last = nodes.iter().map(|node| (node.text.clone(), node.icon.is_some())).collect();
+    });
+    if let Some(choice) = MENU_CHOICE.with(Cell::get) {
+        free_icons(nodes);
+        // 自检用：模拟菜单开着的时候发生了别的事（别的窗口的定时器把当前窗口切走了）
+        MENU_OPENED.with_borrow_mut(|hook| {
+            if let Some(hook) = hook.as_mut() {
+                hook();
+            }
+        });
+        return (choice != 0 && nodes.iter().any(|node| node.contains(choice))).then_some(choice);
+    }
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return None };
         append_menu(menu, nodes);
@@ -273,6 +319,7 @@ pub fn popup_menu_tree(nodes: &[MenuNode], at: (i32, i32), owner: HWND) -> Optio
         let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTBUTTON | TPM_RIGHTBUTTON;
         let cmd = TrackPopupMenu(menu, flags, at.0, at.1, None, owner, None).0 as u32;
         let _ = DestroyMenu(menu);
+        free_icons(nodes);
         Some(cmd).filter(|cmd| nodes.iter().any(|n| n.contains(*cmd)))
     }
 }
@@ -291,4 +338,29 @@ pub const OK: LRESULT = LRESULT(0);
 
 pub fn lresult(v: i32) -> LRESULT {
     LRESULT(v as isize)
+}
+
+#[doc(hidden)]
+pub mod testing {
+    use super::*;
+
+    /// 下一次弹出菜单直接选这个编号（Some(0) = 取消；None = 恢复真弹）。
+    /// 菜单是模态的，自检必须走这里，不能真的把它弹出来
+    pub fn menu_choice(choice: Option<u32>) {
+        MENU_CHOICE.with(|slot| slot.set(choice));
+    }
+
+    /// 自检用：接下来每次「弹菜单」都先调用一次 `hook`（模拟菜单开着时发生的事），直到 [`menu_opened_clear`]
+    pub fn menu_opened(hook: impl FnMut() + 'static) {
+        MENU_OPENED.with_borrow_mut(|slot| *slot = Some(Box::new(hook)));
+    }
+
+    pub fn menu_opened_clear() {
+        MENU_OPENED.with_borrow_mut(|slot| *slot = None);
+    }
+
+    /// 最近一次菜单的根节点标题和图标情况
+    pub fn last_menu() -> Vec<(String, bool)> {
+        LAST_MENU.with_borrow(|last| last.clone())
+    }
 }

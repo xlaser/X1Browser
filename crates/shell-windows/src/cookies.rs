@@ -476,6 +476,23 @@ pub fn set_enabled(on: bool) {
     }
 }
 
+/// 只删除黑名单里的域名的 Cookie（设置保存「历史黑名单」且不保留 Cookie 时调用）。
+/// 其它域名的 Cookie 保留；持久化开着时，磁盘备份改写成删完剩下的那一份
+pub fn purge_matching(rules: &[String]) {
+    if rules.is_empty() {
+        return;
+    }
+    let rules = rules.to_vec();
+    let _ = fetch_all(move |cookies| {
+        if let Some(manager) = manager() {
+            for cookie in cookies.iter().filter(|cookie| lite_core::whitelist::host_allowed(&cookie.domain, &rules)) {
+                let _ = delete(&manager, cookie);
+            }
+        }
+        save(cookies.into_iter().filter(|cookie| !lite_core::whitelist::host_allowed(&cookie.domain, &rules)).collect());
+    });
+}
+
 /// 清空 Cookie（「清除 Cookie」按钮）：清理白名单内的域名保留（含 `*.example.com` 子域名），
 /// 避免被强制登出常用站点。磁盘上的备份先删；删完后把白名单留下的重新写回去。
 /// `done` 在做完（或者做不下去）之后调用（主线程）

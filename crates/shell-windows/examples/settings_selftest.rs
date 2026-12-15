@@ -635,6 +635,72 @@ fn main() {
         "打开开关并保存：马上写了一份备份（是加密格式）",
     );
 
+    // ---- 15. 历史黑名单：界面、保存时清已有历史、Cookie 可保留也可一并清掉 ----
+    shell::testing::set_pref(|p| p.history_enabled = true);
+    let _ = shell::with_shell(|sh| sh.set_history_enabled(true));
+    shell::testing::add_history("https://127.0.0.1/secret", "secret", now);
+    shell::testing::add_history("https://localhost/keep", "keep", now);
+    // 两个域名各放一个 Cookie：黑名单只应清自己那个域名的
+    ui::set_address_text(&url);
+    ui::address_key(VK_RETURN);
+    support::wait(15_000, "黑名单测试页（127）加载完", || shell::testing::current().is_some_and(|c| c.url == url && !c.loading));
+    shell::testing::execute("document.cookie = 'bl_probe=1; path=/'");
+    let localhost_url = url.replace("127.0.0.1", "localhost");
+    ui::set_address_text(&localhost_url);
+    ui::address_key(VK_RETURN);
+    support::wait(15_000, "黑名单测试页（localhost）加载完", || {
+        shell::testing::current().is_some_and(|c| c.url == localhost_url && !c.loading)
+    });
+    shell::testing::execute("document.cookie = 'keep_probe=1; path=/'");
+    support::wait(5_000, "两个 Cookie 都进了引擎", || {
+        shell_windows::cookies::testing::snapshot().is_some_and(|cookies| {
+            cookies.iter().any(|c| c.starts_with("bl_probe=")) && cookies.iter().any(|c| c.starts_with("keep_probe="))
+        })
+    });
+
+    open();
+    let lay = layout();
+    check(lay.rect(Ctl::Blacklist).is_some() && lay.rect(Ctl::BlacklistKeep).is_some(), "设置里有历史黑名单列表和「保留 Cookie」");
+    check(
+        lay.note_bl.1 + lay.note_bl.3 <= lay.cards[4].1 + lay.cards[4].3 - 14.0 + 0.5,
+        "黑名单的说明也收在隐私卡里，没有顶出卡片",
+    );
+    sp::set_blacklist(&["127.0.0.1"]);
+    click(Ctl::Save, "保存黑名单（不保留 Cookie）");
+    let prefs = shell::testing::prefs();
+    check(prefs.blacklist == "127.0.0.1" && !prefs.blacklist_keep_cookies, "黑名单和保留开关写进了设置");
+    let entries = shell::history_entries("").expect("历史库开着");
+    check(
+        !entries.iter().any(|e| e.url.contains("127.0.0.1")) && entries.iter().any(|e| e.url.contains("localhost")),
+        "保存黑名单：已有的该站历史删掉，其它站点保留",
+    );
+    support::wait(5_000, "黑名单域名的 Cookie 清掉", || {
+        shell_windows::cookies::testing::snapshot().is_some_and(|cookies| !cookies.iter().any(|c| c.starts_with("bl_probe=")))
+    });
+    let cookies = shell_windows::cookies::testing::snapshot().unwrap_or_default();
+    check(
+        !cookies.iter().any(|c| c.starts_with("bl_probe=")) && cookies.iter().any(|c| c.starts_with("keep_probe=")),
+        "不保留 Cookie：只清黑名单域名，localhost 的还在",
+    );
+
+    // 保留 Cookie：历史照删，Cookie 不动。回到 127 也顺带验证黑名单生效期间不记历史
+    ui::set_address_text(&url);
+    ui::address_key(VK_RETURN);
+    support::wait(15_000, "回到 127 测试页", || shell::testing::current().is_some_and(|c| c.url == url && !c.loading));
+    shell::testing::execute("document.cookie = 'bl_probe=2; path=/'");
+    open();
+    check(sp::blacklist() == ["127.0.0.1"], "再打开设置：黑名单列表是刚保存的值");
+    sp::toggle(Ctl::BlacklistKeep);
+    click(Ctl::Save, "保存黑名单（保留 Cookie）");
+    check(shell::testing::prefs().blacklist_keep_cookies, "「保留黑名单域名的 Cookie」写进了设置");
+    support::run_for(300);
+    let cookies = shell_windows::cookies::testing::snapshot().unwrap_or_default();
+    check(cookies.iter().any(|c| c.starts_with("bl_probe=2")), "保留 Cookie：黑名单域名的 Cookie 没删");
+    check(
+        !shell::history_entries("").expect("历史库开着").iter().any(|e| e.url.contains("127.0.0.1")),
+        "黑名单生效期间不记历史；保留 Cookie 也会删掉该站已有历史",
+    );
+
     let _ = std::fs::remove_dir_all(&root);
     support::finish();
 }

@@ -4,7 +4,8 @@
 
 use crate::fields::{self, Field, Hooks, Key};
 use crate::win::Scale;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{HBRUSH, HDC};
@@ -14,6 +15,49 @@ const TEXT_PX: f32 = 13.0;
 
 thread_local! {
     static FIELD: Cell<Field> = const { Cell::new(Field(HWND(std::ptr::null_mut()))) };
+    static FIELDS: RefCell<HashMap<isize, Field>> = RefCell::new(HashMap::new());
+    /// 用户真的改过文字（不是只有焦点）。程序写地址不算，见 note_update / replace_address
+    static USER_EDIT: Cell<bool> = const { Cell::new(false) };
+    static EDITS: RefCell<HashMap<isize, bool>> = RefCell::new(HashMap::new());
+    static CURRENT: Cell<isize> = const { Cell::new(0) };
+    /// 正在由程序写地址：这次 EN_UPDATE 不算用户输入
+    static WRITING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 用户是否正在编辑一段还没提交的地址。后台导航事件不能把它覆盖掉
+pub fn user_editing() -> bool {
+    USER_EDIT.with(Cell::get)
+}
+
+/// 编辑控件通知有更新：只认用户输入；程序写文字时 WRITING 挡着
+pub fn note_update() {
+    if !WRITING.with(Cell::get) {
+        USER_EDIT.with(|slot| slot.set(true));
+    }
+}
+
+/// 一次编辑结束（提交、切换标签、打开收藏/历史、焦点变化）
+pub fn end_edit() {
+    USER_EDIT.with(|slot| slot.set(false));
+}
+
+/// 程序写地址的前后调用，避免 EN_UPDATE 被当成用户输入
+pub fn programmatic(on: bool) {
+    WRITING.with(|slot| slot.set(on));
+}
+
+/// 多窗口切到某个地址栏：控件句柄按主窗口保存，编辑标记按窗口清除
+pub fn set_context(id: isize) {
+    let previous = CURRENT.with(|slot| slot.replace(id));
+    let field = FIELDS.with_borrow(|fields| fields.get(&id).copied().unwrap_or(Field(HWND(std::ptr::null_mut()))));
+    FIELD.with(|slot| slot.set(field));
+    // 编辑标记也按窗口保留：另一个窗口的回调切回来时，不能清掉这个窗口正在输入的地址
+    EDITS.with_borrow_mut(|states| {
+        if previous != 0 {
+            states.insert(previous, USER_EDIT.with(Cell::get));
+        }
+        USER_EDIT.with(|slot| slot.set(states.remove(&id).unwrap_or(false)));
+    });
 }
 
 /// 建地址栏控件，放在 `at`（逻辑坐标，相对窗口客户区）。失败时返回无效句柄
@@ -37,6 +81,7 @@ pub fn create(parent: HWND, s: Scale, at: (f32, f32, f32, f32)) -> HWND {
             ..Hooks::default()
         },
     );
+    FIELDS.with_borrow_mut(|fields| fields.insert(parent.0 as isize, field));
     FIELD.with(|slot| slot.set(field));
     field.0
 }
@@ -67,4 +112,9 @@ pub fn focused() -> bool {
 /// 控件把内容滚到末尾，地址栏里只剩尾巴
 pub fn rewind(hwnd: HWND) {
     fields::rewind(Field(hwnd));
+}
+
+/// 整段选中：接着输入就是替换
+pub fn select_all(hwnd: HWND) {
+    fields::select_all(Field(hwnd));
 }

@@ -14,8 +14,9 @@ use crate::shell;
 use crate::tabbar;
 use crate::win::Scale;
 use lite_core::history::Entry;
+use lite_core::history_view::{self, Heat};
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, POINT, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, HBRUSH, HDC};
@@ -45,9 +46,13 @@ const BTN_H: f32 = 28.0;
 const CHECK: f32 = 16.0;
 /// 列表内容在最后一条记录下面多留的空白
 const LIST_TAIL: f32 = 20.0;
+/// 底部分页条高度（固定在可视区底部，不跟着列表滚）
+const PAGER_H: f32 = 34.0;
 /// 搜索框文字的字号（逻辑像素）
 const SEARCH_PX: f32 = 12.0;
 const SEARCH_PLACEHOLDER: &str = "搜索历史（回车）";
+/// 第二行右侧的范围文字
+const RANGE_PX: f32 = 13.0;
 /// 范围单位的四个选项（下标就是 unit）
 const UNITS: [&str; 4] = ["小时", "天", "月", "全部"];
 
@@ -91,10 +96,7 @@ const DATA_BG: gfx::Color = gfx::rgb(0xF4, 0xF4, 0xF4);
 const DATA_TEXT: gfx::Color = gfx::rgb(0x4D, 0x4D, 0x57);
 /// 区间滑块
 const TRACK: gfx::Color = gfx::rgb(0xE0, 0xE0, 0xE0);
-const TRACK_OFF: gfx::Color = gfx::rgb(0xED, 0xED, 0xED);
 const TRACK_ON: gfx::Color = gfx::rgb(0x5C, 0x8C, 0xF0);
-const TRACK_ON_OFF: gfx::Color = gfx::rgb(0xD1, 0xD1, 0xD1);
-const THUMB_OFF: gfx::Color = gfx::rgb(0xB8, 0xB8, 0xB8);
 /// 范围单位弹出菜单的边框
 const POPUP_BORDER: gfx::Color = gfx::rgb(0xC4, 0xC7, 0xCB);
 
@@ -112,24 +114,41 @@ pub enum BarAction {
 enum Item {
     /// 一天的标签（今天 / 昨天 / 几月几日）
     Group(String),
+    /// 合并模式：站点组头（点一下展开 / 收起）
+    Site { key: String, count: usize, expanded: bool },
+    /// 合并模式：展开的站点组里的子记录
+    Child(Entry),
     Entry(Entry),
 }
 
 fn item_height(item: &Item) -> f32 {
     match item {
         Item::Group(_) => GROUP_H,
-        Item::Entry(_) => ROW_H,
+        Item::Site { .. } | Item::Child(_) | Item::Entry(_) => ROW_H,
     }
 }
 
 pub struct HistoryPanel {
+    /// 当前页里的记录（批量选择用）；filtered 是过滤后的完整缓存，翻页不重新读库
     entries: RefCell<Vec<Entry>>,
+    filtered: RefCell<Vec<Entry>>,
     items: RefCell<Vec<Item>>,
     query: RefCell<String>,
+    /// 分页：当前页（0 基）、每页条数、过滤后的总数（合并模式是站点组数）
+    page: Cell<usize>,
+    page_size: Cell<usize>,
+    total_filtered: Cell<usize>,
+    /// 合并相同网站 + 已展开的站点
+    merge: Cell<bool>,
+    expanded: RefCell<HashSet<String>>,
+    /// 「全部」档热力条与当前悬停桶
+    heat: RefCell<Heat>,
+    hover_heat: Cell<Option<usize>>,
     /// 顶部一条上悬停的按钮
     hover_bar: Cell<Option<BarAction>>,
-    /// 悬停的记录
+    /// 悬停的记录 / 站点组头
     hover_row: Cell<Option<i64>>,
+    hover_site: RefCell<Option<String>>,
     /// 批量编辑模式
     editing: Cell<bool>,
     selected: RefCell<HashSet<i64>>,
@@ -153,22 +172,38 @@ pub struct HistoryPanel {
 }
 
 thread_local! {
-    static PANEL: &'static HistoryPanel = Box::leak(Box::new(HistoryPanel::new()));
+    static PANELS: RefCell<HashMap<isize, &'static HistoryPanel>> = RefCell::new(HashMap::new());
 }
 
-/// 历史面板（进程里就这一个，随抽屉开合复用）
+/// 历史面板（每个主窗口一个，实例随进程存在）
 pub fn panel() -> &'static HistoryPanel {
-    PANEL.with(|p| *p)
+    panel_for(crate::window::context_id())
+}
+
+fn panel_for(id: isize) -> &'static HistoryPanel {
+    PANELS.with(|panels| {
+        let mut panels = panels.borrow_mut();
+        *panels.entry(id).or_insert_with(|| Box::leak(Box::new(HistoryPanel::new())))
+    })
 }
 
 impl HistoryPanel {
     fn new() -> Self {
         HistoryPanel {
             entries: RefCell::new(Vec::new()),
+            filtered: RefCell::new(Vec::new()),
             items: RefCell::new(Vec::new()),
             query: RefCell::new(String::new()),
+            page: Cell::new(0),
+            page_size: Cell::new(100),
+            total_filtered: Cell::new(0),
+            merge: Cell::new(false),
+            expanded: RefCell::new(HashSet::new()),
+            heat: RefCell::new(Heat::default()),
+            hover_heat: Cell::new(None),
             hover_bar: Cell::new(None),
             hover_row: Cell::new(None),
+            hover_site: RefCell::new(None),
             editing: Cell::new(false),
             selected: RefCell::new(HashSet::new()),
             unit: Cell::new(3),
@@ -227,6 +262,63 @@ fn unit_rect() -> Rect {
 
 fn range_text_rect(w: f32) -> Rect {
     (w - PAD - 116.0, BAR_H + 9.0, 116.0, 20.0)
+}
+
+/// 「合并相同网站」开关：第二行单位弹窗右侧
+fn merge_rect() -> Rect {
+    (PAD + 96.0, BAR_H + 6.0, 130.0, 26.0)
+}
+
+/// 合并开关右边留一点空：右侧的文字最多画到这里为止，再宽也不许压到开关上
+fn merge_right() -> f32 {
+    merge_rect().0 + merge_rect().2 + 8.0
+}
+
+/// 悬停热力段的读数用的框：合并开关右侧的空当，右对齐到内容区右缘
+fn heat_tip_rect(w: f32) -> Rect {
+    (merge_right(), BAR_H + 9.0, (w - PAD - merge_right()).max(0.0), 20.0)
+}
+
+/// 悬停热力段的读数（起止时间 + 条数）比「最近 N 天」长得多。右侧的空当放得下才画进标签；
+/// 窄抽屉里放不下就交给指针旁的 tooltip（见 [`HistoryPanel::sync_heat_tip`]），
+/// 不然右对齐的长文字会往左压到合并开关上。估算宽度偏保守：拿不准时宁可走 tooltip
+fn heat_tip_fits(w: f32, tip: &str) -> bool {
+    text_width(tip, RANGE_PX) <= w - PAD - merge_right()
+}
+
+/// 底部分页条上的动作
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PagerAction {
+    Prev,
+    Next,
+    Size,
+}
+
+fn pager_prev_rect(h: f32) -> Rect {
+    (PAD, h - PAGER_H + 4.0, 28.0, 26.0)
+}
+
+fn pager_next_rect(h: f32) -> Rect {
+    (PAD + 34.0, h - PAGER_H + 4.0, 28.0, 26.0)
+}
+
+fn pager_size_rect(w: f32, h: f32) -> Rect {
+    (w - PAD - 78.0, h - PAGER_H + 4.0, 78.0, 26.0)
+}
+
+fn pager_hit(x: f32, y: f32, w: f32, h: f32) -> Option<PagerAction> {
+    if y < h - PAGER_H {
+        return None;
+    }
+    if contains(pager_prev_rect(h), x, y) {
+        Some(PagerAction::Prev)
+    } else if contains(pager_next_rect(h), x, y) {
+        Some(PagerAction::Next)
+    } else if contains(pager_size_rect(w, h), x, y) {
+        Some(PagerAction::Size)
+    } else {
+        None
+    }
 }
 
 /// 区间滑块独占下排、占满宽度：双拇指才有足够的拖动空间
@@ -475,6 +567,7 @@ impl HistoryPanel {
             self.draw_filter(&p, w);
         }
         self.draw_list(&p, w, h);
+        self.draw_pager(&p, w, h);
     }
 
     fn draw_bar(&self, p: &Painter, w: f32) {
@@ -526,30 +619,100 @@ impl HistoryPanel {
         p.stroke_round(u, 5.0, POPUP_BORDER);
         p.text_in(UNITS[self.unit()], (u.0 + 10.0, u.1, u.2 - 32.0, u.3), 12.0, false, TITLE, Canvas::LEFT);
         p.icon(glyph::CHEVRON, u.0 + u.2 - 14.0, u.1 + u.3 / 2.0, 10.0, URL);
-        // 区间滑块
+        // 合并相同网站：第二行单位弹窗右侧
+        let m = merge_rect();
+        draw_checkbox(p, (m.0, m.1 + 5.0, CHECK, CHECK), self.merge.get());
+        p.text_in("合并相同网站", (m.0 + CHECK + 6.0, m.1, m.2 - CHECK - 6.0, m.3), 12.0, false, TITLE, Canvas::LEFT);
+        // 「全部」档用热力条替代滑块；其它档仍是双拇指区间滑块
         let sl = slider_rect(w);
         let enabled = self.unit() != 3;
-        let (near, far) = self.current_range();
-        let max = self.unit_max();
-        let ty = sl.1 + sl.3 / 2.0 - 2.0;
-        p.fill_round((sl.0 + 8.0, ty, (sl.2 - 16.0).max(1.0), 4.0), 2.0, if enabled { TRACK } else { TRACK_OFF });
-        let xl = sl.0 + value_to_x(near, max, sl.2);
-        let xr = sl.0 + value_to_x(far, max, sl.2);
-        // 两个拇指中间被包着的部分 = 选中的区间
-        p.fill_round((xl.min(xr), ty, (xr - xl).abs(), 4.0), 2.0, if enabled { TRACK_ON } else { TRACK_ON_OFF });
-        for x in [xl, xr] {
-            p.fill_circle(x, ty + 2.0, 6.0, WHITE);
-            p.stroke_circle(x, ty + 2.0, 5.25, 1.5, if enabled { TRACK_ON } else { THUMB_OFF });
+        if enabled {
+            let (near, far) = self.current_range();
+            let max = self.unit_max();
+            let ty = sl.1 + sl.3 / 2.0 - 2.0;
+            p.fill_round((sl.0 + 8.0, ty, (sl.2 - 16.0).max(1.0), 4.0), 2.0, TRACK);
+            let xl = sl.0 + value_to_x(near, max, sl.2);
+            let xr = sl.0 + value_to_x(far, max, sl.2);
+            p.fill_round((xl.min(xr), ty, (xr - xl).abs(), 4.0), 2.0, TRACK_ON);
+            for x in [xl, xr] {
+                p.fill_circle(x, ty + 2.0, 6.0, WHITE);
+                p.stroke_circle(x, ty + 2.0, 5.25, 1.5, TRACK_ON);
+            }
+        } else {
+            self.draw_heat(p, sl);
         }
-        // 当前范围，右对齐
-        p.text_in(&self.range_label(), range_text_rect(w), 13.0, false, URL, Canvas::RIGHT);
+        // 当前范围，右对齐。悬停热力段时换成这一段的读数——只有合并开关右边放得下才画，
+        // 放不下时读数在指针旁的 tooltip 里，这里保持原来的范围文字
+        if w >= 380.0 {
+            let tip = self.heat_tip().filter(|tip| heat_tip_fits(w, tip));
+            let label = tip.clone().unwrap_or_else(|| self.range_label());
+            let rect = if tip.is_some() { heat_tip_rect(w) } else { range_text_rect(w) };
+            p.text_in(&label, rect, RANGE_PX, false, URL, Canvas::RIGHT);
+        }
         p.hline(0.0, BAR_H + FILTER_H - 1.0, w, LINE);
+    }
+
+    /// 「全部」档热力条：按时间段计数分档着色，规则来自 lite-core::history_view
+    fn draw_heat(&self, p: &Painter, sl: Rect) {
+        let heat = self.heat.borrow();
+        let n = heat.tiers.len();
+        if n == 0 {
+            return;
+        }
+        let colors = [
+            gfx::rgb(0xFF, 0x3B, 0x30),
+            gfx::rgb(0xFF, 0x95, 0x00),
+            gfx::rgb(0xFF, 0xE0, 0x80),
+            gfx::rgb(0xE5, 0xE5, 0xEA),
+        ];
+        for (i, tier) in heat.tiers.iter().enumerate() {
+            let x0 = sl.0 + sl.2 * i as f32 / n as f32;
+            let x1 = sl.0 + sl.2 * (i + 1) as f32 / n as f32;
+            p.fill((x0, sl.1 + 4.0, x1 - x0, sl.3 - 8.0), colors[*tier as usize]);
+        }
+        if let Some(i) = self.hover_heat.get().filter(|i| *i < n) {
+            let x0 = sl.0 + sl.2 * i as f32 / n as f32;
+            let x1 = sl.0 + sl.2 * (i + 1) as f32 / n as f32;
+            p.stroke_round((x0, sl.1 + 3.0, x1 - x0, sl.3 - 6.0), 1.0, ACCENT);
+        }
+    }
+
+    /// 悬停热力段的即时读数：起止日期时间 + 条数（和 macOS 的过滤行标签一致）
+    fn heat_tip(&self) -> Option<String> {
+        let heat = self.heat.borrow();
+        let bucket = heat.buckets.get(self.hover_heat.get()?)?;
+        Some(format!(
+            "{} {} ~ {} {} · {} 条",
+            day_label(bucket.start),
+            time_label(bucket.start),
+            day_label(bucket.end),
+            time_label(bucket.end),
+            bucket.count
+        ))
+    }
+
+    /// 内容区的宽度（逻辑像素）；还没排过版是 0
+    fn body_width(&self) -> f32 {
+        self.geom.get().map_or(0.0, |(body, _)| body.2)
+    }
+
+    /// 悬停读数放不进右侧标签（窄抽屉）时显示在指针旁的 tooltip 里；放得下、或者没有悬停，tooltip 收掉。
+    /// 鼠标移动、抽屉改宽、悬停被清掉之后都要对一次
+    fn sync_heat_tip(&self, w: f32) {
+        let tip = self.heat_tip().filter(|tip| !heat_tip_fits(w, tip));
+        crate::tooltip::set_text(crate::overlay::hwnd(), tip);
+    }
+
+    /// 热力段的悬停收掉，它的 tooltip 一起收掉
+    fn clear_heat_hover(&self) {
+        self.hover_heat.set(None);
+        crate::tooltip::set_text(crate::overlay::hwnd(), None);
     }
 
     fn draw_list(&self, p: &Painter, w: f32, h: f32) {
         let editing = self.editing.get();
         let top = list_top(editing);
-        let view_h = (h - top).max(0.0);
+        let view_h = (h - top - PAGER_H).max(0.0);
         p.fill((0.0, top, w, view_h), WHITE);
         let items = self.items.borrow();
         if items.is_empty() {
@@ -591,9 +754,24 @@ impl HistoryPanel {
                     Item::Group(label) => {
                         p.text(label, PAD, y + 8.0, 11.0, true, URL);
                     }
+                    Item::Site { key, count, expanded } => {
+                        if self.hover_site.borrow().as_deref() == Some(key.as_str()) {
+                            p.fill((0.0, y, w, ROW_H), ROW_HOVER);
+                        }
+                        let (icon_x, text_x) = row_x(editing);
+                        draw_site_icon(p, &format!("https://{key}/"), icon_x, y);
+                        let label = format!("{key}（{count} 条）");
+                        p.text(&p.ellipsis(&label, w - text_x - 60.0, 13.0), text_x, y + 7.0, 13.0, true, TITLE);
+                        p.text(if *expanded { "▾" } else { "▸" }, w - PAD - 20.0, y + 7.0, 13.0, false, URL);
+                        p.fill((PAD, y + ROW_H - 1.0, w - PAD * 2.0, 1.0), ROW_LINE);
+                    }
+                    Item::Child(e) => {
+                        let hov = hover == Some(e.id);
+                        self.draw_row(p, e, y, w, hov, selected.contains(&e.id), editing, 18.0);
+                    }
                     Item::Entry(e) => {
                         let hov = hover == Some(e.id);
-                        self.draw_row(p, e, y, w, hov, selected.contains(&e.id), editing);
+                        self.draw_row(p, e, y, w, hov, selected.contains(&e.id), editing, 0.0);
                     }
                 }
             }
@@ -609,11 +787,27 @@ impl HistoryPanel {
         }
     }
 
-    fn draw_row(&self, p: &Painter, e: &Entry, y: f32, w: f32, hov: bool, checked: bool, editing: bool) {
+    /// 底部分页条：上一页 / 下一页、页码与总数、每页条数
+    fn draw_pager(&self, p: &Painter, w: f32, h: f32) {
+        let meta = history_view::Page::new(self.total_filtered.get(), self.page.get(), self.page_size.get());
+        let top = h - PAGER_H;
+        p.fill((0.0, top, w, PAGER_H), WHITE);
+        p.hline(0.0, top, w, LINE);
+        draw_pill(p, pager_prev_rect(h), "‹", false, None, if meta.page > 0 { ACCENT } else { TIME });
+        draw_pill(p, pager_next_rect(h), "›", false, None, if meta.page + 1 < meta.pages { ACCENT } else { TIME });
+        let label = format!("第 {}/{} 页 · 共 {} 条", meta.page + 1, meta.pages, meta.total);
+        let right = pager_size_rect(w, h);
+        p.text_in(&label, (PAD + 72.0, top + 7.0, (right.0 - PAD - 82.0).max(40.0), 20.0), 11.0, false, URL, Canvas::CENTER);
+        p.text_in(&format!("{}/页", meta.page_size), (right.0, right.1, right.2 - 16.0, right.3), 11.0, false, TITLE, Canvas::CENTER);
+        p.icon(glyph::CHEVRON, right.0 + right.2 - 12.0, right.1 + right.3 / 2.0, 9.0, URL);
+    }
+
+    fn draw_row(&self, p: &Painter, e: &Entry, y: f32, w: f32, hov: bool, checked: bool, editing: bool, indent: f32) {
         if hov || checked {
             p.fill((0.0, y, w, ROW_H), if hov { ROW_HOVER } else { ROW_SELECTED });
         }
         let (icon_x, text_x) = row_x(editing);
+        let (icon_x, text_x) = (icon_x + indent, text_x + indent);
         let time = time_label(e.ts);
         let tx = time_x(w, text_width(&time, 11.0));
         // 标题 / 网址的截断宽度要减去时间列，否则长标题和时间重叠
@@ -686,8 +880,8 @@ impl HistoryPanel {
             let h = item_height(item);
             if y >= top && y < top + h {
                 return match item {
-                    Item::Entry(e) => Some(e.clone()),
-                    Item::Group(_) => None,
+                    Item::Entry(e) | Item::Child(e) => Some(e.clone()),
+                    Item::Group(_) | Item::Site { .. } => None,
                 };
             }
             top += h;
@@ -697,7 +891,7 @@ impl HistoryPanel {
 
     /// 列表可视区的高度（内容区减去顶上的几条）
     fn view_h(&self) -> f32 {
-        self.geom.get().map_or(0.0, |(body, _)| (body.3 - list_top(self.editing.get())).max(0.0))
+        self.geom.get().map_or(0.0, |(body, _)| (body.3 - list_top(self.editing.get()) - PAGER_H).max(0.0))
     }
 
     fn clamp_scroll(&self) {
@@ -708,7 +902,7 @@ impl HistoryPanel {
     /// 列表的可视区和内容高度，交给滚动条用
     fn list_view(&self, w: f32, h: f32) -> (Rect, f32) {
         let top = list_top(self.editing.get());
-        ((0.0, top, w, (h - top).max(0.0)), self.content_h())
+        ((0.0, top, w, (h - top - PAGER_H).max(0.0)), self.content_h())
     }
 
     fn on_move(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -729,12 +923,51 @@ impl HistoryPanel {
         if row != self.hover_row.replace(row) {
             changed = true;
         }
+        let site = if y >= view.1 { self.site_at(y, view) } else { None };
+        let site_changed = { let old = self.hover_site.borrow(); *old != site };
+        if site_changed {
+            *self.hover_site.borrow_mut() = site;
+            changed = true;
+        }
+        // 「全部」档：指针落在热力条的哪一段，那一段的读数马上显示出来（右侧标签，放不下时是 tooltip）
+        let heat = if !self.editing.get() && self.unit() == 3 {
+            let sl = slider_rect(w);
+            if contains(sl, x, y) {
+                let n = self.heat.borrow().buckets.len();
+                (n > 0).then(|| (((x - sl.0) / sl.2 * n as f32) as usize).min(n - 1))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if heat != self.hover_heat.replace(heat) {
+            changed = true;
+        }
+        self.sync_heat_tip(w);
         changed
     }
 
     /// 列表上的 (x, y)（相对内容区左上角）落在哪条记录上
     fn entry_at(&self, y: f32, view: Rect) -> Option<Entry> {
         self.hit_entry(y - view.1 + self.scroll.borrow().offset(), view.3)
+    }
+
+    /// 合并模式下，这一行是不是站点组头；是的话返回站点名
+    fn site_at(&self, y: f32, view: Rect) -> Option<String> {
+        let y = y - view.1 + self.scroll.borrow().offset();
+        let mut top = if self.editing.get() { HEADER_H } else { 0.0 };
+        for item in self.items.borrow().iter() {
+            let h = item_height(item);
+            if y >= top && y < top + h {
+                return match item {
+                    Item::Site { key, .. } => Some(key.clone()),
+                    _ => None,
+                };
+            }
+            top += h;
+        }
+        None
     }
 
     fn on_down(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -763,6 +996,10 @@ impl HistoryPanel {
                 self.popup_unit();
                 return true;
             }
+            if contains(merge_rect(), x, y) {
+                self.toggle_merge();
+                return true;
+            }
             let sl = slider_rect(w);
             if contains(sl, x, y) && self.unit() != 3 {
                 // 点哪边就拖哪个拇指（含点在轨道上直接跳过去）
@@ -776,6 +1013,11 @@ impl HistoryPanel {
                 return true;
             }
         }
+        // 底部分页条优先于列表滚动：它是固定控件，不跟着列表滚
+        if let Some(action) = pager_hit(x, y, w, h) {
+            self.pager(action);
+            return true;
+        }
         let (view, content_h) = self.list_view(w, h);
         if self.scroll.borrow_mut().mouse(Msg::Down, x, y, view, content_h) {
             self.capture();
@@ -786,6 +1028,10 @@ impl HistoryPanel {
             if x < 140.0 {
                 self.toggle_select_all();
             }
+            return true;
+        }
+        if let Some(key) = self.site_at(y, view) {
+            self.toggle_site(&key);
             return true;
         }
         if let Some(e) = self.entry_at(y, view) {
@@ -813,6 +1059,57 @@ impl HistoryPanel {
 // ---- 动作 ----
 
 impl HistoryPanel {
+    /// 「合并相同网站」开关：分页作用于站点组，展开只影响当前页
+    fn toggle_merge(&self) {
+        self.merge.set(!self.merge.get());
+        self.expanded.borrow_mut().clear();
+        self.page.set(0);
+        self.repage();
+    }
+
+    /// 展开 / 收起一个站点组，不重新读历史库
+    fn toggle_site(&self, key: &str) {
+        if !self.expanded.borrow_mut().remove(key) {
+            self.expanded.borrow_mut().insert(key.to_string());
+        }
+        self.repage();
+    }
+
+    fn pager(&self, action: PagerAction) {
+        match action {
+            PagerAction::Prev if self.page.get() > 0 => {
+                self.page.set(self.page.get() - 1);
+                self.repage();
+            }
+            PagerAction::Next => {
+                let meta = history_view::Page::new(self.total_filtered.get(), self.page.get(), self.page_size.get());
+                if meta.page + 1 < meta.pages {
+                    self.page.set(meta.page + 1);
+                    self.repage();
+                }
+            }
+            PagerAction::Size => self.popup_page_size(),
+            _ => {}
+        }
+    }
+
+    /// 每页 100 / 200 / 500：系统弹出菜单，避免自绘下拉
+    fn popup_page_size(&self) {
+        let Some((body, s)) = self.geom.get() else { return };
+        let r = pager_size_rect(body.2, body.3);
+        let overlay = crate::overlay::hwnd();
+        let mut pt = POINT { x: s.px(body.0 + r.0), y: s.px(body.1 + r.1 + r.3) };
+        unsafe {
+            let _ = ClientToScreen(overlay, &mut pt);
+        }
+        let items = [("100 / 页", 100), ("200 / 页", 200), ("500 / 页", 500)];
+        if let Some(size) = crate::win::popup_menu(&items, (pt.x, pt.y), overlay) {
+            self.page_size.set(size as usize);
+            self.page.set(0);
+            self.repage();
+        }
+    }
+
     /// 每次打开抽屉回到浏览模式
     fn reset_editing(&self) {
         self.editing.set(false);
@@ -835,6 +1132,8 @@ impl HistoryPanel {
         }
         self.hover_bar.set(None);
         self.hover_row.set(None);
+        // 编辑模式没有筛选条，热力条的悬停和读数一并收掉
+        self.clear_heat_hover();
         self.place_search();
         self.clamp_scroll();
         crate::overlay::invalidate();
@@ -993,7 +1292,7 @@ impl HistoryPanel {
         search.show(!self.editing.get() && (search.focused() || !search.text().is_empty()));
     }
 
-    /// 重新读历史、重排列表（搜索词来自搜索框）
+    /// 重新读历史、重排列表（搜索词来自搜索框）。翻页 / 展开走 repage，不重新读库
     fn refresh(&self) {
         let query = self.query.borrow().clone();
         let mut entries = shell::history_entries(&query).unwrap_or_default();
@@ -1001,9 +1300,43 @@ impl HistoryPanel {
         if let Some((lo, hi)) = self.range_bounds(now_ts()) {
             entries.retain(|e| e.ts >= lo && e.ts <= hi);
         }
-        *self.entries.borrow_mut() = entries.clone();
-        *self.items.borrow_mut() = build_items(&entries);
-        // 选中项里可能有已经不在列表里的（换了搜索词、被删了）
+        if self.unit() == 3 {
+            *self.heat.borrow_mut() = history_view::compute_heat(&entries);
+        }
+        *self.filtered.borrow_mut() = entries;
+        self.page.set(0);
+        self.clear_heat_hover();
+        self.repage();
+    }
+
+    /// 用过滤后的缓存重排当前页：合并模式先按站点组分页，再铺展开的子记录
+    fn repage(&self) {
+        let filtered = self.filtered.borrow().clone();
+        let (meta, page_entries, items) = if self.merge.get() {
+            let groups = history_view::group_by_site(&filtered);
+            let (meta, slice) = history_view::page_slice(&groups, self.page.get(), self.page_size.get());
+            let expanded = self.expanded.borrow();
+            let mut page_entries = Vec::new();
+            let mut items = Vec::new();
+            for group in slice {
+                page_entries.extend(group.children.iter().map(|e| (*e).clone()));
+                let expanded = expanded.contains(&group.key);
+                items.push(Item::Site { key: group.key.clone(), count: group.count, expanded });
+                if expanded {
+                    items.extend(group.children.iter().map(|e| Item::Child((*e).clone())));
+                }
+            }
+            (meta, page_entries, items)
+        } else {
+            let (meta, slice) = history_view::page_slice(&filtered, self.page.get(), self.page_size.get());
+            (meta, slice.to_vec(), build_items(slice))
+        };
+        *self.entries.borrow_mut() = page_entries;
+        self.total_filtered.set(meta.total);
+        self.page.set(meta.page);
+        self.page_size.set(meta.page_size);
+        *self.items.borrow_mut() = items;
+        // 选中项里可能有已经不在列表里的（换了搜索词、被删了、翻到别的页）
         self.selected.borrow_mut().retain(|id| self.entries.borrow().iter().any(|e| e.id == *id));
         self.clamp_scroll();
         crate::overlay::invalidate();
@@ -1029,6 +1362,7 @@ impl Panel for HistoryPanel {
         self.search.get().show(false);
         self.hover_bar.set(None);
         self.hover_row.set(None);
+        self.clear_heat_hover();
         self.drag.set(0);
     }
 
@@ -1052,6 +1386,8 @@ impl Panel for HistoryPanel {
         self.geom.set(Some((body, s)));
         self.place_search();
         self.clamp_scroll();
+        // 宽度变了，悬停读数可能从「放得下」变成「放不下」，或者反过来
+        self.sync_heat_tip(body.2);
     }
 
     fn render(&self, c: &Canvas, s: Scale, body: Rect) {
@@ -1067,10 +1403,14 @@ impl Panel for HistoryPanel {
             Msg::Up | Msg::Cancel => self.on_up(msg, x, y, w, h),
             // 历史面板没有右键菜单
             Msg::Right => true,
+            // 鼠标离开了面板：按钮、记录行、站点行、热力段的悬停都收掉，读数的 tooltip 也收掉
             Msg::Leave => {
                 let bar = self.hover_bar.replace(None).is_some();
                 let row = self.hover_row.replace(None).is_some();
-                bar || row
+                let site = self.hover_site.borrow_mut().take().is_some();
+                let heat = self.hover_heat.replace(None).is_some();
+                crate::tooltip::set_text(crate::overlay::hwnd(), None);
+                bar || row || site || heat
             }
             Msg::Wheel(notches) => {
                 let (view, content_h) = self.list_view(w, h);
@@ -1112,6 +1452,11 @@ impl Panel for HistoryPanel {
 #[doc(hidden)]
 pub mod testing {
     use super::*;
+
+    /// 多窗口测试用：直接取指定主窗口的面板，不改变当前上下文
+    pub fn for_window(id: isize) -> &'static HistoryPanel {
+        panel_for(id)
+    }
 
     /// 设时间范围：单位（0 小时 / 1 天 / 2 月 / 3 全部）、近端、远端
     pub fn set_range(unit: usize, near: i32, far: i32) {
@@ -1213,6 +1558,88 @@ pub mod testing {
     /// 此刻的范围单位（0 小时 / 1 天 / 2 月 / 3 全部）
     pub fn unit() -> usize {
         panel().unit()
+    }
+
+    /// 合并 / 分页 / 热力的自检入口（都走面板自己的动作，不另造状态）
+    pub fn toggle_merge() {
+        panel().toggle_merge();
+    }
+
+    pub fn merge() -> bool {
+        panel().merge.get()
+    }
+
+    pub fn toggle_site(key: &str) {
+        panel().toggle_site(key);
+    }
+
+    pub fn site_expanded(key: &str) -> bool {
+        panel().expanded.borrow().contains(key)
+    }
+
+    /// 列表行的可读摘要：group / site / child / entry，方便核对归组和展开
+    pub fn item_kinds() -> Vec<String> {
+        panel().items.borrow().iter().map(|item| match item {
+            Item::Group(label) => format!("group:{label}"),
+            Item::Site { key, count, expanded } => format!("site:{key}:{count}:{expanded}"),
+            Item::Child(e) => format!("child:{}", e.url),
+            Item::Entry(e) => format!("entry:{}", e.url),
+        }).collect()
+    }
+
+    /// (当前页, 总页数, 过滤后总数, 每页条数)
+    pub fn page_info() -> (usize, usize, usize, usize) {
+        let p = panel();
+        let meta = history_view::Page::new(p.total_filtered.get(), p.page.get(), p.page_size.get());
+        (meta.page, meta.pages, meta.total, meta.page_size)
+    }
+
+    pub fn page_prev() {
+        panel().pager(PagerAction::Prev);
+    }
+
+    pub fn page_next() {
+        panel().pager(PagerAction::Next);
+    }
+
+    pub fn set_page_size(size: usize) {
+        panel().page_size.set(size);
+        panel().page.set(0);
+        panel().repage();
+    }
+
+    pub fn heat() -> (Vec<u8>, Vec<(i64, i64, usize)>) {
+        let heat = panel().heat.borrow();
+        (heat.tiers.clone(), heat.buckets.iter().map(|b| (b.start, b.end, b.count)).collect())
+    }
+
+    pub fn hover_heat(index: Option<usize>) {
+        panel().hover_heat.set(index);
+        panel().sync_heat_tip(panel().body_width());
+    }
+
+    pub fn heat_tip() -> Option<String> {
+        panel().heat_tip()
+    }
+
+    /// 悬停读数此刻画在右侧标签里（true）还是交给指针旁的 tooltip（false）。没有悬停是 false
+    pub fn heat_tip_in_label() -> bool {
+        let p = panel();
+        let w = p.body_width();
+        p.heat_tip().is_some_and(|tip| heat_tip_fits(w, &tip))
+    }
+
+    /// 热力条第 `index` 段的中心（窗口坐标）：给自检把鼠标放上去用
+    pub fn heat_spot(index: usize) -> Option<(f32, f32)> {
+        let p = panel();
+        let (ox, oy) = origin()?;
+        let n = p.heat.borrow().buckets.len();
+        if n == 0 {
+            return None;
+        }
+        let sl = slider_rect(p.body_width());
+        let i = index.min(n - 1) as f32 + 0.5;
+        Some((ox + sl.0 + sl.2 * i / n as f32, oy + sl.1 + sl.3 / 2.0))
     }
 
     // ---- 坐标（窗口坐标，和主窗口、浮层是同一套），给自检往上面点鼠标用 ----
@@ -1418,6 +1845,26 @@ mod tests {
     }
 
     #[test]
+    fn heat_readout_yields_to_the_merge_switch_unless_it_fits() {
+        let tip = "12月12日 22:48 ~ 12月13日 00:20 · 0 条";
+        // 默认宽度（440）和更窄：读数比合并开关右边的空当宽，不画进标签
+        assert!(!heat_tip_fits(440.0, tip));
+        assert!(!heat_tip_fits(320.0, tip));
+        assert!(heat_tip_fits(760.0, tip));
+        // 放得下的时候：框从合并开关右边开始、贴着内容区右缘，读数整个在框里
+        let r = heat_tip_rect(760.0);
+        assert!(r.0 > merge_rect().0 + merge_rect().2);
+        assert!((r.0 + r.2 - (760.0 - PAD)).abs() < 0.001);
+        assert!(text_width(tip, RANGE_PX) <= r.2);
+        // 很窄的时候框也不是负宽
+        assert!(heat_tip_rect(320.0).2 >= 0.0);
+        // 平时的范围文字短，一直是放得下的
+        for label in ["最近 24 小时", "前 1~5 小时", "全部记录"] {
+            assert!(heat_tip_fits(380.0, label), "{label}");
+        }
+    }
+
+    #[test]
     fn local_time_conversion_matches_the_date() {
         // 2026-12-09 00:00:00 UTC。东边的时区已经是 9 日白天，西边的还在 8 日
         let (y, m, d, h, min) = tm_parts(1_796_774_400);
@@ -1429,7 +1876,8 @@ mod tests {
         assert_eq!(time_label(1_796_774_400).len(), 5);
     }
 
-    /// 离屏预览历史抽屉（核对排版，不上屏）：浏览 440、编辑 440、浏览 320 三个场景并排。
+    /// 离屏预览历史抽屉（核对排版，不上屏）：浏览 440、编辑 440、全部档 320、全部档 760 四个场景并排。
+    /// 全部档的两个都悬停在第 2 段热力上：窄的读数放不进右侧标签（走 tooltip），宽的画进标签。
     /// 网站图标用纯色方块代替（不联网、不读盘）：取到的画图标，没有的画地球
     ///   cargo test -p shell-windows -- --ignored render_history_preview --nocapture
     #[test]
@@ -1463,18 +1911,37 @@ mod tests {
         p.set_range(1, 7);
         *p.selected.borrow_mut() = [1, 2].into_iter().collect();
 
-        let (w, h) = (1232, 400);
+        let (w, h) = (2040, 400);
         let screen = unsafe { GetDC(None) };
         let c = Canvas::new(screen, w, h).expect("离屏画布");
         unsafe {
             ReleaseDC(None, screen);
         }
         c.clear(gfx::rgb(0xE8, 0xEA, 0xED));
-        // (左边, 宽, 编辑模式, 悬停的记录)
-        for (x, width, editing, hover) in [(8, 440, false, Some(2)), (464, 440, true, Some(4)), (920, 320, false, None)] {
+        // (左边, 宽, 编辑模式, 悬停的记录, 合并 + 全部档热力条)
+        for (x, width, editing, hover, merged) in [
+            (8, 440, false, Some(2), false),
+            (464, 440, true, Some(4), false),
+            (920, 320, false, None, true),
+            (1272, 760, false, None, true),
+        ] {
             p.editing.set(editing);
             p.hover_row.set(hover);
             p.hover_bar.set(if hover.is_some() { Some(BarAction::ClearData) } else { None });
+            p.merge.set(merged);
+            p.total_filtered.set(entries.len());
+            if merged {
+                p.unit.set(3);
+                *p.filtered.borrow_mut() = entries.clone();
+                *p.heat.borrow_mut() = history_view::compute_heat(&entries);
+                *p.expanded.borrow_mut() = ["github.com".to_string()].into_iter().collect();
+                p.hover_heat.set(Some(1));
+                p.repage();
+            } else {
+                p.unit.set(1);
+                *p.entries.borrow_mut() = entries.clone();
+                *p.items.borrow_mut() = build_items(&entries);
+            }
             let (x, width) = (x as f32, width as f32);
             let top = 8.0;
             c.fill_at(x as i32, top as i32, width as i32, h - 16, WHITE);

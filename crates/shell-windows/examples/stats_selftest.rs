@@ -142,6 +142,16 @@ fn main() {
     let sections_at_open = stats::debug_redraw_sections();
     check(stats::debug_sections_match_layout(), "首次打开后各区段按最新快照排版");
     check(sections_stack(), "四个区段在抽屉里一个接一个排下来");
+    // 进程行悬停：PID、完整进程名、内存来源交给系统 tooltip
+    let row = view::process_row(0).expect("第一行进程");
+    ov::move_to(row.0 + row.2 / 2.0, row.1 + row.3 / 2.0);
+    let tip = shell_windows::tooltip::text(shell_windows::overlay::hwnd()).unwrap_or_default();
+    check(
+        tip.starts_with("PID ") && tip.contains("内存来源：专用提交"),
+        format!("进程行悬停显示完整信息（{tip:?}）"),
+    );
+    ov::move_to(row.0 - 30.0, row.1);
+    check(shell_windows::tooltip::text(shell_windows::overlay::hwnd()).is_none(), "离开进程行：tooltip 收掉");
     check(sections_at_open.1 == sections_closed.1 + 1, "打开必须重绘构成区");
     check(sections_at_open.2 == sections_closed.2 + 1, "打开必须重绘进程区");
     eprintln!("打开立即采样: 样本 {before_samples} -> {open_samples}，重绘 {before_redraws} -> {open_redraws}");

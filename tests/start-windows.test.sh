@@ -11,8 +11,8 @@ esac
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 S="${DIR}/start-windows.sh"
-# 版本号和 macOS 版读同一处（产品版本号的单一来源）
-VERSION="$(sed -nE 's/^version *= *"([^"]+)"/\1/p' "${DIR}/crates/shell-macos/Cargo.toml" | head -n 1)"
+# 版本号和 macOS 版读同一处（产品版本号的单一来源是工作区根的 workspace.package）
+VERSION="$(sed -nE 's/^version *= *"([^"]+)"/\1/p' "${DIR}/Cargo.toml" | head -n 1)"
 PASS=0
 FAIL=0
 
@@ -106,7 +106,7 @@ echo "== 清理：在临时副本里真的删除 =="
 # start-windows.sh 以自身位置推算项目根，把它拷进一个带假目录的临时沙箱即可安全地测真实删除
 SANDBOX="$(mktemp -d)"
 mkdir -p "${SANDBOX}/crates/shell-macos" "${SANDBOX}/platform/windows"
-printf '[package]\nname = "shell-macos"\nversion = "9.9.9"\n' > "${SANDBOX}/crates/shell-macos/Cargo.toml"
+printf '[workspace.package]\nversion = "9.9.9"\n' > "${SANDBOX}/Cargo.toml"
 cp "${S}" "${SANDBOX}/start-windows.sh"
 
 # 清理之前脚本会问 tasklist 有没有浏览器 / 自检程序在运行，有就拒绝清理。这台机器上可能正开着

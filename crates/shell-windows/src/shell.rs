@@ -328,7 +328,7 @@ fn target_for(url: &str, search_prefix: &str) -> (String, bool) {
     if url == START_URL || url.starts_with("data:text/html") {
         return (START_URL.to_string(), true);
     }
-    let target = normalize_input(url, search_prefix);
+    let target = normalize_input(url, search_prefix, env!("CARGO_PKG_VERSION"));
     let start = target == START_URL || target.starts_with("data:text/html");
     (target, start)
 }
@@ -420,7 +420,7 @@ impl Shell {
                     *tab.user_agent.borrow_mut() = ua;
                 }
                 if start {
-                    wv.navigate_html(&start_page_html("Ctrl"));
+                    wv.navigate_html(&start_page_html("Ctrl", env!("CARGO_PKG_VERSION")));
                 } else {
                     wv.navigate(&target);
                 }

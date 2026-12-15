@@ -51,6 +51,7 @@ fn load_map() -> HashMap<String, String> {
         return out;
     }
     let Ok(key) = secure::load_or_create_key() else { return out };
+    // 派生标签属于落盘格式（已加密的 localstorage.enc 靠它解密），不能改
     let key = key.derive(b"litebrowser-localstorage-v1");
     let Some(plain) = key.decrypt(&bytes) else {
         eprintln!("[ls] localstorage.enc 解密失败，忽略");
@@ -73,6 +74,7 @@ fn write_map(map: &HashMap<String, String>) {
         return; // 异常大不写盘
     }
     let Ok(key) = secure::load_or_create_key() else { return };
+    // 派生标签属于落盘格式，读和写必须是同一个（见 load_map），不能改
     let key = key.derive(b"litebrowser-localstorage-v1");
     let bytes = key.encrypt(text.as_bytes());
     let p = path();

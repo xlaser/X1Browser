@@ -50,6 +50,7 @@ pub struct IconStore {
 impl IconStore {
     pub fn open() -> Result<IconStore, String> {
         let data = secure::load_or_create_key().map_err(|e| format!("生成图标库密钥失败：{e}"))?;
+        // 派生标签属于落盘格式（已加密的图标库靠它解密/建索引），不能改
         let key = data.derive(b"litebrowser-site-icons-v1");
         let index_key = data.derive(b"litebrowser-site-icons-index-v1");
         let path = db_path();

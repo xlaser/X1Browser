@@ -1,7 +1,7 @@
-//! 各平台数据目录抽象。Linux 保持 ~/.config/X1Browser（含旧目录迁移）；
-//! macOS 用 ~/Library/Application Support/X1Browser；
+//! 各平台数据目录抽象。Linux 用 ~/.config/X1Browser，macOS 用 ~/Library/Application Support/X1Browser，
 //! Windows 的设置/收藏/历史放 %APPDATA%\X1Browser，缓存放 %LOCALAPPDATA%\X1Browser，
 //! 下载目录取系统「下载」文件夹。
+//! 更早版本的数据目录名不同，首次访问时自动改名过来，见 migrate_dir。
 
 use std::path::PathBuf;
 
@@ -29,19 +29,39 @@ fn app_data(var: &str) -> String {
         .unwrap_or_else(|| home())
 }
 
+/// 目录改名后的自动迁移：新目录还不存在、旧目录还在时，把旧目录整个改名过去
+/// （同一个卷上改名，里面的设置/收藏/历史原样带过来）。olds 从新到旧，只迁第一个找到的；
+/// 改名失败（旧目录被占用等）就不管，之后按新目录新建一份
+fn migrate_dir(new: &str, olds: &[&str]) {
+    if std::path::Path::new(new).exists() {
+        return;
+    }
+    for old in olds {
+        if std::path::Path::new(old).exists() {
+            let _ = std::fs::rename(old, new);
+            return;
+        }
+    }
+}
+
 /// 配置目录（settings.ini / bookmarks.dat 所在），保证存在
 pub fn config_dir() -> PathBuf {
     let dir = if cfg!(target_os = "windows") {
-        format!("{}\\X1Browser", app_data("APPDATA"))
+        let base = app_data("APPDATA");
+        let d = format!("{base}\\X1Browser");
+        // 旧版目录
+        migrate_dir(&d, &[&format!("{base}\\LiteBrowser")]);
+        d
     } else if cfg!(target_os = "macos") {
-        format!("{}/Library/Application Support/X1Browser", home())
+        let base = format!("{}/Library/Application Support", home());
+        let d = format!("{base}/X1Browser");
+        migrate_dir(&d, &[&format!("{base}/LiteBrowser")]);
+        d
     } else {
-        let d = format!("{}/.config/X1Browser", home());
-        // 旧版目录自动迁移（仅 Linux 历史路径）
-        let old = format!("{}/.config/x1-browser", home());
-        if !std::path::Path::new(&d).exists() && std::path::Path::new(&old).exists() {
-            let _ = std::fs::rename(&old, &d);
-        }
+        let base = format!("{}/.config", home());
+        let d = format!("{base}/X1Browser");
+        // 旧版目录，从新到旧
+        migrate_dir(&d, &[&format!("{base}/LiteBrowser"), &format!("{base}/lite-browser")]);
         d
     };
     let p = PathBuf::from(dir);
@@ -52,7 +72,11 @@ pub fn config_dir() -> PathBuf {
 /// 磁盘缓存目录（disk 模式）。Windows 上是 WebView2 的用户数据目录
 pub fn cache_dir() -> PathBuf {
     if cfg!(target_os = "windows") {
-        PathBuf::from(format!("{}\\X1Browser\\webview2", app_data("LOCALAPPDATA")))
+        let base = app_data("LOCALAPPDATA");
+        let d = format!("{base}\\X1Browser");
+        // WebView2 的用户数据（磁盘模式下的登录态）跟着目录名走，旧版目录一并迁过来
+        migrate_dir(&d, &[&format!("{base}\\LiteBrowser")]);
+        PathBuf::from(format!("{}\\webview2", d))
     } else if cfg!(target_os = "macos") {
         PathBuf::from(format!("{}/Library/Caches/X1Browser-cef", home()))
     } else {
@@ -205,6 +229,37 @@ mod tests {
     fn downloads_dir_exists() {
         let _guard = lock_home();
         assert!(downloads_dir().exists());
+    }
+
+    /// 旧版数据目录要整体搬到新目录：里面的文件原样在、旧目录不在了
+    #[test]
+    fn old_data_dir_is_migrated() {
+        let _home = crate::paths::test_support::TempHome::new("paths-migrate");
+        // 设置目录所在：Windows 在 %APPDATA% 下，macOS 在 Application Support 下，Linux 在 .config 下
+        // （Linux 用更早的目录名 lite-browser，验证两级旧名都能一步迁过来）
+        let (old, new) = if cfg!(target_os = "windows") {
+            let base = std::env::var("APPDATA").unwrap();
+            (format!("{base}\\LiteBrowser"), format!("{base}\\X1Browser"))
+        } else if cfg!(target_os = "macos") {
+            let base = format!("{}/Library/Application Support", std::env::var("HOME").unwrap());
+            (format!("{base}/LiteBrowser"), format!("{base}/X1Browser"))
+        } else {
+            let base = format!("{}/.config", std::env::var("HOME").unwrap());
+            (format!("{base}/lite-browser"), format!("{base}/X1Browser"))
+        };
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(std::path::Path::new(&old).join("bookmarks.dat"), b"x").unwrap();
+
+        let dir = config_dir();
+        assert_eq!(dir, PathBuf::from(&new));
+        assert!(!std::path::Path::new(&old).exists(), "旧目录应整体改名过去");
+        assert!(dir.join("bookmarks.dat").exists(), "旧目录里的文件要跟着过来");
+
+        // 新目录已经在就用新的；这时的旧目录（比如上次迁移失败留下的）原样留着，不合并也不删
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(std::path::Path::new(&old).join("settings.ini"), b"old").unwrap();
+        assert_eq!(config_dir(), PathBuf::from(&new));
+        assert!(std::path::Path::new(&old).join("settings.ini").exists());
     }
 
     #[cfg(target_os = "windows")]

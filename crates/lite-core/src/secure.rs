@@ -151,6 +151,7 @@ fn unwrap_with(uuid: &[u8; 16], blob: &[u8]) -> Option<[u8; KEY_LEN]> {
 /// 上一版格式：HMAC-256(UUID, 固定串) 作为包装密钥（没有盐/KDF），仅用于迁移
 fn unwrap_legacy_wrapped(blob: &[u8]) -> Option<[u8; KEY_LEN]> {
     let uuid = host_uuid()?;
+    // 派生标签属于落盘格式（旧版密钥文件靠它解开），不能改
     let secret = hmac_sha256(&uuid, b"litebrowser-history-machine-key-v1");
     let plain = Key(secret).decrypt(blob)?;
     if plain.len() != KEY_LEN {
@@ -335,6 +336,7 @@ impl Key {
 }
 
 fn derive_mac_key(key: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
+    // 派生标签属于落盘格式（已加密的历史靠它校验/解密），不能改
     hmac_sha256(key, b"litebrowser-history-mac-v1")
 }
 

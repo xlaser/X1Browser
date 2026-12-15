@@ -5,6 +5,8 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$DIR/../.." && pwd)"
 
 install -d ~/.local/share/applications ~/.local/share/icons
+# 旧版装过的桌面项和图标会留下一个失效的入口，先清掉
+rm -f ~/.local/share/applications/LiteBrowser.desktop ~/.local/share/icons/lite-browser.svg
 install -m 644 "$ROOT/assets/x1-browser.svg" ~/.local/share/icons/x1-browser.svg
 install -m 644 "$DIR/X1Browser.desktop" ~/.local/share/applications/
 

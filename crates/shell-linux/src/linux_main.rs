@@ -68,9 +68,17 @@ fn main() {
         (disk_cache.clone(), false)
     };
     // 旧版目录迁移（磁盘模式）
-    let old_cache = format!("{home}/.cache/x1-browser-cef");
+    let old_cache = format!("{home}/.cache/lite-browser-cef");
     if !std::path::Path::new(&cache).exists() && std::path::Path::new(&old_cache).exists() {
         let _ = std::fs::rename(&old_cache, &cache);
+    }
+    // 上一版的缓存目录同理。隐私模式不迁：那等于把含明文网址的磁盘缓存搬进内存盘
+    let prev_cache = format!("{home}/.cache/LiteBrowser-cef");
+    if !using_memory
+        && !std::path::Path::new(&cache).exists()
+        && std::path::Path::new(&prev_cache).exists()
+    {
+        let _ = std::fs::rename(&prev_cache, &cache);
     }
     let _ = std::fs::create_dir_all(&cache);
     let settings = Settings {

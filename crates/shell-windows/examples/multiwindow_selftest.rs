@@ -145,6 +145,9 @@ fn main() {
     check(shell::testing::tab_count() == 1 && loaded(&a), "源窗只剩 A");
     shell::testing::execute("document.title = window.__tearSource === 42 ? 'Source alive' : 'Source lost'");
     support::wait(3_000, "撕离后源窗仍保留原 DOM", || current_title(source) == "Source alive");
+    // 等待期间另一个窗口的定时器会把当前窗口切走：接着读抽屉、往地址栏敲草稿之前先切回源窗
+    // （漏了这一句时这两项时过时不过：抽屉读成「没开」，草稿敲进了另一个窗口）
+    window::set_context(source);
     check(shell::testing::drawer() == Some(Drawer::History), "源窗的历史抽屉还开着");
     ui::set_address_text(&draft);
     ui::address_user_update();

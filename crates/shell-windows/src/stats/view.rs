@@ -118,7 +118,7 @@ const PROCESS_SORT_LINE_H: f64 = 22.0;
 const PROCESS_COLLAPSED_ROWS: usize = 5;
 const PROCESS_FILTER_PITCH: f64 = 50.0;
 const PROCESS_FOOTER_BASELINE_GAP: f64 = 16.0;
-const PROCESS_FOOTER_TEXT: &str = "口径：各进程的专用提交（任务管理器「提交大小」）；页面进程不分标签";
+const PROCESS_FOOTER_TEXT: &str = "口径：各进程的专用提交（任务管理器「提交大小」）；页面进程按它渲染的标签命名";
 /// 排版用的矩形（逻辑像素）：区段、图表、格子都用它，和 macOS 版的 NSRect 一一对应
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
@@ -2315,6 +2315,7 @@ mod layout_tests {
             UNIX_EPOCH + Duration::from_secs(seconds),
             kernel,
             pages,
+            &HashMap::new(),
             &readings,
             Some(1),
         )

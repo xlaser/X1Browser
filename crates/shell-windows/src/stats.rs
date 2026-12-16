@@ -3,10 +3,12 @@
 //! 页面引擎的进程让 WebView2 自己列（主进程、页面、GPU、辅助），内存读各进程的专用提交
 //! （GetProcessMemoryInfo 的 PrivateUsage，任务管理器「提交大小」是同一个数）。
 //! 列出来之后已经退出的进程不计；还在却读不出来算读取失败——整次采样作废，不用零去凑合计，
-//! 也不追加趋势样本。WebView2 不公开页面进程属于哪个标签，面板里的页面进程只有编号。
+//! 也不追加趋势样本。页面进程归哪个标签 WebView2 不公开，由 pids 模块自己探出来、给行标上标题；
+//! 对不上号的照旧只有编号。
 
 mod chart;
 mod model;
+mod pids;
 mod view;
 
 pub use chart::TrendRange;
@@ -14,6 +16,9 @@ pub use model::{ProcessFilter, ProcessSort, ProcessSortKey};
 /// 给自检程序用的入口（examples/stats_selftest.rs）。正常运行的代码不碰这里
 #[doc(hidden)]
 pub use view::testing;
+/// 给自检程序用的入口：页面进程归属（examples/page_pid_selftest.rs）
+#[doc(hidden)]
+pub use pids::testing as pid_testing;
 
 use crate::drawer::Drawer;
 use crate::shell;
@@ -174,6 +179,11 @@ pub fn page_memory_total() -> u64 {
     processes().into_iter().filter(|proc| proc.kind == Kind::Renderer).map(|proc| proc.bytes).sum()
 }
 
+/// 此刻活着的页面进程
+fn renderer_pids() -> Vec<u32> {
+    listed().into_iter().filter(|(_, kind)| *kind == Kind::Renderer).map(|(pid, _)| pid).collect()
+}
+
 fn collect_snapshot() -> Result<StatsSnapshot, CollectError> {
     // 壳自己算共用的第一个；页面引擎列出来的按种类分给共用 / 页面两类
     let mut kernel = vec![KernelProcess { pid: unsafe { GetCurrentProcessId() }, flavor: ProcessFlavor::Shell }];
@@ -211,9 +221,36 @@ fn collect_snapshot() -> Result<StatsSnapshot, CollectError> {
             Err(Unreadable::Denied) => return Err(CollectError::MissingReading(pid)),
         }
     }
-    aggregate_snapshot(SystemTime::now(), kernel, pages, &readings, try_memory_pressure_level())
+    let titles = pids::page_titles(&pages);
+    aggregate_snapshot(SystemTime::now(), kernel, pages, &titles, &readings, try_memory_pressure_level())
 }
 // ============ 状态与视图 ============
+
+/// 页面进程和标签的对应关系变了（pids 一轮探测收尾时调）：不重新读内存、不打乱采样节律，
+/// 只给手头这份快照的页面进程行换上标题；换了才重画进程区
+pub(super) fn relabel() {
+    let pages: Vec<u32> = STATS.with(|slot| {
+        slot.borrow()
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.processes.iter().filter(|process| process.category == ProcessCategory::Web).map(|process| process.pid).collect())
+            .unwrap_or_default()
+    });
+    let titles = pids::page_titles(&pages);
+    let changed = STATS.with(|slot| slot.borrow_mut().relabel_pages(&titles));
+    if !changed || !drawer_visible() {
+        return;
+    }
+    // 多窗口时开着状态抽屉的窗口都重画，最后把当前上下文还给用户正在看的窗口
+    let previous = crate::window::window();
+    for sh in shell::all_shells() {
+        if sh.drawer.get() == Some(Drawer::Stats) {
+            crate::window::set_context(sh.hwnd);
+            view::redraw_processes();
+        }
+    }
+    crate::window::set_context(previous);
+}
 
 /// 状态抽屉此刻是不是显示着的（全屏期间界面上只有页面，不算）
 fn drawer_visible() -> bool {
@@ -347,7 +384,9 @@ pub(super) fn toggle_process_expansion(panel: &view::StatsPanel) {
 }
 
 /// 由现有 0.3 秒轮询驱动：可见时每 2 秒采样并按变化重绘，不可见时每十秒只采样。
+/// 顺带把页面进程归属的探测往前推一步（见 pids）
 pub fn tick() {
+    pids::pump();
     let visible = drawer_visible();
     SCHEDULE.with(|schedule| {
         let mut schedule = schedule.borrow_mut();
@@ -362,12 +401,14 @@ pub fn tick() {
 }
 
 /// 打开抽屉时立即采样并整幅重排重绘，同时重置统一调度时钟的最近采样点。
+/// 页面进程归哪个标签也重新探一遍：标题要尽快标到进程行上
 pub fn refresh_data() {
     SCHEDULE.with(|schedule| {
         let mut schedule = schedule.borrow_mut();
         schedule.last_elapsed = Some(schedule.started_at.elapsed());
     });
     sample_and_maybe_redraw(true, true);
+    pids::refresh();
 }
 
 /// `full` 用于打开抽屉：关闭期间画面停在旧内容上，可能与最后一次采样相差多次
@@ -380,6 +421,8 @@ fn sample_and_maybe_redraw(visible: bool, full: bool) {
     if !visible {
         return;
     }
+    // 抽屉开着才去认新出现的页面进程：要动用页面引擎的性能追踪，关着的时候不值得
+    pids::note_pages(&renderer_pids());
 
     // 以各个窗口屏幕上已呈现的快照为基准：显示内容没变的区段不必重绘。
     // 多窗口时，开着状态抽屉的窗口都刷新，最后把当前上下文还给用户正在看的窗口

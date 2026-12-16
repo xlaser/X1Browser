@@ -1,7 +1,8 @@
 //! 状态面板的数据模型：一次快照、进程排行的筛选与排序、面板记着的交互状态。
 //! 和 macOS 版是同一份规则。差别只有两处，都是平台决定的：
 //! - Windows 这边读数只有一种（各进程的专用提交），没有 macOS 那边「实际内存 / RSS 兜底」之分；
-//! - WebView2 不公开「哪个页面进程属于哪个标签」：进程行没有「关联标签」，页面进程按编号列。
+//! - WebView2 不公开「哪个页面进程属于哪个标签」：这层对应关系由 stats::pids 自己探出来，
+//!   探到的页面进程显示标签标题，探不到的按编号列。
 
 use super::chart::{TrendHistory, TrendRange, TrendSample};
 use core::cmp::Ordering;
@@ -137,13 +138,14 @@ impl ProcessSort {
         }
     }
 }
-/// 把此刻读到的进程合成一份快照。`kernel` 是共用的进程，`pages` 是页面进程的编号；
-/// `readings` 是各进程读到的字节数。缺了谁的读数就整份不要（[`CollectError::MissingReading`]），
-/// 不用零去凑一个假的合计
+/// 把此刻读到的进程合成一份快照。`kernel` 是共用的进程，`pages` 是页面进程的编号，`titles` 是
+/// 各页面进程渲染着的那个标签的标题（对不上号的没有，见 pids）；`readings` 是各进程读到的字节数。
+/// 缺了谁的读数就整份不要（[`CollectError::MissingReading`]），不用零去凑一个假的合计
 pub fn aggregate_snapshot(
     wall_time: SystemTime,
     kernel: Vec<KernelProcess>,
     pages: Vec<u32>,
+    titles: &HashMap<u32, String>,
     readings: &HashMap<u32, u64>,
     pressure: Option<i32>,
 ) -> Result<StatsSnapshot, CollectError> {
@@ -189,9 +191,11 @@ pub fn aggregate_snapshot(
         }
         let bytes = required(readings, pid)?;
         pages_total += bytes;
+        // 知道它渲染的是哪个标签就显示那个标签的标题，和 macOS 版一样；对不上号的只有编号
+        let display_name = titles.get(&pid).cloned().unwrap_or_else(|| format!("页面进程 {pid}"));
         processes.push(ProcessMetric {
             pid,
-            display_name: format!("页面进程 {pid}"),
+            display_name,
             category: ProcessCategory::Web,
             flavor: ProcessFlavor::Web,
             bytes,
@@ -318,6 +322,21 @@ impl DashboardState {
     pub fn reject_sample(&mut self) {
         self.stale = true;
     }
+
+    /// 页面进程归到标签上了（见 stats::pids）：给手头这份快照里的页面进程行换上标签标题。
+    /// 返回有没有改动——改了才需要重画进程区。不重新读内存，不打乱采样的节律
+    pub fn relabel_pages(&mut self, titles: &HashMap<u32, String>) -> bool {
+        let Some(snapshot) = self.snapshot.as_mut() else { return false };
+        let mut changed = false;
+        for process in snapshot.processes.iter_mut().filter(|process| process.category == ProcessCategory::Web) {
+            let name = titles.get(&process.pid).cloned().unwrap_or_else(|| format!("页面进程 {}", process.pid));
+            if name != process.display_name {
+                process.display_name = name;
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 #[cfg(test)]
@@ -352,7 +371,7 @@ mod tests {
                 *pid
             })
             .collect();
-        aggregate_snapshot(SystemTime::now(), kernel, pages, &readings, Some(1)).unwrap()
+        aggregate_snapshot(SystemTime::now(), kernel, pages, &HashMap::new(), &readings, Some(1)).unwrap()
     }
 
     #[test]
@@ -381,7 +400,7 @@ mod tests {
         let kernel = vec![shell(10, ProcessFlavor::Shell)];
         let readings = HashMap::from([(10, 80 * MIB)]);
         let error =
-            aggregate_snapshot(SystemTime::now(), kernel, vec![20], &readings, None).unwrap_err();
+            aggregate_snapshot(SystemTime::now(), kernel, vec![20], &HashMap::new(), &readings, None).unwrap_err();
         assert_eq!(error, CollectError::MissingReading(20));
     }
 
@@ -410,6 +429,52 @@ mod tests {
             ]
         );
         assert!(s.processes[..5].iter().all(|p| p.category == ProcessCategory::Kernel));
+    }
+
+    #[test]
+    fn page_processes_are_named_after_the_tab_they_render() {
+        let mut readings = HashMap::new();
+        let kernel = vec![shell(10, ProcessFlavor::Shell), shell(11, ProcessFlavor::Utility)];
+        readings.insert(10, 80 * MIB);
+        readings.insert(11, 3 * MIB);
+        let pages = vec![20, 21, 22];
+        for pid in &pages {
+            readings.insert(*pid, 30 * MIB);
+        }
+        // 21 号对不上号（还没探到，或者它渲染的标签已经关了）
+        let titles = HashMap::from([(20, "GitHub".to_string()), (22, "X1Browser 文档".to_string())]);
+        let s = aggregate_snapshot(SystemTime::now(), kernel, pages, &titles, &readings, None).unwrap();
+        let names: Vec<&str> = s.processes.iter().map(|p| p.display_name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["X1Browser（本体）", "WebView2 辅助进程 11", "GitHub", "页面进程 21", "X1Browser 文档"]
+        );
+        // 标题只管这一行叫什么：类别、字节、合计都不受影响
+        assert!(s.processes[2..].iter().all(|p| p.category == ProcessCategory::Web && p.bytes == 30 * MIB));
+        assert_eq!(s.pages_total, 90 * MIB);
+    }
+
+    #[test]
+    fn relabeling_rewrites_only_page_rows_and_tells_if_anything_changed() {
+        let mut state = DashboardState::default();
+        assert!(!state.relabel_pages(&HashMap::from([(20, "GitHub".to_string())])), "还没有快照");
+        state.accept(snapshot(&[(10, ProcessFlavor::Shell, 80)], &[(20, 30), (21, 5)]));
+        let history_len = state.history.len();
+        let names = |state: &DashboardState| -> Vec<String> {
+            state.snapshot.as_ref().unwrap().processes.iter().map(|p| p.display_name.clone()).collect()
+        };
+        let github = HashMap::from([(20, "GitHub".to_string())]);
+        assert!(state.relabel_pages(&github));
+        assert_eq!(names(&state), ["X1Browser（本体）", "GitHub", "页面进程 21"]);
+        // 同一份标题再来一次：什么都不改
+        assert!(!state.relabel_pages(&github));
+        // 标签关了、对不上号了：退回编号
+        assert!(state.relabel_pages(&HashMap::new()));
+        assert_eq!(names(&state), ["X1Browser（本体）", "页面进程 20", "页面进程 21"]);
+        // 共用进程的行不归这里管；换名字不另起采样点
+        assert_eq!(state.snapshot.as_ref().unwrap().processes[0].display_name, "X1Browser（本体）");
+        assert_eq!(state.history.len(), history_len);
+        assert!(!state.stale);
     }
 
     #[test]

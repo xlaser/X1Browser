@@ -62,11 +62,13 @@ pub enum Action {
     RulesChanged,
     /// 弹出窗口的页面引擎建好了，交给浏览器（webview.rs 投递）
     OpenPopup,
+    /// localStorage 的恢复脚本挂上了：等着它的加载可以发了（webview.rs 投递，参数：标签 ID）
+    RestoreReady,
     /// 退出浏览器（Ctrl+Q，对应 macOS 的 Cmd+Q）
     Quit,
 }
 
-const ACTIONS: [Action; 23] = [
+const ACTIONS: [Action; 24] = [
     Action::NewTab,
     Action::CloseCurrent,
     Action::CloseTab,
@@ -89,6 +91,7 @@ const ACTIONS: [Action; 23] = [
     Action::ShowStartPage,
     Action::RulesChanged,
     Action::OpenPopup,
+    Action::RestoreReady,
     Action::Quit,
 ];
 
@@ -249,12 +252,13 @@ pub fn start(initial: Option<String>) {
     with_shell(|sh| sh.new_tab(&url, true));
 }
 
-/// 窗口要没了：把该留的 Cookie 写进加密备份，再把页面都关掉、放掉引擎
+/// 窗口要没了：把该留的 Cookie、localStorage 写进加密备份，再把页面都关掉、放掉引擎
 pub fn shutdown() {
     // Cookie 收尾会跑消息循环，先固定销毁对象，不能让嵌套消息把 teardown 切到别的窗口
     let Some(sh) = SHELL.with_borrow(|slot| slot.clone()) else { return };
     let hwnd = sh.hwnd;
     crate::cookies::flush_blocking();
+    crate::localstore::flush_blocking();
     let tabs = std::mem::take(&mut *sh.tabs.borrow_mut());
     for tab in tabs {
         drop(tab.webview.borrow_mut().take());
@@ -321,9 +325,11 @@ fn on_webview_attached(id: u64, made: Option<WebView>) {
         let queued = tab.queued_url.borrow_mut().take();
         sh.layout_webviews();
         if let Some(url) = queued {
+            // 第一个页面开头就要能读到上次的 localStorage：先按这个地址把恢复脚本备好
+            sh.target_restore(&tab, &url);
             // 第一个页面引擎：先把磁盘上的 Cookie 备份灌回去，灌完再加载，第一个页面就带着登录态
             if !crate::cookies::hold_load(id, url.clone()) {
-                sh.load_in(&tab, &url);
+                sh.load_when_ready(&tab, &url);
             }
         }
     });
@@ -447,6 +453,22 @@ impl Shell {
         *tab.user_agent.borrow_mut() = ua;
         wv.sync_adblock();
         *tab.webview.borrow_mut() = Some(wv);
+    }
+
+    /// 被拦下过的一次加载（Cookie 灌回去之后调用）：localStorage 的恢复脚本还没挂上，就再由它拦一次
+    pub(crate) fn load_when_ready(&self, tab: &Tab, url: &str) {
+        if !crate::localstore::hold_load(tab.id, url.to_string()) {
+            self.load_in(tab, url);
+        }
+    }
+
+    /// 这个标签接下来要打开 `url`，或者快照、策略变了：把它的页面引擎上的 localStorage 恢复脚本对到这个地址上。
+    /// 页面还没建好的不办：建好的那一下（on_webview_attached）会按排队的地址办
+    pub(crate) fn target_restore(&self, tab: &Tab, url: &str) {
+        let want = crate::localstore::restore_for(&self.prefs.borrow(), url);
+        if let Some(wv) = tab.webview.borrow().as_ref() {
+            wv.sync_restore(want.as_ref().map(|(origin, script)| (origin.as_str(), script.as_str())));
+        }
     }
 
     /// 在标签里打开 url。地址栏、收藏、历史、新标签都走这一道门
@@ -752,6 +774,7 @@ impl Shell {
             Action::ShowStartPage => self.show_start_page(arg as u64),
             Action::RulesChanged => self.adblock_changed(),
             Action::OpenPopup => webview::open_popups(),
+            Action::RestoreReady => crate::localstore::script_ready(arg as u64),
             Action::Quit => window::quit(),
         }
     }
@@ -911,6 +934,8 @@ pub fn on_navigation_starting(tab_id: u64, uri: &str, _cancel: &mut bool) {
             return;
         }
         *tab.pending_url.borrow_mut() = Some(uri.to_string());
+        // 这个文档一开始就要能读到上次的 localStorage：导航出发前把它的恢复脚本备好
+        sh.target_restore(&tab, uri);
         // 链接点进 / 点出兼容站点：换好标识，页面里的资源和之后的导航就用新的。
         // 这一次主文档请求已经带着旧标识出发了；地址栏、收藏、历史打开的不受影响——那些在导航前就设好
         let ua = sh.user_agent_for(uri);
@@ -933,7 +958,7 @@ pub fn cookie_response_received() {
 }
 
 /// 页面提交到了新地址（点链接、重定向、后退前进）：地址栏立刻显示真实地址
-pub fn on_source_changed(tab_id: u64) {
+pub fn on_source_changed(tab_id: u64, new_document: bool) {
     with_tab_shell(tab_id, |sh| {
         let Some(tab) = sh.tab_by_id(tab_id) else { return };
         let wv = tab.webview.borrow();
@@ -943,6 +968,14 @@ pub fn on_source_changed(tab_id: u64) {
         sh.sync_address(&tab);
         // 新的一页：上一页的图标清掉，这个站点以前取到过的先用着
         crate::favicon::reset(&tab, &source);
+        if new_document {
+            // 这个文档要的 localStorage 恢复脚本还没挂上（重定向到了别的 origin、注册没赶上这次提交）：当场补一针，
+            // 之后才能从这个文档 dump（见 localstore.rs）。用不着恢复的内部页不动已经备好的那份
+            if let Some((origin, script)) = crate::localstore::restore_for(&sh.prefs.borrow(), &source) {
+                wv.sync_restore(Some((origin.as_str(), script.as_str())));
+            }
+            wv.restore_committed();
+        }
         // 隐藏元素的脚本是在「文档开始时」注入的，有两种文档赶不上它，提交后补一针（样式表对后面
         // 解析出来的元素一样管用）：
         // · 脚本刚注册、WebView2 还没回话，这个文档就提交了（刚挂上规则就导航、本地站点一眨眼就到）；
@@ -960,7 +993,7 @@ pub fn on_source_changed(tab_id: u64) {
                     wv.execute_script(&script);
                 }
             }
-            wv.deliver_cosmetic();
+            wv.deliver_doc_scripts();
         }
     });
     window::chrome_changed();
@@ -1074,6 +1107,8 @@ pub fn prepare_new_webview(new_id: Option<u64>, uri: &str, wv: &WebView) {
         let ua = sh.user_agent_for(uri);
         wv.set_user_agent(ua.as_deref());
         *tab.user_agent.borrow_mut() = ua;
+        // 它的第一个文档赶不上注册（见 webview::open_popup）：先记下要用的恢复脚本，提交后补
+        sh.target_restore(&tab, uri);
     });
 }
 
@@ -1188,13 +1223,14 @@ pub fn on_resource_requested(tab_id: u64, uri: &str, context: COREWEBVIEW2_WEB_R
 // ---- 轮询 / 历史记录 ----
 
 /// 定时轮询（0.3 秒）：标题、前进后退，补写历史的标题；下载的进度和状态；网站图标的结果；Cookie 备份；
-/// 状态面板的采样（可见时 2 秒一次，关着时 10 秒一次）。
+/// localStorage 快照（每 3 秒一轮）；状态面板的采样（可见时 2 秒一次，关着时 10 秒一次）。
 /// 下载列表变了要重画工具栏上的下载按钮（有进度环）
 pub fn poll() {
     webview::drain_close_queue();
     with_shell(|sh| sh.poll());
     crate::favicon::poll();
     crate::cookies::poll();
+    crate::localstore::poll();
     crate::stats::tick();
     if crate::downloads::poll() {
         window::chrome_changed();
@@ -1686,11 +1722,25 @@ impl Shell {
 
     /// 清空网页数据（「清缓存/Cookie」）：Cookie 按清理白名单逐条留（见 [`crate::cookies::clear_all`]），
     /// `include_cache` 时连磁盘缓存一起清。内存模式下页面缓存本来就只在内存里。
+    /// localStorage 的快照和已开标签里的活数据也一起清：清理白名单里的域名不动（见 [`crate::localstore`]）。
     /// 所有页面共用一份配置，找哪个页面的引擎去清都一样
     pub fn clear_site_data(&self, include_cache: bool) {
         crate::cookies::clear_all(|| {});
         if include_cache {
             self.with_current_webview(|wv| wv.clear_cache());
+        }
+        let rules = lite_core::whitelist::parse(&self.prefs.borrow().clear_whitelist);
+        crate::localstore::clear_except(&rules);
+        for sh in all_shells() {
+            let tabs: Vec<Rc<Tab>> = sh.tabs.borrow().clone();
+            for tab in tabs {
+                if lite_core::whitelist::url_allowed(&tab.url.borrow(), &rules) {
+                    continue;
+                }
+                if let Some(wv) = tab.webview.borrow().as_ref() {
+                    wv.execute_script(crate::localstore::CLEAR_EXPR);
+                }
+            }
         }
     }
 }

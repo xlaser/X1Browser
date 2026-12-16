@@ -32,6 +32,8 @@ pub mod history_panel;
 #[cfg(target_os = "windows")]
 pub mod http;
 #[cfg(target_os = "windows")]
+pub mod localstore;
+#[cfg(target_os = "windows")]
 pub mod overlay;
 #[cfg(target_os = "windows")]
 pub mod scroll;

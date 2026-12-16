@@ -366,7 +366,7 @@ fn release() {
     with_shell(|sh| {
         for (id, url) in waiters {
             if let Some(tab) = sh.tab_by_id(id) {
-                sh.load_in(&tab, &url);
+                sh.load_when_ready(&tab, &url);
             }
         }
     });
@@ -434,7 +434,8 @@ pub fn flush_blocking() {
 
 /// 跑一小会儿消息循环，让页面引擎的回话有机会到达：`done` 成立或者到点就回来。
 /// 碰到 WM_QUIT 不处理，退出去再放回去：外层的消息循环还要靠它收场
-fn pump_until(deadline: Instant, mut done: impl FnMut() -> bool) {
+/// （localStorage 的收尾也用它，见 localstore.rs）
+pub(crate) fn pump_until(deadline: Instant, mut done: impl FnMut() -> bool) {
     let (mut quit, mut msg) = (false, MSG::default());
     while !done() && Instant::now() < deadline {
         unsafe {

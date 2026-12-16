@@ -54,6 +54,10 @@ path = "examples/fullscreen.rs"
 name = "stats_drawer_selftest"
 path = "examples/stats_selftest.rs"
 
+[[example]]
+name = "localstorage_persist_selftest"
+path = "examples/persist_selftest.rs"
+
 [dependencies]
 lite-core = { path = "../lite-core" }
 

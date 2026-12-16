@@ -33,6 +33,34 @@ struct Cosmetic {
     id: Option<String>,
 }
 
+/// 文档开始时注入的 localStorage 恢复脚本（见 [`crate::localstore`]）：只针对一个 origin。
+/// 换了一份时旧的不马上撤，等新的挂上再撤：中间那一刻始终有一份管用
+/// （它们都只补缺的键，前后脚各跑一遍也不碍事）
+#[derive(Default)]
+struct Restore {
+    origin: String,
+    script: String,
+    id: Option<String>,
+    /// 等新的挂上才撤的旧脚本：(origin, ID)
+    old: Vec<(String, String)>,
+}
+
+impl Restore {
+    /// 此刻有没有一份针对当前 origin 的脚本挂在上面。没脚本可挂也算有
+    fn covered(&self) -> bool {
+        self.script.is_empty() || self.id.is_some() || self.old.iter().any(|(origin, _)| origin == &self.origin)
+    }
+}
+
+/// 撤掉几份文档开始时注入的脚本
+fn remove_scripts(core: &ICoreWebView2, ids: impl IntoIterator<Item = String>) {
+    for id in ids {
+        unsafe {
+            let _ = core.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(crate::win::wide(&id).as_ptr()));
+        }
+    }
+}
+
 /// 一个标签的 WebView2：控制器 + 核心。丢弃时关闭（页面进程随之退出）
 pub struct WebView {
     pub controller: ICoreWebView2Controller,
@@ -42,7 +70,118 @@ pub struct WebView {
     /// 和「脚本加上了」的完成回调共用
     cosmetic: Rc<RefCell<Cosmetic>>,
     /// 文档开始时注入的脚本先不注册（弹出窗口的引擎，第一次导航提交之前）
-    cosmetic_deferred: Cell<bool>,
+    doc_scripts_deferred: Cell<bool>,
+    /// 这个页面引擎属于哪个标签：恢复脚本挂上时要告诉壳（它在等这次挂上）
+    tab_id: Cell<u64>,
+    restore: Rc<RefCell<Restore>>,
+    /// 现在这个文档的 localStorage 恢复过（或者用不着）。没恢复过不 dump，见 localstore.rs
+    restored: Cell<bool>,
+    /// 有一次 dump 还没回来
+    dumping: Rc<Cell<bool>>,
+}
+
+impl WebView {
+    /// 这个页面引擎属于哪个标签（接线时登记）
+    pub fn set_tab_id(&self, tab_id: u64) {
+        self.tab_id.set(tab_id);
+    }
+
+    /// 标签要打开 `url` 之前、快照或策略变了之后调用：给这个引擎换上 `want`（origin, 脚本；见 [`crate::localstore::restore_for`]，
+    /// None = 用不着了）。和现在挂着的同一份就不动。弹出窗口的引擎第一次导航提交之前只记下不注册（见 [`open_popup`]）
+    pub fn sync_restore(&self, want: Option<(&str, &str)>) {
+        let replaced = {
+            let mut r = self.restore.borrow_mut();
+            match want {
+                Some((origin, script)) if r.origin == origin && r.script == script => false,
+                Some((origin, script)) => {
+                    let was = r.origin.clone();
+                    if let Some(old) = r.id.take() {
+                        r.old.push((was, old));
+                    }
+                    (r.origin, r.script) = (origin.to_string(), script.to_string());
+                    true
+                }
+                None => {
+                    let gone = std::mem::take(&mut r.old).into_iter().map(|(_, id)| id).chain(r.id.take());
+                    *r = Restore::default();
+                    remove_scripts(&self.core, gone);
+                    false
+                }
+            }
+        };
+        if replaced && !self.doc_scripts_deferred.get() {
+            self.register_restore();
+        }
+    }
+
+    /// 现在这一份恢复脚本还没挂上，也没有同一 origin 的旧脚本顶着：页面引擎刚建好的话，第一个地址等一等再加载
+    pub fn restore_pending(&self) -> bool {
+        !self.restore.borrow().covered()
+    }
+
+    fn register_restore(&self) {
+        let added = self.restore.borrow().script.clone();
+        if added.is_empty() {
+            return;
+        }
+        let slot = self.restore.clone();
+        let core = self.core.clone();
+        let tab_id = self.tab_id.get();
+        let wide = crate::win::wide(&added);
+        let done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_result, id| {
+            let gone = {
+                let mut r = slot.borrow_mut();
+                if r.script != added || id.is_empty() {
+                    // 回话到的时候脚本已经又换过一轮：这一份迟到了，直接撤掉
+                    drop(r);
+                    remove_scripts(&core, [id]);
+                    return Ok(());
+                }
+                // 同一份脚本前后注册了两次的话，先挂上的那个也不要了
+                let mut gone = std::mem::take(&mut r.old).into_iter().map(|(_, id)| id).collect::<Vec<_>>();
+                gone.extend(r.id.replace(id));
+                gone
+            };
+            remove_scripts(&core, gone);
+            // 等着这次挂上的加载可以发了。不在 WebView2 的回调里导航：投给窗口过程
+            shell::post_arg(shell::Action::RestoreReady, tab_id as i64);
+            Ok(())
+        }));
+        unsafe {
+            let _ = self.core.AddScriptToExecuteOnDocumentCreated(PCWSTR(wide.as_ptr()), &done);
+        }
+    }
+
+    /// 文档提交了：它要的那份恢复脚本要是还没挂上（重定向到了别的 origin、注册没赶上这次提交），当场补一针。
+    /// 回来之后这个文档算是恢复过，可以从中 dump 了。调用前先用 [`WebView::sync_restore`] 对到这个文档的地址上
+    pub fn restore_committed(&self) {
+        let script = {
+            let r = self.restore.borrow();
+            (!r.covered()).then(|| r.script.clone())
+        };
+        if let Some(script) = script {
+            self.execute_script(&script);
+        }
+        self.restored.set(true);
+    }
+
+    /// 执行一次 localStorage dump（见 [`crate::localstore::poll`]）：这个文档恢复过、还停在 `origin` 上、
+    /// 上一次已经回来才发；回话带着结果的 JSON 交给 `done`。返回 false = 没发
+    pub fn dump(&self, origin: &str, done: impl FnOnce(String) + 'static) -> bool {
+        if !self.restored.get() || self.dumping.get() || crate::localstore::origin_of(&self.source()).as_deref() != Some(origin) {
+            return false;
+        }
+        self.dumping.set(true);
+        let busy = self.dumping.clone();
+        let sent = self.eval_script(crate::localstore::DUMP_EXPR, move |json| {
+            busy.set(false);
+            done(json);
+        });
+        if !sent {
+            self.dumping.set(false);
+        }
+        sent
+    }
 }
 
 impl Drop for WebView {
@@ -313,7 +452,7 @@ fn open_popup(popup: Popup) {
     if let Err(e) = wire(tab, parent, &wv) {
         eprintln!("[webview] 标签 {tab} 事件接线失败：{e:?}");
     }
-    wv.cosmetic_deferred.set(true);
+    wv.doc_scripts_deferred.set(true);
     shell::prepare_new_webview(Some(tab), &uri, &wv);
     unsafe {
         let _ = args.SetNewWindow(&wv.core);
@@ -368,21 +507,33 @@ impl WebView {
                 c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF })?;
             }
         }
-        Ok(WebView { controller, core, adblock: Cell::new(false), cosmetic: Rc::new(RefCell::new(Cosmetic::default())), cosmetic_deferred: Cell::new(false) })
+        Ok(WebView {
+            controller,
+            core,
+            adblock: Cell::new(false),
+            cosmetic: Rc::new(RefCell::new(Cosmetic::default())),
+            doc_scripts_deferred: Cell::new(false),
+            tab_id: Cell::new(0),
+            restore: Rc::new(RefCell::new(Restore::default())),
+            restored: Cell::new(false),
+            dumping: Rc::new(Cell::new(false)),
+        })
     }
 
     /// 按现在的设置挂上广告过滤。新标签建好时、规则换了时（[`crate::shell::Action::RulesChanged`]）调用。
     /// 弹出窗口的引擎在第一次导航提交之前只挂过滤器：那之前注册的注入脚本不生效也撤不掉（见 [`open_popup`]）
     pub fn sync_adblock(&self) {
         let on = crate::adblock::active();
-        let script = if on && !self.cosmetic_deferred.get() { crate::adblock::cosmetic_script() } else { None };
+        let script = if on && !self.doc_scripts_deferred.get() { crate::adblock::cosmetic_script() } else { None };
         self.set_adblock(on, script.as_deref());
     }
 
-    /// 弹出窗口的引擎完成了第一次导航：注入脚本从现在起可以正常注册（见 [`open_popup`]）
-    pub fn deliver_cosmetic(&self) {
-        self.cosmetic_deferred.set(false);
+    /// 弹出窗口的引擎完成了第一次导航：文档开始时注入的脚本（隐藏元素的、恢复 localStorage 的）从现在起可以正常注册
+    /// （见 [`open_popup`]）
+    pub fn deliver_doc_scripts(&self) {
+        self.doc_scripts_deferred.set(false);
         self.sync_adblock();
+        self.register_restore();
     }
 
     /// 文档开始时注入的脚本注册出去了、WebView2 还没回话。这会儿提交的文档可能赶不上它
@@ -630,6 +781,7 @@ pub fn shutdown() {
 /// 事件接线：每个回调带着自己的标签 ID 转给壳
 fn wire(tab_id: u64, parent: HWND, wv: &WebView) -> windows::core::Result<()> {
     let mut token = 0i64;
+    wv.set_tab_id(tab_id);
     unsafe {
         wv.core.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
@@ -650,8 +802,11 @@ fn wire(tab_id: u64, parent: HWND, wv: &WebView) -> windows::core::Result<()> {
             &mut token,
         )?;
         wv.core.add_SourceChanged(
-            &SourceChangedEventHandler::create(Box::new(move |_sender, _args| {
-                shell::on_source_changed(tab_id);
+            &SourceChangedEventHandler::create(Box::new(move |_sender, args| {
+                // 同一个文档里改地址（pushState、点锚点）不算新文档
+                let mut fresh = BOOL(0);
+                let new_document = args.as_ref().and_then(|args| args.IsNewDocument(&mut fresh).ok()).is_some_and(|_| fresh.as_bool());
+                shell::on_source_changed(tab_id, new_document);
                 Ok(())
             })),
             &mut token,

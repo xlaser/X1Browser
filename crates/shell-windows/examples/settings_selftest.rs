@@ -635,6 +635,33 @@ fn main() {
         "打开开关并保存：马上写了一份备份（是加密格式）",
     );
 
+    // ---- 14b. 「内存模式加密保存 localStorage」的开关走界面：关掉并保存 → 常规域的快照删掉，清理白名单里的留着 ----
+    shell::testing::set_pref(|p| p.persist_localstorage = true);
+    shell_windows::localstore::save_snapshot("http://regular.example", "{\"a\":\"1\"}");
+    shell_windows::localstore::save_snapshot("http://kept.example", "{\"b\":\"2\"}");
+    let snapshot = |origin: &str| shell_windows::localstore::snapshot(origin);
+    open();
+    check(sp::form().persist_localstorage, "localStorage：默认开着，表单里的复选框是勾上的");
+    sp::toggle(Ctl::PersistLocalstorage);
+    sp::set_sites(false, &["kept.example"]);
+    click(Ctl::Save, "保存");
+    let prefs = shell::testing::prefs();
+    check(
+        !prefs.persist_localstorage && prefs.clear_whitelist == "kept.example",
+        "localStorage：开关和清理白名单写进了设置",
+    );
+    check(
+        snapshot("http://regular.example").is_none() && snapshot("http://kept.example").is_some(),
+        "关掉开关并保存：常规域的快照删了，清理白名单里的留着",
+    );
+    open();
+    check(!sp::form().persist_localstorage, "再打开：复选框没勾");
+    sp::toggle(Ctl::PersistLocalstorage);
+    sp::set_sites(false, &[""]);
+    click(Ctl::Save, "保存");
+    let prefs = shell::testing::prefs();
+    check(prefs.persist_localstorage && prefs.clear_whitelist.is_empty(), "打开开关并保存：写进了设置");
+
     // ---- 15. 历史黑名单：界面、保存时清已有历史、Cookie 可保留也可一并清掉 ----
     shell::testing::set_pref(|p| p.history_enabled = true);
     let _ = shell::with_shell(|sh| sh.set_history_enabled(true));

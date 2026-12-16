@@ -114,6 +114,7 @@ pub enum Ctl {
     AdblockUpdate,
     TabSleep,
     PersistCookies,
+    PersistLocalstorage,
     HistoryEnabled,
     Whitelist,
     Blacklist,
@@ -174,7 +175,7 @@ const BLACKLIST_SECTION_H: f32 = 122.0;
 fn card_heights(ua_rows: usize, wl_rows: usize, bl_rows: usize, status_lines: usize) -> ([f32; 5], [f32; 5]) {
     let extra = |rows: usize| site_list::height(rows) - site_list::height(1);
     let status = STATUS_LINE_H * (status_lines.max(1) - 1) as f32;
-    ([214.0, 182.0, 176.0, 188.0, 262.0], [0.0, 0.0, extra(ua_rows), status, extra(wl_rows) + BLACKLIST_SECTION_H + extra(bl_rows)])
+    ([214.0, 182.0, 176.0, 188.0, 292.0], [0.0, 0.0, extra(ua_rows), status, extra(wl_rows) + BLACKLIST_SECTION_H + extra(bl_rows)])
 }
 
 /// 缓存容量的滑块（物理内存的 1%–80%）和设置里的 MB 数互相换算
@@ -227,6 +228,7 @@ pub struct Form {
     pub adblock_enabled: bool,
     pub tab_sleep: bool,
     pub persist_cookies: bool,
+    pub persist_localstorage: bool,
     pub history_enabled: bool,
     /// 保留历史黑名单域名的 Cookie（黑名单本身在 SiteList 草稿里）
     pub blacklist_keep: bool,
@@ -296,6 +298,7 @@ impl SettingsPanel {
                 adblock_enabled: false,
                 tab_sleep: false,
                 persist_cookies: false,
+                persist_localstorage: false,
                 history_enabled: false,
                 blacklist_keep: false,
             }),
@@ -334,6 +337,7 @@ impl SettingsPanel {
             adblock_enabled: prefs.adblock_enabled,
             tab_sleep: prefs.tab_sleep_enabled,
             persist_cookies: prefs.persist_cookies,
+            persist_localstorage: prefs.persist_localstorage,
             history_enabled: prefs.history_enabled,
             blacklist_keep: prefs.blacklist_keep_cookies,
         };
@@ -385,6 +389,7 @@ impl SettingsPanel {
                 p.adblock_enabled = f.adblock_enabled;
                 p.tab_sleep_enabled = f.tab_sleep;
                 p.persist_cookies = f.persist_cookies;
+                p.persist_localstorage = f.persist_localstorage;
                 p.history_enabled = f.history_enabled;
                 p.new_tab_links = f.new_tab_links;
                 p.bookmark_bar_visible = f.bookmark_bar;
@@ -425,6 +430,14 @@ impl SettingsPanel {
         if was_persisting != f.persist_cookies {
             crate::cookies::set_enabled(f.persist_cookies);
         }
+        // localStorage 快照按三档策略收一遍：黑名单一律删；开关关掉时只留白名单的（见 localstore.rs）。
+        // 已开标签的恢复脚本跟着对到新的一份上
+        crate::localstore::remove_matching(&lite_core::whitelist::parse(&blacklist));
+        if !f.persist_localstorage {
+            let keep = shell::with_shell(|sh| lite_core::whitelist::parse(&sh.prefs.borrow().clear_whitelist)).unwrap_or_default();
+            crate::localstore::clear_except(&keep);
+        }
+        crate::localstore::refresh_all();
         // 收藏栏的显示方式跟着设置走（展开 / 收起，页面内容区重新排版）
         crate::bookmark_bar::refresh();
         crate::window::content_changed();
@@ -489,7 +502,7 @@ impl SettingsPanel {
         let wl_h = site_list::height(self.whitelist.rows());
         let bl_h = site_list::height(self.blacklist.rows());
         // 黑名单接在白名单说明下面：白名单长高时，这一块整体往下挪
-        let bl_label_y = ROW0 + 218.0 + (wl_h - site_list::height(1));
+        let bl_label_y = ROW0 + 248.0 + (wl_h - site_list::height(1));
         let bl_sites_y = bl_label_y + 26.0;
         let bl_keep_y = bl_sites_y + bl_h + 8.0;
         let note_bl_y = bl_keep_y + 24.0;
@@ -513,8 +526,9 @@ impl SettingsPanel {
             (Ctl::AdblockUpdate, at(3, (CARD_PAD + 158.0, ROW0 + 64.0, 90.0, 28.0))),
             (Ctl::TabSleep, at(4, (CARD_PAD, ROW0, inner, 20.0))),
             (Ctl::PersistCookies, at(4, (CARD_PAD, ROW0 + 60.0, inner, 20.0))),
-            (Ctl::HistoryEnabled, at(4, (CARD_PAD, ROW0 + 90.0, inner, 20.0))),
-            (Ctl::Whitelist, at(4, (CARD_PAD, ROW0 + 146.0, inner, wl_h))),
+            (Ctl::PersistLocalstorage, at(4, (CARD_PAD, ROW0 + 90.0, inner, 20.0))),
+            (Ctl::HistoryEnabled, at(4, (CARD_PAD, ROW0 + 120.0, inner, 20.0))),
+            (Ctl::Whitelist, at(4, (CARD_PAD, ROW0 + 176.0, inner, wl_h))),
             (Ctl::Blacklist, at(4, (CARD_PAD, bl_sites_y, inner, bl_h))),
             (Ctl::BlacklistKeep, at(4, (CARD_PAD, bl_keep_y, inner, 20.0))),
             (Ctl::Save, (w - FOOTER_EDGE - BTN_W, h - FOOTER_H + 11.0, BTN_W, BTN_H)),
@@ -536,8 +550,8 @@ impl SettingsPanel {
             status_lines,
             note_ad: at(3, (CARD_PAD, ROW0 + 120.0 + status_extra, inner, 20.0)),
             note_sleep: at(4, (CARD_PAD + 20.0, ROW0 + 22.0, inner - 20.0, 34.0)),
-            label_wl: at(4, (CARD_PAD, ROW0 + 120.0, inner, 20.0)),
-            note_wl: at(4, (CARD_PAD, ROW0 + 146.0 + wl_h + 8.0, inner, 34.0)),
+            label_wl: at(4, (CARD_PAD, ROW0 + 150.0, inner, 20.0)),
+            note_wl: at(4, (CARD_PAD, ROW0 + 176.0 + wl_h + 8.0, inner, 34.0)),
             label_bl: at(4, (CARD_PAD, bl_label_y, inner, 20.0)),
             note_bl: at(4, (CARD_PAD, note_bl_y, inner, 34.0)),
         }
@@ -620,6 +634,7 @@ impl SettingsPanel {
                 Ctl::AdblockEnabled => f.adblock_enabled = !f.adblock_enabled,
                 Ctl::TabSleep => f.tab_sleep = !f.tab_sleep,
                 Ctl::PersistCookies => f.persist_cookies = !f.persist_cookies,
+                Ctl::PersistLocalstorage => f.persist_localstorage = !f.persist_localstorage,
                 Ctl::HistoryEnabled => f.history_enabled = !f.history_enabled,
                 Ctl::BlacklistKeep => f.blacklist_keep = !f.blacklist_keep,
                 _ => {}
@@ -1077,6 +1092,7 @@ impl SettingsPanel {
         draw_check_row(&p, r(Ctl::TabSleep), "后台标签休眠（切回时重新加载）", form.tab_sleep, true);
         draw_note(&p, lay.note_sleep, "长时间没看或内存紧张时释放页面内存；播放音视频的标签不会休眠");
         draw_check_row(&p, r(Ctl::PersistCookies), "内存模式加密保存 Cookie（重启后保持登录）", form.persist_cookies, true);
+        draw_check_row(&p, r(Ctl::PersistLocalstorage), "内存模式加密保存 localStorage（重启后保留）", form.persist_localstorage, true);
         draw_check_row(&p, r(Ctl::HistoryEnabled), "记录浏览历史（地址与标题加密存储，可随时清空）", form.history_enabled, true);
         p.text_in("清理白名单", lay.label_wl, PX, false, TEXT, Canvas::LEFT);
         self.whitelist.draw(&p, r(Ctl::Whitelist));
@@ -1180,6 +1196,7 @@ impl SettingsPanel {
             | Ctl::AdblockEnabled
             | Ctl::TabSleep
             | Ctl::PersistCookies
+            | Ctl::PersistLocalstorage
             | Ctl::HistoryEnabled => self.toggle(ctl),
             Ctl::Engine | Ctl::Cache | Ctl::Ua => self.popup(ctl, lay.rect(ctl).unwrap_or_default()),
             Ctl::Slider => {
@@ -1688,7 +1705,7 @@ mod tests {
             assert!((r.0 - card.0 - CARD_PAD).abs() < 0.5 && (card.0 + card.2 - CARD_PAD - r.0 - r.2).abs() < 0.5);
             assert_eq!(r.3, 24.0);
         }
-        assert_eq!(lay.content_h, 1212.0);
+        assert_eq!(lay.content_h, 1242.0);
         // 拉宽到 700：卡片 660，站点列表 632
         let wide = p.compute(700.0, h);
         assert!(wide.cards.iter().all(|c| (c.2 - 660.0).abs() < 0.5));

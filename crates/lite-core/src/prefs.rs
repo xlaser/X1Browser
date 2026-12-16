@@ -126,12 +126,10 @@ impl Prefs {
     pub fn load() -> Self {
         let mut p = Prefs::default();
         let Ok(raw) = std::fs::read_to_string(Prefs::path()) else { return p };
-        // 新格式 LSET1: 加密体；无前缀 = 旧明文（兼容读取，立即转存加密）
-        let plain = if let Some(body) = raw.strip_prefix("LSET1:") {
-            crate::crypto::decrypt_ini(body).unwrap_or_default()
-        } else {
-            p.save(); // 明文 → 加密迁移（旧文件含 homepage URL 明文）
-            raw
+        // 新格式 LSET1: 加密体；无前缀 = 旧明文（兼容读取，读完转存加密）
+        let (plain, legacy_plain) = match raw.strip_prefix("LSET1:") {
+            Some(body) => (crate::crypto::decrypt_ini(body).unwrap_or_default(), false),
+            None => (raw, true),
         };
         for line in plain.lines() {
             if let Some((k, v)) = line.split_once('=') {
@@ -262,6 +260,11 @@ impl Prefs {
         if p.tab_min_width >= p.tab_max_width {
             p.tab_min_width = (p.tab_max_width * 7 / 10).max(60);
         }
+        // 旧明文文件含 homepage URL 明文，读完就换成加密的。要按读进来的值存：
+        // 早先在读之前就存，写回盘的是默认值，用户自己的设置被盖掉
+        if legacy_plain {
+            p.save();
+        }
         p
     }
 
@@ -359,6 +362,32 @@ mod tests {
         assert_eq!(p.blacklist_rules(), vec!["example.com", "*.test.org"]);
         p.history_enabled = false;
         assert!(!p.should_record_history("https://other.example/"));
+    }
+
+    /// 旧版明文 settings.ini：读进来的是用户自己的值，转存加密后盘上也还是这些值
+    #[test]
+    fn legacy_plaintext_settings_are_reencrypted_with_their_own_values() {
+        let _home = crate::paths::test_support::TempHome::new("prefs-legacy");
+        let path = crate::paths::config_dir().join("settings.ini");
+        std::fs::write(
+            &path,
+            "homepage=https://example.org/legacy\nsearch_engine=baidu\nbookmark_bar_visible=false\n",
+        )
+        .unwrap();
+
+        let p = Prefs::load();
+        assert_eq!(p.homepage, "https://example.org/legacy");
+        assert_eq!(p.search_engine, "baidu");
+        assert!(!p.bookmark_bar_visible);
+
+        // 盘上已经是加密的，而且装的是刚读进来的值——不是默认值
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.starts_with("LSET1:"), "明文要立即转存加密");
+        assert!(!raw.contains("example.org"));
+        let q = Prefs::load();
+        assert_eq!(q.homepage, "https://example.org/legacy");
+        assert_eq!(q.search_engine, "baidu");
+        assert!(!q.bookmark_bar_visible);
     }
 
     #[test]

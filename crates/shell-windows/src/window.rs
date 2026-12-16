@@ -1250,7 +1250,7 @@ fn popup_tab_overflow(hwnd: HWND) {
     }
 }
 
-/// 标签右键：目前先有关闭；撕离 / 合并到其它窗口在实现多窗口后加入同一菜单
+/// 标签右键：移到新窗口、合并到其它窗口、关闭
 fn on_right_down(hwnd: HWND, at: (i32, i32)) {
     let (x, y) = point_logical(hwnd, at.0, at.1);
     let index = match where_is(hwnd, x, y).0 {

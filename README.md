@@ -1,10 +1,11 @@
 # X1Browser
 
-极简 Chromium 内核浏览器 —— 跨平台（macOS / Linux / Windows）。
+极简浏览器 —— 跨平台（macOS / Linux / Windows）。macOS / Windows 的页面由系统自带的引擎渲染，程序自己不带内核；Linux 版带 CEF。
 
-- **内核**：CEF 156（Chromium 156，2026 年版）Rust 绑定（[cef-rs](https://github.com/tauri-apps/cef-rs)，Tauri 官方维护，vendored 于 `vendor/cef-rs`）
+- **页面引擎**：macOS 用系统 WebKit（WKWebView），Windows 用系统 WebView2 运行时（Chromium 内核），都不随程序分发；
+  Linux 用 CEF 156（Chromium 156，2026 年版）Rust 绑定（[cef-rs](https://github.com/tauri-apps/cef-rs)，Tauri 官方维护，vendored 于 `vendor/cef-rs`）
 - **架构**：Cargo workspace —— 平台无关核心 `lite-core`（收藏/设置/URL/路径/缓存）+ 各平台原生壳
-  - **macOS**（`crates/shell-macos`）：AppKit（objc2）+ CEF **原生窗口模式**，GPU 加速（ANGLE/Metal），WebGL/WebGPU 可用，输入法/视频走 Chromium 原生路径
+  - **macOS**（`crates/shell-macos`）：AppKit（objc2）+ 系统 WebKit（WKWebView），输入法/视频走系统原生路径
   - **Linux**（`crates/shell-linux`）：GTK3 + CEF **OSR 离屏渲染**（银河麒麟 V10 SP1 aarch64 验证；XWayland 子窗口嵌入死锁的规避方案）
   - **Windows**（`crates/shell-windows`，仅 64 位）：Windows 原生界面（Win32 API + GDI/GDI+，不用界面框架；“Win32”是系统接口的名字，和 32 位无关）+ 系统 **WebView2** 子窗口，架构与 macOS 对称；页面由系统自带的 WebView2 运行时（Chromium 内核）渲染，程序自己不带引擎
 
@@ -12,7 +13,7 @@
 
 | 平台 | 架构 | 状态 | 渲染 |
 |---|---|---|---|
-| macOS | Apple Silicon (arm64) | ✅ | CEF 窗口模式 + GPU |
+| macOS | Apple Silicon (arm64) | ✅ | 系统 WebKit（WKWebView） |
 | 银河麒麟 V10 SP1 / Ubuntu | aarch64 / x86_64 | ✅（麒麟实测） | GTK3 + OSR |
 | Windows 10 / 11 | x64 | ✅（Win11 实测） | Win32 + 系统 WebView2 |
 
@@ -116,7 +117,7 @@ platform/windows/make-dist.ps1 debug                    # debug（带控制台�
 ```
 
 打包产物：`target/dist/windows/X1Browser/`（`x1-browser-windows.exe` + `resources/adblock/`），整个目录拷到别的机器上就能运行。
-设置与收藏：`%APPDATA%\X1Browser\`（`settings.ini`、`bookmarks.dat`、加密的 `history.db` / `icons.db` / `cookies.enc`）；
+设置与收藏：`%APPDATA%\X1Browser\`（`settings.ini`、`bookmarks.dat`、加密的 `history.db` / `icons.db` / `cookies.enc` / `localstorage.enc`）；
 页面引擎的数据：`%LOCALAPPDATA%\X1Browser\webview2\`。
 
 ## 功能
@@ -130,11 +131,11 @@ platform/windows/make-dist.ps1 debug                    # debug（带控制台�
 **macOS**：
 - 多标签：切换即时显示不重载、中键关闭、页面链接/弹窗自动开新标签
 - 原生快捷键：Cmd+T/W/L/R/D/Q、Cmd+±/0 缩放、Ctrl+Tab 切换、F5/F11
-- 状态：工具栏仪表盘按钮打开内存面板——浏览器本体、每个标签页的 WebContent 进程、网络/GPU 进程的常驻内存，每秒刷新
+- 状态：工具栏仪表盘按钮打开内存面板——浏览器本体、每个标签页的 WebContent 进程、网络/GPU 进程的常驻内存，开着时 2 秒、关着时 10 秒采样
 - 广告过滤：基于 WebKit 内容拦截器（WKContentRuleList），复用 uBO/EasyList 的 ABP 规则；四个完整订阅随包分发（首次启动自动转换并缓存，离线开箱即用），订阅地址与自定义规则可配置，可手动更新
 - 下载：工具栏常驻下载按钮（设置齿轮左边）+ 右侧抽屉（Chrome 下载页样式：日期分组、卡片、进度与速度、点文件名打开、复制链接/在 Finder 中显示/移除、下载中取消、中断后继续；询问保存位置时下载立即开始、选好位置后落盘；可固定（页面让位重新排版）或浮动（点页面收起））
-- 网页内中文输入：macOS 原生输入法经 CEF/NSView 原生处理（无需桥接）
-- GPU 加速：WebGL（ANGLE/Metal）、WebGPU（Chromium 156）
+- 网页内中文输入：macOS 原生输入法由系统 WebKit 处理（无需桥接）
+- 图形加速与视频编解码（含 H.264）：由系统 WebKit 负责
 
 **Linux**（GTK 壳，功能最全）：
 - Chrome 式布局：标签栏（含尾随"+"）→ 收藏栏 → 每标签专属工具栏（← → ⟳ 地址栏 ☆ ⚙）→ 页面
@@ -158,25 +159,26 @@ platform/windows/make-dist.ps1 debug                    # debug（带控制台�
 - 广告过滤：复用 uBO/EasyList 的 ABP 规则——每个网络请求发出前先由壳判定，命中的回一个空响应，元素隐藏靠注入样式；四个完整订阅随包分发（离线开箱即用），订阅地址与自定义规则可配置，可手动更新
 - 下载：交给系统 WebView2 下（自带 Cookie、代理、浏览器标识，blob: 也能下），壳只管列表——日期分组、进度与速度、取消后可继续（可恢复暂停）、中断后续传、点文件名打开、在资源管理器中显示
 - 网站图标：标签页图标 + 站点图标库（收藏夹 / 收藏栏 / 历史共用，加密存储）
-- 隐私模式（默认）：每个标签的页面数据只在内存里（InPrivate），重启清空；可选「内存模式加密保存 Cookie」，登录态写进 AES-256-CBC+HMAC 加密的 `cookies.enc`
+- 隐私模式（默认）：每个标签的页面数据只在内存里（InPrivate），重启清空；可选「内存模式加密保存 Cookie / localStorage」——登录态写进 AES-256-CBC+HMAC 加密的 `cookies.enc`，网站存在 localStorage 里的数据写进加密的 `localstorage.enc`，重启后自动恢复。三档策略与 macOS 版一致：清理白名单域名一律保留、历史黑名单域名一律不落盘、其余站点跟开关
 - 后台标签休眠：长时间没看的后台标签关掉页面、释放内存，切回时重新加载（可关）
 - 网页全屏：页面的 HTML5 全屏收起整个界面（标签栏、工具栏、收藏栏、抽屉、提示），Esc 退出
 
 ## 已知限制
 
-- **H.264/AAC（macOS 已解决）**：CEF 官方二进制因 MPEG-LA 专利许可不含专有编解码器。macOS 版已通过
-  **自编译 CEF 158**（`proprietary_codecs=true ffmpeg_branding="Chrome"`）解决——bilibili 1080P 等
-  H.264 站点实测可播。完整可复现流程见 `platform/macos/build-cef.sh`（约 1–2 小时编译，需 ~40GB 磁盘）。
-  Linux 版仍用官方 CEF 二进制，H.264 不可用（WebM/MP3 正常）。
-- **自编译 CEF 分发包**：`/Volumes/Develop/cef-binary-distrib/cef_binary_158..._macosarm64_minimal`，
-  构建时设 `CEF_PATH` 指向它；`./platform/macos/build-cef.sh --from-step 6` 可单独重打 X1Browser。
+- **H.264/AAC（Linux 不可用）**：CEF 官方二进制因 MPEG-LA 专利许可不含专有编解码器，Linux 版 H.264 不可用（WebM/MP3 正常）。
+  macOS 版改用系统 WebKit 后由系统原生支持。`platform/macos/build-cef.sh` 是 CEF 时期自编译含专有编解码器的 CEF 158 的脚本
+  （`proprietary_codecs=true ffmpeg_branding="Chrome"`），已不在构建路径上，留作存档。
 - **Linux CPU 占用偏高**：主进程约 1 核忙等（麒麟 XWayland 与 CEF X 交互的已知问题，详见 kylin-notes）。
 - **Linux GPU**：海思显卡无用户态驱动，走 SwiftShader 软渲染（`--disable-gpu`）；macOS 无此限制。
-- macOS 首版未含：弹性 tab 宽度区间、拖拽重排、配额 LRU 驱逐（后续迭代）。
+- **「缓存容量」滑块只对 Linux 版生效**：macOS / Windows 的设置里也有这个滑块，但这两个壳没有按站点 LRU 驱逐的实现，拖了不生效（后续迭代）。
+- macOS / Windows 未含：恢复已关闭的标签（Cmd/Ctrl+Shift+T）。
 - **Windows 没有安装包和代码签名**：`target/dist/windows/X1Browser/` 是免安装目录，拷走即用；
   没签名的 exe 从网上下载后首次运行会有 SmartScreen 提示。
 - **Windows 撕离/合并按地址重载**：多窗口共用同一 UI 线程和 WebView2 环境；标签撕离或合并时不搬 COM 对象，按原地址在新窗口重新加载，标题和已取到的站点图标保留。
 - **Windows 清理白名单只对 Cookie 生效**：WebView2 的磁盘缓存清理接口不支持按域名排除，因此「清缓存」不能像 macOS 那样保留白名单站点的磁盘缓存。
+- **Windows 磁盘模式不执行持久化策略**：三档策略（清理白名单一律保留、历史黑名单一律不落盘、其余站点跟开关）只在默认的内存模式下生效。缓存模式选「磁盘（保留登录态）」后，各站点的 Cookie 和 localStorage 全部由 WebView2 落盘，历史黑名单域名和关掉的开关都不起作用。macOS 版会在启动、退出、保存设置时按策略清除这些站点的数据；现有的 WebView2 绑定只提供整库或按时间范围清除的接口，没有按域名清除的，这一项没有移植。
+- **Windows 弹出标签的首个文档里 localStorage 晚一步恢复**：WebView2 注册「文档开始时注入的脚本」是异步的，普通标签会在导航前备好脚本；
+  网页弹出的标签（window.open）的首次导航赶不上注册，提交后才补上。只在这种页面开头就读 localStorage 的站点上可能读到空，刷新即正常。
 - **Windows 单实例激活**：再次启动会还原并置前已有窗口；多窗口仍可通过撕离、合并创建。
 
 ## 目录结构
@@ -184,15 +186,15 @@ platform/windows/make-dist.ps1 debug                    # debug（带控制台�
 ```
 crates/
   lite-core/        平台无关核心（收藏/设置/URL/路径/缓存，含单元测试）
-  shell-linux/      Linux 壳（GTK3 + OSR）
-  shell-macos/      macOS 壳（AppKit + CEF 窗口模式，主+helper 双二进制）
+  shell-linux/      Linux 壳（GTK3 + OSR）；暂未注册进 workspace（见根 Cargo.toml）
+  shell-macos/      macOS 壳（AppKit + 系统 WebKit，单二进制；examples/ 里是各面板的自检）
   shell-windows/    Windows 壳（Win32 + 系统 WebView2；examples/ 里是各面板的自检）
-vendor/cef-rs/      CEF Rust 绑定（独立 workspace，gitignore，来源见其 README）
+vendor/cef-rs/      CEF Rust 绑定（独立 workspace，gitignore，来源见其 README；只有 Linux 壳用）
 platform/
   macos/            run-macos.sh / 打包资源
   linux/            run.sh / make-dist.sh / sysroot / .desktop
   windows/          run-windows / make-dist（.ps1 与 .sh 各一份）
-cef/                CEF 二进制缓存（gitignore）
+cef/                CEF 二进制缓存（gitignore；只有 Linux 壳用）
 assets/             图标
 docs/               设计文档 / 实施计划 / 麒麟踩坑记录 / 截图
 ```
@@ -218,9 +220,9 @@ cargo run -p shell-windows --example <名字>      # 跑一趟自检，名字见
 
 Windows 壳的每个面板都有一趟自检（`crates/shell-windows/examples/*_selftest.rs`），开着隐藏窗口、连本机回环上
 自检自己起的服务器：不上屏、不联网，设置 / 历史 / 页面引擎的数据都指到临时目录，不碰真实的那一份，
-跑完自己收拾干净。退出码 0 = 全部通过。`cookie_persist_selftest` 例外：一个进程里建不出第二份页面引擎，
-所以它分三趟跑（`--write`、`--relaunch`、`--no-backup`），共用一个数据目录，每趟都是真正的全新进程——
-命令写在 `crates/shell-windows/examples/cookie.rs` 的文件头。
+跑完自己收拾干净。退出码 0 = 全部通过。有两个例外：一个进程里建不出第二份页面引擎，所以「重新启动」要分几趟跑、
+共用一个数据目录、每趟都是真正的全新进程——`cookie_persist_selftest` 分三趟（`--write`、`--relaunch`、`--no-backup`），
+`localstorage_persist_selftest` 分两趟（`--write`、`--relaunch`），命令写在各自源文件的开头。
 release 版（`cargo build --release -p shell-windows --examples`）跑出来是同一套结果。
 自检给窗口的鼠标、键盘消息是投递 / 发送的，不是真实输入：系统怎么处理真实输入（消息的先后、悬停和「离开」
 通知）只有真窗口上才看得全。碰到「自检全过、真鼠标却不灵」，用调试版带环境变量启动

@@ -19,7 +19,7 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DeleteDC,
     DeleteObject, FF_DONTCARE, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_NORMAL, GetTextMetricsW,
-    HBRUSH, HDC, HFONT, HGDIOBJ, SelectObject, SetBkColor, SetTextColor, TEXTMETRICW, VARIABLE_PITCH,
+    HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, SelectObject, SetBkColor, SetTextColor, TEXTMETRICW, VARIABLE_PITCH,
 };
 use windows::Win32::UI::Input::Ime::{
     GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
@@ -39,16 +39,17 @@ const TEXT_COLOR: gfx::Color = gfx::rgb(0x1F, 0x1F, 0x1F);
 pub enum Key {
     Enter,
     Escape,
-    /// 退格。只有设了处理的输入框才归它管（站点列表的输入处空着时删最后一个标签）；
-    /// 没处理的照常交给编辑控件
-    Backspace,
 }
 
 /// 各输入框自己的行为
 #[derive(Default, Clone)]
 pub struct Hooks {
-    /// 回车 / Esc / 退格。返回 true = 这个键处理掉了，不再交给编辑控件
+    /// 回车 / Esc。返回 true = 这个键处理掉了，不再交给编辑控件
     pub key: Option<Rc<dyn Fn(Key) -> bool>>,
+    /// 退格。只有设了的输入框才归它管（站点列表的输入处空着时删最后一个标签）；
+    /// 没设的照常交给编辑控件。单独成一个回调，不走 `key`：退格是编辑文字的键，
+    /// 混在 `key` 里的话每个只管回车 / Esc 的输入框都得记得把它让出去，漏一处就是「按退格等于取消」
+    pub backspace: Option<Rc<dyn Fn() -> bool>>,
     /// 拿到 / 失去焦点
     pub focus: Option<Rc<dyn Fn(bool)>>,
     /// 没按 Ctrl / Alt 的 Tab（参数：是不是 Shift+Tab）。不设就是「焦点走进页面」
@@ -440,11 +441,6 @@ impl Field {
         }
     }
 
-    /// 按键回调：回调自己说这个键处理了没有（退格常常不归它管，要留给编辑控件）
-    fn call_key(hook: Option<&Rc<dyn Fn(Key) -> bool>>, key: Key) -> bool {
-        hook.is_some_and(|f| f(key))
-    }
-
 /// 输入框问背景色（WM_CTLCOLOREDIT）：文字的底色刷成 `bg`（底板的颜色），底板看起来才是整块的。
 /// `control` 不是这里建的输入框时返回 None
 pub fn colors(hdc: HDC, control: HWND, bg: gfx::Color) -> Option<HBRUSH> {
@@ -459,6 +455,14 @@ pub fn colors(hdc: HDC, control: HWND, bg: gfx::Color) -> Option<HBRUSH> {
 
 pub fn is_field(hwnd: HWND) -> bool {
     OLD.with_borrow(|old_map| old_map.contains_key(&id_of(hwnd)))
+}
+
+/// 输入框连背景重画一遍。背景色随有没有焦点变的输入框，焦点一变就得这么来一次
+/// （不擦背景的话留着的是上一次的底色）
+fn repaint(hwnd: HWND) {
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, true);
+    }
 }
 
 extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -478,13 +482,16 @@ extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let pressed = match key {
                 k if k == VK_RETURN => Some(Key::Enter),
                 k if k == VK_ESCAPE => Some(Key::Escape),
-                k if k == VK_BACK => Some(Key::Backspace),
                 _ => None,
             };
             if let Some(pressed) = pressed {
-                if call_key(hooks.as_ref().and_then(|h| h.key.as_ref()), pressed) {
+                if hooks.as_ref().and_then(|h| h.key.as_ref()).is_some_and(|f| f(pressed)) {
                     return win::OK;
                 }
+            }
+            // 退格只问设了处理的输入框（见 Hooks::backspace）；别的一律留给编辑控件
+            if key == VK_BACK && hooks.as_ref().and_then(|h| h.backspace.as_ref()).is_some_and(|f| f()) {
+                return win::OK;
             }
             // Ctrl+Delete：删掉光标右边的一个词。Ctrl+退格的按键消息也先吃掉：输入控件把它当普通退格，
             // 会先删掉一个字符；真正删词等 TranslateMessage 跟着送来的字符 0x7F（见下面）
@@ -532,23 +539,29 @@ extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_SETFOCUS => {
+            // 先记下「有焦点」，再交给控件：控件在这一步里就会重画、来问背景色，底色得按新的状态给
+            // （地址栏、历史搜索框：有焦点白、没焦点浅灰）
+            FOCUSED.with_borrow_mut(|set| {
+                set.insert(id);
+            });
             let r = call(wp, lp);
             // 聚焦时全选：直接输入就是替换
             if SELECT_ALL.with_borrow(|set| set.contains(&id)) {
                 select_all(Field(hwnd));
             }
-            FOCUSED.with_borrow_mut(|set| {
-                set.insert(id);
-            });
             call_if(hooks.as_ref().and_then(|h| h.focus.as_ref()), true);
+            repaint(hwnd);
             return r;
         }
         WM_KILLFOCUS => {
-            let r = call(wp, lp);
             FOCUSED.with_borrow_mut(|set| {
                 set.remove(&id);
             });
+            let r = call(wp, lp);
             call_if(hooks.as_ref().and_then(|h| h.focus.as_ref()), false);
+            // 底板跟着焦点换了色，控件也得按新的底色重画：不然留着的是上一个状态的颜色，
+            // 没焦点之后它就不动了，浅灰的药丸里夹着一条白的
+            repaint(hwnd);
             return r;
         }
         // 控件没了：它的记录一并清掉

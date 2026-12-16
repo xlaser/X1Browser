@@ -73,7 +73,6 @@ pub fn create(parent: HWND, s: Scale, at: (f32, f32, f32, f32)) -> HWND {
                 match key {
                     Key::Enter => crate::shell::submit_address(),
                     Key::Escape => crate::shell::cancel_address(),
-                    Key::Backspace => return false,
                 }
                 true
             })),

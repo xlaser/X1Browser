@@ -32,7 +32,7 @@ use shell_windows::win::testing as win_test;
 use shell_windows::win::Scale;
 use shell_windows::window::testing as ui;
 use support::check;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_RETURN};
 
 /// 顶部一条（标签栏 + 工具栏）的高度，也是收藏栏的顶边
 const TOP: f32 = TABBAR_H + toolbar::TOOLBAR_H;
@@ -339,6 +339,14 @@ fn main() {
     check(
         dlg::finish_dialog(true) == Some(vec!["新标题".to_string(), "another.example/path".to_string()]),
         "按确定：交回两个输入框的内容",
+    );
+    check(dlg::open_dialog(owner, &form), "再建一个");
+    // 退格是编辑文字的：只删光标前的一个字，不该把对话框关掉（早先退格也被当成了「取消」）
+    dlg::field_key(0, VK_BACK);
+    check(dlg::fields() == ["新标", new.as_str()], "标题里按退格：删掉一个字");
+    check(
+        dlg::finish_dialog(true) == Some(vec!["新标".to_string(), new.clone()]),
+        "按过退格之后对话框还开着：按确定，交回删过的标题",
     );
     check(dlg::open_dialog(owner, &form), "再建一个");
     check(dlg::finish_dialog(false).is_none(), "按取消：什么都不交回");

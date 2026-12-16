@@ -149,8 +149,9 @@ impl SiteList {
                     (self.on_escape)();
                     true
                 }
-                Key::Backspace => self.backspace(),
             })),
+            // 输入处空着时按退格：删掉最后一个标签
+            backspace: Some(Rc::new(|| self.backspace())),
             // 空格、逗号这些和回车一样：这一段录入完了
             separator: Some(Rc::new(|| self.commit())),
             focus: Some(Rc::new(|_| {

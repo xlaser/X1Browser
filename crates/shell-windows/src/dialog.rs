@@ -312,8 +312,12 @@ fn build(owner: HWND, form: &Form) -> Option<HWND> {
     let fields: Vec<Field> = (0..n)
         .map(|i| {
             Field::create(hwnd, scale, field_rect(i, form.text), TEXT_PX, true, Hooks {
+                // 只管回车和 Esc；退格这些编辑文字的键不归这里，交给控件
                 key: Some(Rc::new(|key| {
-                    finish(key == Key::Enter);
+                    match key {
+                        Key::Enter => finish(true),
+                        Key::Escape => finish(false),
+                    }
                     true
                 })),
                 focus: Some(Rc::new(|_| invalidate())),
@@ -500,10 +504,7 @@ fn paint(hwnd: HWND) {
             }
             for (i, field) in d.fields.iter().enumerate() {
                 p.text_in(&d.labels[i], label_rect(i, &d.text), TEXT_PX, false, TEXT, Canvas::LEFT);
-                // 输入框的边框：有焦点时是蓝的。输入控件自己没有边，正好嵌在边框里面
-                let r = field_rect(i, &d.text);
-                let border = if field.focused() { ACCENT } else { FIELD_BORDER };
-                p.fill((r.0 - 1.0, r.1 - 1.0, r.2 + 2.0, r.3 + 2.0), border);
+                draw_field(&p, field_rect(i, &d.text), field.focused());
             }
             draw_button(&p, ok_rect(n, &d.text), &d.ok, hover == Some(Btn::Ok), pressed == Some(Btn::Ok), true);
             draw_button(
@@ -520,6 +521,15 @@ fn paint(hwnd: HWND) {
     unsafe {
         let _ = EndPaint(hwnd, &mut ps);
     }
+}
+
+/// 输入框的边框：有焦点时是蓝的。输入控件自己没有边，嵌在边框里面。
+/// 铺完边框色要把里面盖回底色，四边才是 1 像素的一圈：控件只有一行文字高、
+/// 在框里上下居中（见 fields::control_rect），只铺不盖的话上下会各露出几像素的粗边
+fn draw_field(p: &Painter, r: Rect, focused: bool) {
+    let border = if focused { ACCENT } else { FIELD_BORDER };
+    p.fill((r.0 - 1.0, r.1 - 1.0, r.2 + 2.0, r.3 + 2.0), border);
+    p.fill(r, BG);
 }
 
 /// 「确定」是蓝底白字，「取消」是浅灰底深字
@@ -571,6 +581,27 @@ pub mod testing {
                 field.set_text(text);
             }
         });
+    }
+
+    /// 往第 index 个输入框送一个按键，就是敲键时控件收到的那几个消息：按下、TranslateMessage
+    /// 送出的字符、抬起。送之前先把光标放到末尾：藏着、没焦点的控件光标停在开头，退格没东西可删。
+    /// 回车送 \r，退格送 0x08，Esc 没有字符
+    pub fn field_key(index: usize, vk: VIRTUAL_KEY) {
+        let field = DIALOG.with_borrow(|slot| slot.as_ref().and_then(|d| d.fields.get(index).copied()));
+        let Some(field) = field else { return };
+        fields::to_end(field);
+        let ch = match vk {
+            k if k == VK_RETURN => Some(b'\r' as u32),
+            k if k == VK_BACK => Some(0x08),
+            _ => None,
+        };
+        unsafe {
+            SendMessageW(field.0, WM_KEYDOWN, Some(WPARAM(vk.0 as usize)), Some(LPARAM(0)));
+            if let Some(ch) = ch {
+                SendMessageW(field.0, WM_CHAR, Some(WPARAM(ch as usize)), Some(LPARAM(0)));
+            }
+            SendMessageW(field.0, WM_KEYUP, Some(WPARAM(vk.0 as usize)), Some(LPARAM(0)));
+        }
     }
 
     /// 各输入框此刻的内容
@@ -650,5 +681,28 @@ mod tests {
         assert_eq!(button_at(30.0, 30.0, n, text), None);
         // 没有说明文字时整体上移
         assert!(ok_rect(n, "").1 < ok.1);
+    }
+
+    #[test]
+    fn the_field_border_is_one_pixel_on_every_side() {
+        // 控件只有一行文字高、在框里上下居中：边框要是铺满整块的，上下会各露出几个像素的粗边。
+        // 铺完边框色得把里面盖回底色，四边都只剩 1 像素
+        gfx::startup();
+        let screen = unsafe { GetDC(None) };
+        let c = Canvas::new(screen, 200, 60).expect("离屏画布");
+        unsafe {
+            ReleaseDC(None, screen);
+        }
+        c.clear(BG);
+        let p = Painter::new(&c, Scale(1.0), (0.0, 0.0));
+        // 框在 (10, 10, 100, 24)：边线落在第 9 / 34 行、第 9 / 110 列
+        draw_field(&p, (10.0, 10.0, 100.0, 24.0), true);
+        for (x, y) in [(60, 9), (60, 34), (9, 22), (110, 22)] {
+            assert_eq!(c.pixel(x, y), Some(ACCENT), "边线 ({x},{y})");
+        }
+        // 边线内侧（上下那两处是控件够不着的留白）和外侧都是底色
+        for (x, y) in [(60, 10), (60, 33), (10, 22), (109, 22), (60, 8), (60, 35), (8, 22), (111, 22)] {
+            assert_eq!(c.pixel(x, y), Some(BG), "边线内外 ({x},{y})");
+        }
     }
 }

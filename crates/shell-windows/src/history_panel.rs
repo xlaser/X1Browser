@@ -1372,7 +1372,6 @@ impl Panel for HistoryPanel {
                 match key {
                     Key::Enter => panel().submit_search(),
                     Key::Escape => panel().clear_search(),
-                    Key::Backspace => return false,
                 }
                 true
             })),

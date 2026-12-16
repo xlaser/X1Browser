@@ -1257,7 +1257,6 @@ impl Panel for SettingsPanel {
                 panel().cancel();
                 true
             }
-            Key::Backspace => false,
         });
         let hooks = Hooks {
             key: Some(key),

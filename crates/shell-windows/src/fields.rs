@@ -5,6 +5,7 @@
 //!
 //! 换掉窗口过程只为几件事：回车 / Esc 交给各自的输入框、浏览器快捷键、聚焦时全选、Tab，
 //! 以及系统的单行输入控件没有的 Ctrl+A 和 Ctrl+退格 / Ctrl+Delete。
+//! 地址栏另外要「第一次点进来也全选」（见 [`click_selects_all`]）。
 //! 用 comctl32 的子类接口（SetWindowSubclass）需要 comctl32 v6，那要嵌清单；这里用最老的办法
 //! 换 GWLP_WNDPROC，不依赖任何清单。
 
@@ -81,6 +82,8 @@ thread_local! {
     static HOOKS: RefCell<HashMap<Id, Hooks>> = RefCell::new(HashMap::new());
     /// 聚焦时全选的输入框
     static SELECT_ALL: RefCell<HashSet<Id>> = RefCell::new(HashSet::new());
+    /// 第一次点进来（原来没有焦点）也全选的输入框。只有地址栏设：对话框里的输入框点哪儿光标落哪儿
+    static CLICK_SELECT_ALL: RefCell<HashSet<Id>> = RefCell::new(HashSet::new());
     static FOCUSED: RefCell<HashSet<Id>> = RefCell::new(HashSet::new());
     static FONTS: RefCell<HashMap<Id, HFONT>> = RefCell::new(HashMap::new());
     /// 各输入框的字号（逻辑像素）：摆位置时要知道一行文字有多高
@@ -183,6 +186,14 @@ pub fn select_all(field: Field) {
     unsafe {
         SendMessageW(field.0, EM_SETSEL, Some(WPARAM(len.max(0) as usize)), Some(LPARAM(0)));
     }
+}
+
+/// 鼠标第一次点进这个输入框（原来没有焦点）时整段选中，接着输入就是替换；已经在里面时再点，
+/// 光标落在点击处。和「聚焦时全选」是两回事，分开设：地址栏两样都要，对话框里的输入框都不要
+pub fn click_selects_all(field: Field) {
+    CLICK_SELECT_ALL.with_borrow_mut(|set| {
+        set.insert(id_of(field.0));
+    });
 }
 
 /// 光标挪到开头，内容跟着滚回开头。程序写完文字后用：不然光标在末尾，
@@ -538,6 +549,20 @@ extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 return win::OK;
             }
         }
+        // 鼠标点进原来没有焦点的输入框：系统控件把光标放到点击处，「聚焦时全选」就落空了——点一下文字，
+        // 选区反而没了（以前只有点到输入框外面的边沿才全选）。设了「点进来就全选」的输入框（只有地址栏，
+        // 见 [`click_selects_all`]）第一次点进来补上整段选中：直接输入就是替换。
+        // 已经在里面时的点击照旧，光标落在点击处——不然鼠标没法定位（和 Chrome 一样）。
+        // 对话框里的输入框不设这一项：点哪儿光标落哪儿。输入法正在组字时也不动选区
+        WM_LBUTTONDOWN
+            if !FOCUSED.with_borrow(|set| set.contains(&id))
+                && CLICK_SELECT_ALL.with_borrow(|set| set.contains(&id))
+                && !composing(hwnd) =>
+        {
+            let r = call(wp, lp);
+            select_all(Field(hwnd));
+            return r;
+        }
         WM_SETFOCUS => {
             // 先记下「有焦点」，再交给控件：控件在这一步里就会重画、来问背景色，底色得按新的状态给
             // （地址栏、历史搜索框：有焦点白、没焦点浅灰）
@@ -573,6 +598,9 @@ extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 m.remove(&id);
             });
             SELECT_ALL.with_borrow_mut(|m| {
+                m.remove(&id);
+            });
+            CLICK_SELECT_ALL.with_borrow_mut(|m| {
                 m.remove(&id);
             });
             FOCUSED.with_borrow_mut(|m| {

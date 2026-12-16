@@ -10,6 +10,7 @@ pub mod bookmarks;
 pub mod cache;
 pub mod crypto;
 pub mod download;
+pub mod drawer_resize;
 pub mod history;
 pub mod history_view;
 pub mod icons;

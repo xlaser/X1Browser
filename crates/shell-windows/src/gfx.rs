@@ -355,10 +355,10 @@ fn return_buffer(buffer: BackBuffer) {
     });
 }
 
-/// 给测试用：读画布上一个像素（0xAARRGGBB）。贴图之后缓冲已经还回池里，就读不到了
-#[cfg(test)]
+/// 给测试和自检用：读画布上一个像素（0xAARRGGBB）。贴图之后缓冲已经还回池里，就读不到了
+#[doc(hidden)]
 impl Canvas {
-    pub(crate) fn pixel(&self, x: i32, y: i32) -> Option<Color> {
+    pub fn pixel(&self, x: i32, y: i32) -> Option<Color> {
         let buffer = self.buffer.as_ref()?;
         if x < 0 || y < 0 || x >= buffer.width || y >= buffer.height {
             return None;

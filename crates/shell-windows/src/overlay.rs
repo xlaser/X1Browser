@@ -3,6 +3,9 @@
 //!
 //! 命中规则：窗口区域（SetWindowRgn）设成「所有可见部件矩形的并集」。区域之外鼠标落不到浮层上，
 //! 直接穿到页面；状态提示条再报 HTTRANSPARENT，连它自己那一块也不挡页面。
+//! 区域之内的每一个像素都得由浮层画出来：浮层是不透明的子窗口，画布缓冲又是上一帧用过的（见 gfx 的缓冲池），
+//! 漏画的地方露出来的是上一帧的旧像素。抽屉的调宽带因此放在抽屉里侧、蓝线画在抽屉最左边一列——
+//! 早先它贴在抽屉外面，浮层只画那条线，线上面其余的带宽露着旧像素，看着像页面和抽屉之间隔了一条脏带子
 //! Z 序：页面的子窗口比浮层建得晚，会压在浮层上面，所以页面接上之后要把浮层再提到最上。
 //! 浮层和主窗口客户区左上角对齐、一样大，两边的坐标通用。
 
@@ -14,12 +17,11 @@ use crate::win::{self, Scale};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CombineRgn, CreateRectRgnIndirect, DeleteObject, EndPaint, GetWindowRgn, HDC,
-    HGDIOBJ, PAINTSTRUCT, PtInRegion, RGN_OR, ScreenToClient, SetWindowRgn, UpdateWindow,
+    BeginPaint, ClientToScreen, CombineRgn, CreateRectRgnIndirect, DeleteObject, EndPaint, FillRect, GetDC, GetWindowRgn,
+    HDC, HGDIOBJ, PAINTSTRUCT, PtInRegion, ReleaseDC, RGN_OR, ScreenToClient, SetWindowRgn, UpdateWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VIRTUAL_KEY,
@@ -32,27 +34,18 @@ const CLASS_NAME: PCWSTR = w!("X1BrowserOverlay");
 /// 右下角状态提示的大小（逻辑像素）
 const STATUS_W: f32 = 270.0;
 const STATUS_H: f32 = 22.0;
-/// 拖宽时两次重排至少隔多久：和屏幕的一帧差不多。鼠标消息来得比这密得多，每一条都重排一遍，
-/// 页面跟不上，白费的那些也没人看得见
-const DRAG_FRAME: Duration = Duration::from_millis(1000 / 60);
 
 /// 矩形（逻辑像素，相对主窗口客户区）：x, y, 宽, 高
 pub type Rect = crate::drawer::Rect;
 
-/// 正在拖宽：哪一种抽屉、按下时的 x 和宽度，以及此刻的宽度
+/// 正在拖宽：哪一种抽屉、按下时的 x 和宽度，以及鼠标此刻要的目标宽度
 #[derive(Clone, Copy)]
 struct Drag {
     kind: Drawer,
     start_x: f32,
     start_w: f32,
-    /// 此刻的宽度（逻辑像素）：拖的过程中实时生效，松手才写进设置
+    /// 目标宽度（逻辑像素）：拖的过程中只拿来摆蒙版，松手才按它重排抽屉和页面
     target: f32,
-    /// 已经排到界面上的宽度。鼠标来得比一帧还密时，后面的先攒着，到下一拍再排（见 [`apply_drag`]）
-    applied: f32,
-    /// 上一次重排的时刻
-    last: Instant,
-    /// 攒下的那一次挂着定时器没有（见 [`drag_tick`]）
-    tick_scheduled: bool,
 }
 
 /// 只跟「鼠标现在指着浮层上什么、按着什么」有关的状态，面板里的悬停由各面板自己管
@@ -76,11 +69,13 @@ struct OverlayState {
     parent: HWND,
     mouse: Mouse,
     shown: Option<Drawer>,
+    /// 上一次交给系统的窗口区域（各部件的矩形，设备像素）。区域缩小的时候照着它把露出来的地方补干净
+    rects: Vec<RECT>,
 }
 
 impl OverlayState {
     fn new(parent: HWND) -> Self {
-        OverlayState { window: HWND::default(), parent, mouse: Mouse::default(), shown: None }
+        OverlayState { window: HWND::default(), parent, mouse: Mouse::default(), shown: None, rects: Vec::new() }
     }
 }
 
@@ -92,6 +87,8 @@ thread_local! {
     static SHOWN: Cell<Option<Drawer>> = const { Cell::new(None) };
     static STATES: RefCell<HashMap<isize, OverlayState>> = RefCell::new(HashMap::new());
     static CURRENT: Cell<isize> = const { Cell::new(0) };
+    /// 此刻交给系统的窗口区域（各部件的矩形，设备像素），按窗口保存
+    static RECTS: RefCell<Vec<RECT>> = RefCell::new(Vec::new());
 }
 
 /// 浮层消息先切到父窗口对应的状态：每个窗口有自己的抽屉、悬停和拖宽状态
@@ -107,6 +104,7 @@ pub(crate) fn set_context(id: isize) {
                 parent: PARENT.with(Cell::get),
                 mouse: MOUSE.with_borrow_mut(|mouse| std::mem::take(mouse)),
                 shown: SHOWN.with(Cell::get),
+                rects: RECTS.with_borrow_mut(|rects| std::mem::take(&mut *rects)),
             };
             states.insert(previous, old);
         }
@@ -115,6 +113,7 @@ pub(crate) fn set_context(id: isize) {
         PARENT.with(|slot| slot.set(next.parent));
         MOUSE.with_borrow_mut(|mouse| *mouse = next.mouse);
         SHOWN.with(|slot| slot.set(next.shown));
+        RECTS.with_borrow_mut(|rects| *rects = next.rects);
     });
 }
 
@@ -126,6 +125,7 @@ fn save_context() {
         parent: PARENT.with(Cell::get),
         mouse: MOUSE.with_borrow_mut(|mouse| std::mem::take(mouse)),
         shown: SHOWN.with(Cell::get),
+        rects: RECTS.with_borrow_mut(|rects| std::mem::take(&mut *rects)),
     };
     STATES.with_borrow_mut(|states| states.insert(id, state));
 }
@@ -138,7 +138,7 @@ pub struct Layout {
     pub bar: Option<(Rect, Rect)>,
     /// 开着的抽屉和它的矩形
     pub drawer: Option<(Drawer, Rect)>,
-    /// 抽屉左边的调宽带
+    /// 抽屉左缘里侧的调宽带（鼠标在这上面拖就调宽度）
     pub edge: Option<Rect>,
     /// 右下角的状态提示
     pub status: Option<(Rect, String)>,
@@ -167,7 +167,9 @@ pub fn layout() -> Layout {
         let top = s.logical(crate::window::content_top());
         let dh = (height - top).max(0.0);
         l.drawer = Some((kind, (width - dw, top, dw, dh)));
-        l.edge = Some(((width - dw - drawer::RESIZE_EDGE).max(0.0), top, drawer::RESIZE_EDGE, dh));
+        // 调宽带在抽屉里侧、贴着它的左缘。不能放在抽屉外面（页面上）：那一块得在浮层的窗口区域里
+        // 鼠标才落得到，而浮层是不透明的，除了那条线没有东西可画（见文件头的「命中规则」）
+        l.edge = Some((width - dw, top, drawer::RESIZE_EDGE.min(dw), dh));
     }
     // 网页全屏时界面上只有页面：提示先不显示，还没过期的等退出全屏后接着显示
     if let Some(text) = shell::status().filter(|_| !shell::page_fullscreen()) {
@@ -219,6 +221,7 @@ pub fn create(parent: HWND) -> HWND {
             }
         }
         crate::tooltip::attach(hwnd);
+        crate::resize_mask::attach(parent);
         save_context();
         hwnd
     }
@@ -230,10 +233,12 @@ pub fn shutdown() {
         kind.panel().close();
     }
     crate::tooltip::detach(WINDOW.with(Cell::get));
+    crate::resize_mask::detach(PARENT.with(Cell::get));
     STATES.with_borrow_mut(|states| states.remove(&CURRENT.with(Cell::get)));
     CURRENT.with(|slot| slot.set(0));
     WINDOW.with(|w| w.set(HWND::default()));
     PARENT.with(|p| p.set(HWND::default()));
+    RECTS.with_borrow_mut(|rects| rects.clear());
 }
 
 /// Z 序上紧挨着浮层上面的那个兄弟窗口；浮层已经在最上面时是 None
@@ -317,10 +322,10 @@ pub fn update() {
     let (w, h) = win::client_size(parent);
     let s = Scale::for_window(parent);
     let l = layout();
+    // 区域 = 各部件的并集（调宽带在抽屉里侧，已经含在抽屉的矩形里）
     let rects: Vec<RECT> = [
         l.bar.map(|(clip, _)| to_rect(s, clip)),
         l.drawer.map(|(_, r)| to_rect(s, r)),
-        l.edge.map(|r| to_rect(s, r)),
         l.status.map(|(r, _)| to_rect(s, r)),
     ]
     .into_iter()
@@ -333,26 +338,151 @@ pub fn update() {
     if let Some((kind, r)) = l.drawer {
         kind.panel().resize(drawer::body_rect(r), s);
     }
+    // 上一次的区域：这一次缩掉的地方马上要补（见 uncover）
+    let (previous, was_shown) = (RECTS.with_borrow_mut(|rects| std::mem::take(&mut *rects)), is_shown());
     if rects.is_empty() {
         unsafe {
             let _ = SetWindowRgn(hwnd, None, false);
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
-        return;
-    }
-    unsafe {
-        // 区域 = 各部件的并集。拼好的区域交给系统（SetWindowRgn 之后不能再碰它），临时区域自己删
-        let region = CreateRectRgnIndirect(&rects[0]);
-        for r in &rects[1..] {
-            let part = CreateRectRgnIndirect(r);
-            CombineRgn(Some(region), Some(region), Some(part), RGN_OR);
-            let _ = DeleteObject(HGDIOBJ(part.0));
+    } else {
+        unsafe {
+            // 区域 = 各部件的并集。拼好的区域交给系统（SetWindowRgn 之后不能再碰它），临时区域自己删
+            let region = CreateRectRgnIndirect(&rects[0]);
+            for r in &rects[1..] {
+                let part = CreateRectRgnIndirect(r);
+                CombineRgn(Some(region), Some(region), Some(part), RGN_OR);
+                let _ = DeleteObject(HGDIOBJ(part.0));
+            }
+            SetWindowRgn(hwnd, Some(region), false);
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
         }
-        SetWindowRgn(hwnd, Some(region), false);
-        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        RECTS.with_borrow_mut(|slot| *slot = rects.clone());
+    }
+    if was_shown {
+        uncover(parent, &vacated(&previous, &rects));
     }
     raise();
     invalidate();
+}
+
+/// `old` 里不再被 `new` 盖住的那些条。最多就三四个矩形，挨个减
+fn vacated(old: &[RECT], new: &[RECT]) -> Vec<RECT> {
+    let mut out = Vec::new();
+    for &r in old {
+        let mut pieces = vec![r];
+        for &cut in new {
+            pieces = pieces.into_iter().flat_map(|piece| subtract(piece, cut)).collect();
+        }
+        out.extend(pieces);
+    }
+    out
+}
+
+/// `r` 去掉和 `cut` 重叠的部分，剩下最多四条（上、下、左、右）
+fn subtract(r: RECT, cut: RECT) -> Vec<RECT> {
+    let overlap = RECT {
+        left: r.left.max(cut.left),
+        top: r.top.max(cut.top),
+        right: r.right.min(cut.right),
+        bottom: r.bottom.min(cut.bottom),
+    };
+    if overlap.left >= overlap.right || overlap.top >= overlap.bottom {
+        return vec![r];
+    }
+    let mut out = Vec::new();
+    if overlap.top > r.top {
+        out.push(RECT { bottom: overlap.top, ..r });
+    }
+    if overlap.bottom < r.bottom {
+        out.push(RECT { top: overlap.bottom, ..r });
+    }
+    if overlap.left > r.left {
+        out.push(RECT { top: overlap.top, bottom: overlap.bottom, right: overlap.left, ..r });
+    }
+    if overlap.right < r.right {
+        out.push(RECT { left: overlap.right, top: overlap.top, bottom: overlap.bottom, ..r });
+    }
+    out
+}
+
+/// 浮层刚才盖着、现在不盖了的地方，马上涂成主窗口的底色。
+/// 不补的话那里留着的是上一帧浮层的像素（抽屉的头、列表的分隔线……），要等底下的窗口自己重画才被盖掉。
+/// 页面的子窗口重画是异步的，所以抽屉变窄、关抽屉时都要先补，再让页面长过来（2026-12-17）。
+fn uncover(parent: HWND, rects: &[RECT]) {
+    if rects.is_empty() || parent.is_invalid() {
+        return;
+    }
+    // 自检用：补过多少设备像素（见 testing::uncovered）
+    UNCOVERED.fetch_add(
+        rects.iter().map(|r| area(*r)).sum(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let brush = crate::fields::brush(crate::tabbar::CHROME_BG);
+    unsafe {
+        let hdc = GetDC(Some(parent));
+        if hdc.is_invalid() {
+            return;
+        }
+        for r in rects {
+            let _ = FillRect(hdc, r, brush);
+        }
+        let _ = ReleaseDC(Some(parent), hdc);
+    }
+}
+
+fn area(r: RECT) -> usize {
+    (r.right - r.left).max(0) as usize * (r.bottom - r.top).max(0) as usize
+}
+
+/// 到现在为止补过的设备像素个数（自检查用）
+static UNCOVERED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn what_the_overlay_stops_covering_is_exactly_what_it_used_to_paint() {
+        // 抽屉往右挪了 20（变窄）：让出来的是左边 20 宽的一条，别处都没变
+        let old = [rect(1000, 100, 1440, 900)];
+        let new = [rect(1020, 100, 1440, 900)];
+        assert_eq!(vacated(&old, &new), [rect(1000, 100, 1020, 900)]);
+        // 变宽：什么都不让
+        assert!(vacated(&new, &old).is_empty());
+        // 没盖过东西（刚建出来的浮层）：也没什么可补
+        assert!(vacated(&[], &new).is_empty());
+        // 收藏栏没变、抽屉四边都缩了：收藏栏不算，抽屉让出上、下、左三条
+        let old = [rect(0, 0, 1440, 28), rect(1000, 100, 1440, 900)];
+        let new = [rect(0, 0, 1440, 28), rect(1020, 140, 1440, 860)];
+        assert_eq!(
+            vacated(&old, &new),
+            [rect(1000, 100, 1440, 140), rect(1000, 860, 1440, 900), rect(1000, 140, 1020, 860)]
+        );
+        // 全收起来：整块都让出来
+        assert_eq!(vacated(&new, &[]).len(), 2);
+    }
+
+    #[test]
+    fn cutting_splits_a_rect_into_at_most_four_strips() {
+        let r = rect(0, 0, 100, 100);
+        assert_eq!(
+            subtract(r, rect(20, 20, 40, 40)),
+            [rect(0, 0, 100, 20), rect(0, 40, 100, 100), rect(0, 20, 20, 40), rect(40, 20, 100, 40)]
+        );
+        // 不挨着（挨着也不算重叠）：原样留着
+        assert_eq!(subtract(r, rect(100, 0, 120, 100)), [r]);
+        assert_eq!(subtract(r, rect(0, 100, 100, 120)), [r]);
+        // 正好切掉左边一条：只剩右边
+        assert_eq!(subtract(r, rect(0, 0, 20, 100)), [rect(20, 0, 100, 100)]);
+        // 整块被盖住：什么都不剩
+        assert!(subtract(r, rect(0, 0, 100, 100)).is_empty());
+        assert!(subtract(rect(10, 10, 20, 20), rect(0, 0, 100, 100)).is_empty());
+    }
 }
 
 /// 浮层重画（面板改了自己的内容之后调用）
@@ -387,14 +517,17 @@ fn draw(c: &Canvas, hwnd: HWND) {
         bookmark_bar::render(c, s, at, clip, l.width);
     }
     if let Some((kind, r)) = l.drawer {
+        // 先按交给系统的那块矩形打底（抽屉自己的底色是白的）：抽屉的填充和窗口区域各自取整，显示缩放不是
+        // 整数倍时右边可能差一个像素；漏掉的这一列没人画，露出来的是上一帧的旧像素
+        c.fill(to_rect(s, r), gfx::rgb(0xFF, 0xFF, 0xFF));
         drawer::render(c, s, kind, r, shell::drawer_pinned(), hover);
     }
     if let Some(r) = l.edge {
-        // 调宽带的右缘、贴着抽屉的一条线；悬停时粗一倍、变蓝
-        let x = s.px(r.0 + r.2);
+        // 抽屉最左边的一列（调宽带在抽屉里侧，这就是它的左缘）；悬停 / 拖动时粗一倍、变蓝
+        let x = s.px(r.0);
         let (y, h) = win::span(s, r.1, r.1 + r.3);
         let wide = s.px(if hot_edge { 2.0 } else { 1.0 }).max(1);
-        c.fill_at(x - wide, y, wide, h, if hot_edge { drawer::ACCENT } else { drawer::EDGE_LINE });
+        c.fill_at(x, y, wide, h, if hot_edge { drawer::ACCENT } else { drawer::EDGE_LINE });
     }
     if let Some((r, text)) = l.status {
         draw_status(c, s, r, &text);
@@ -565,21 +698,18 @@ fn on_mouse_move(hwnd: HWND, at: Option<(f32, f32)>) {
         m.dragging
     });
     if let Some(drag) = drag {
-        // 往左拖是拉宽。拖的过程中抽屉和页面跟着鼠标实时改（和 macOS 版一样）：宽度只在内存里改，
-        // 松手才写进设置（见 reset_press）。一帧最多重排一次（见 apply_drag）
+        // 往左拖是拉宽。拖的过程中抽屉、列表和页面都保持不动，只摆一块半透明的蒙版：
+        // 拉宽盖蓝（抽屉左边多出来的那条），变窄盖红（抽屉最左边要去掉的那条）。
+        // 松手才按目标宽度重排一次（见 reset_press），这样不会把页面和列表拖出影子
         let target = shell::clamped_drawer_width(drag.kind, drag.start_w - (x - drag.start_x), l.width) as f32;
         if target != drag.target {
-            let due = MOUSE.with_borrow_mut(|m| {
-                let Some(d) = m.dragging.as_mut() else { return false };
-                d.target = target;
-                d.applied != d.target && d.last.elapsed() >= DRAG_FRAME
+            MOUSE.with_borrow_mut(|m| {
+                if let Some(d) = m.dragging.as_mut() {
+                    d.target = target;
+                }
             });
-            if due {
-                apply_drag(drag.kind, target);
-            } else {
-                schedule_tick();
-            }
         }
+        show_mask(drag, target, &l);
     } else {
         // 收藏栏：悬停高亮；鼠标在栏上这件事也告诉它（自动隐藏的靠这个保持展开）
         let on_bar = bar_at(&l, x, y);
@@ -655,16 +785,7 @@ fn on_left_down(hwnd: HWND, at: (i32, i32)) {
     let l = layout();
     if l.edge.is_some_and(|r| drawer::contains(r, x, y)) {
         let started = MOUSE.with_borrow_mut(|m| {
-            m.dragging = shell::begin_drawer_resize().map(|(kind, w)| Drag {
-                kind,
-                start_x: x,
-                start_w: w,
-                target: w,
-                applied: w,
-                // 按下去时算作刚够一帧：第一次挪动马上生效
-                last: Instant::now() - DRAG_FRAME,
-                tick_scheduled: false,
-            });
+            m.dragging = shell::begin_drawer_resize().map(|(kind, w)| Drag { kind, start_x: x, start_w: w, target: w });
             m.dragging
         });
         if started.is_some() {
@@ -732,20 +853,20 @@ fn release() {
     }
 }
 
-/// 把拖到的宽度排到界面上：抽屉和页面都按它改，抽屉当场重画（见 paint_now）
-fn apply_drag(kind: Drawer, width: f32) {
-    shell::resize_drawer(kind, width);
-    MOUSE.with_borrow_mut(|m| {
-        if let Some(d) = m.dragging.as_mut() {
-            d.applied = width;
-            d.last = Instant::now();
-        }
-    });
-    paint_now();
+/// 按目标宽度摆蒙版；宽度没变就收起。抽屉此刻还是按下时的宽度，布局不会在拖动中变化
+fn show_mask(drag: Drag, target: f32, l: &Layout) {
+    let owner = PARENT.with(Cell::get);
+    let Some((_, r)) = l.drawer else {
+        crate::resize_mask::hide(owner);
+        return;
+    };
+    match lite_core::drawer_resize::mask(r.0, r.1, r.3, drag.start_w, target) {
+        Some((strip, mask)) => crate::resize_mask::show(owner, strip, mask),
+        None => crate::resize_mask::hide(owner),
+    }
 }
 
-/// 浮层当场重画，不等下一条绘制消息：拖得快的时候鼠标消息排在绘制消息前面，窗口区域已经挪了、
-/// 画面还停在上一帧，露出来的是旧像素
+/// 浮层当场重画，不等下一条绘制消息：拖宽结束时按新宽度画好抽屉，再让页面长过来
 fn paint_now() {
     let hwnd = WINDOW.with(Cell::get);
     if !hwnd.is_invalid() {
@@ -755,54 +876,27 @@ fn paint_now() {
     }
 }
 
-/// 这一次先攒着：主窗口上挂一拍定时器，到点排掉（见 drag_tick）。鼠标停住不动、再没有下一条消息，
-/// 攒下的那一次也要排上；已经挂着就不用再挂
-fn schedule_tick() {
-    let already = MOUSE.with_borrow_mut(|m| {
-        m.dragging.as_mut().is_some_and(|d| std::mem::replace(&mut d.tick_scheduled, true))
-    });
-    if !already {
-        crate::window::drag_timer(true);
-    }
-}
-
-/// 主窗口的定时器到点（拖宽中）：把攒下的那一次排上，定时器撤掉，下一次挪动再按需挂
-pub fn drag_tick() {
-    let pending = MOUSE.with_borrow_mut(|m| {
-        m.dragging.as_mut().and_then(|d| {
-            d.tick_scheduled = false;
-            (d.applied != d.target).then_some((d.kind, d.target))
-        })
-    });
-    crate::window::drag_timer(false);
-    if let Some((kind, width)) = pending {
-        apply_drag(kind, width);
-    }
-}
-
 /// 失去捕获：按着的、拖着的都作废，面板里的拖动也通知到。
-/// 拖宽拖到一半断了：宽度停在鼠标最后指的地方，照样写进设置
+/// 拖宽结束（松手，或者拖到一半断了）：蒙版收走，按鼠标最后指的宽度把抽屉和页面重排一次、写进设置
 fn reset_press() {
-    let (had, resized, leftover) = MOUSE.with_borrow_mut(|m| {
+    let (had, drag) = MOUSE.with_borrow_mut(|m| {
         let had = m.pressed.is_some() || m.dragging.is_some() || m.bar_pressed;
-        let (resized, leftover) = match m.dragging {
-            Some(d) => (d.target != d.start_w, (d.applied != d.target).then_some((d.kind, d.target))),
-            None => (false, None),
-        };
+        let drag = m.dragging.take();
         m.pressed = None;
-        m.dragging = None;
         m.bar_pressed = false;
-        (had, resized, leftover)
+        (had, drag)
     });
-    crate::window::drag_timer(false);
-    // 最后一下挪动还没排上（见 on_mouse_move）：按鼠标最后指的宽度排好，当场重画
-    if let Some((kind, width)) = leftover {
-        shell::resize_drawer(kind, width);
-        paint_now();
-    }
-    // 拖的过程中宽度只在内存里改，到这里才落盘。没挪过就不写
-    if resized {
-        shell::save_prefs();
+    if let Some(drag) = drag {
+        // 蒙版可能盖在页面上，必须先收走再重排，不然新页面上会留一块颜色
+        crate::resize_mask::hide(PARENT.with(Cell::get));
+        if drag.target != drag.start_w {
+            shell::resize_drawer_live(drag.kind, drag.target);
+            paint_now();
+            shell::fit_page_to_drawer();
+            shell::save_prefs();
+            // 别人的抽屉也按新宽度排（设置是所有窗口共用的一份）
+            shell::prefs_saved();
+        }
     }
     bookmark_bar::cancel_press();
     let l = layout();
@@ -911,9 +1005,16 @@ fn on_key(wp: WPARAM) -> bool {
 
 // ---- 给自检程序用的入口（examples/drawer_selftest.rs）。正常运行的代码不碰这里 ----
 
+/// 离屏画浮层时先铺的底色：上屏的界面上没有它，看到它就是浮层没画的地方
+#[doc(hidden)]
+pub const TEST_BG: gfx::Color = gfx::rgb(0xE8, 0xEA, 0xED);
+
 #[doc(hidden)]
 pub mod testing {
     use super::*;
+
+    /// 离屏画的底色（见 [`pixel`]）：看到它就是浮层没画的地方
+    pub use super::TEST_BG;
 
     fn overlay() -> HWND {
         WINDOW.with(Cell::get)
@@ -1009,14 +1110,12 @@ pub mod testing {
         }
     }
 
-    /// 把浮层此刻的样子离屏画出来存成 PNG（人工核对用）：和上屏是同一个画法，按此刻的缩放画。
-    /// 自检的窗口不上屏，要看它画成什么样只能这样取
-    pub fn snapshot(path: &str) -> bool {
-        use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
-
+    /// 把浮层此刻的样子离屏画出来（人工核对用）：和上屏是同一个画法，按此刻的缩放画。
+    /// 自检的窗口不上屏，要看它画成什么样只能这样取。底色先铺成一种上屏时不会有的颜色，好认出浮层没画的地方
+    fn render_offscreen() -> Option<Canvas> {
         let hwnd = overlay();
         if hwnd.is_invalid() {
-            return false;
+            return None;
         }
         let (w, h) = win::client_size(hwnd);
         let screen = unsafe { GetDC(None) };
@@ -1024,10 +1123,31 @@ pub mod testing {
         unsafe {
             let _ = ReleaseDC(None, screen);
         }
-        let Some(c) = made else { return false };
-        c.clear(gfx::rgb(0xE8, 0xEA, 0xED));
+        let c = made?;
+        c.clear(TEST_BG);
         draw(&c, hwnd);
-        c.save_png(path)
+        Some(c)
+    }
+
+    /// 把浮层此刻的样子离屏画出来存成 PNG（人工核对用）
+    pub fn snapshot(path: &str) -> bool {
+        render_offscreen().is_some_and(|c| c.save_png(path))
+    }
+
+    /// 浮层此刻离屏画出来之后 (x, y)（设备像素）的颜色；浮层没建是 None。
+    /// 没画的地方是 [`TEST_BG`]
+    pub fn pixel(x: i32, y: i32) -> Option<gfx::Color> {
+        render_offscreen().and_then(|c| c.pixel(x, y))
+    }
+
+    /// 到现在为止补过的设备像素个数：浮层的区域缩了多少，就得补多少（见 uncover）
+    pub fn uncovered() -> usize {
+        UNCOVERED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 上面的计数归零
+    pub fn forget_uncovered() {
+        UNCOVERED.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// 此刻是不是在拖宽

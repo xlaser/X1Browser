@@ -933,8 +933,7 @@ define_class! {
         #[unsafe(method(histMerge:))]
         unsafe fn merge_action(&self, sender: Option<&NSButton>) {
             let on = sender.map(|b| b.state() == objc2_app_kit::NSControlStateValueOn).unwrap_or(false);
-            with_cur(|p| { p.merge.set(on); p.expanded.borrow_mut().clear(); p.page.set(0); });
-            refresh();
+            set_merge(on);
         }
 
         #[unsafe(method(histPagePrev:))]
@@ -1806,7 +1805,18 @@ pub fn build_content_for(mtm: MainThreadMarker, win: u64) -> Retained<NSView> {
     if let Some(r) = existing {
         return r.into_super();
     }
+    // 开关的初值是设置里记着的上次的选法（见 set_merge）
+    with_cur(|p| p.merge.set(saved_merge_for(win)));
     build_content_impl(mtm)
+}
+
+/// 这个窗口的壳里记着的「合并相同网站」（设置文件里的那一项）；壳还没登记时按关
+fn saved_merge_for(win: u64) -> bool {
+    crate::shell::all_shells()
+        .into_iter()
+        .find(|sh| sh.id == win)
+        .map(|sh| sh.prefs.borrow().history_merge_sites)
+        .unwrap_or(false)
 }
 fn build_content_impl(mtm: MainThreadMarker) -> Retained<NSView> {
     let root = HistoryRoot::new(mtm);
@@ -1851,6 +1861,9 @@ fn build_content_impl(mtm: MainThreadMarker) -> Retained<NSView> {
 
     let merge_btn = unsafe { NSButton::checkboxWithTitle_target_action(
         &NSString::from_str("合并相同网站"), Some(target), Some(sel!(histMerge:)), mtm) };
+    // 复选框画成设置里记着的那个选法
+    let merged = with_cur(|p| p.merge.get());
+    unsafe { merge_btn.setState(if merged { objc2_app_kit::NSControlStateValueOn } else { objc2_app_kit::NSControlStateValueOff }) };
     root.addSubview(&merge_btn);
     with_cur(|p| *p.merge_btn.borrow_mut() = Some(merge_btn));
 
@@ -1940,7 +1953,19 @@ fn debug_heat_info_impl() -> (bool, bool, Vec<u8>) {
 }
 #[allow(dead_code)]
 fn debug_set_merge_impl(on: bool) {
+    set_merge(on);
+}
+
+/// 「合并相同网站」换了个选法：分页作用于站点组，展开只影响当前页。
+/// 选法记进设置、马上落盘——它不在设置面板里，没有「保存」那一步；下次打开抽屉还是这样
+fn set_merge(on: bool) {
     with_cur(|p| { p.merge.set(on); p.expanded.borrow_mut().clear(); p.page.set(0); });
+    // 记进这个窗口的壳的设置里（和上面改的是同一个窗口）
+    if let Some(sh) = crate::shell::all_shells().into_iter().find(|sh| sh.id == ctx_win()) {
+        let mut prefs = sh.prefs.borrow_mut();
+        prefs.history_merge_sites = on;
+        prefs.save();
+    }
     refresh();
 }
 #[allow(dead_code)]

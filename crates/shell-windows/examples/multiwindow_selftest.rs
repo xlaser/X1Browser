@@ -4,14 +4,18 @@
 //!
 //! 覆盖：单标签窗口不可撕离、撕离时的跟随预览卡、撕离成新窗口、每窗口的抽屉状态、
 //! 合并回源窗（拖拽 / 标签右键菜单 / 直接调用）、右键动作落在收到右键的窗口上、
-//! 关空一个窗口不退出其它窗口、单实例激活。
+//! 关空一个窗口不退出其它窗口、单实例激活、
+//! 设置是所有窗口共用的一份（A 改了设置、B 再保存，A 的改动不丢；B 改的排版 A 也跟着变）。
 
 mod support;
 
+use shell_windows::bookmark_bar;
 use shell_windows::drawer::Drawer;
+use shell_windows::settings_panel::{self, Ctl};
 use shell_windows::shell;
 use shell_windows::tabbar;
 use shell_windows::tear_preview;
+use shell_windows::win::Scale;
 use shell_windows::window::{self, testing as ui};
 use shell_windows::win::testing as win_test;
 use support::check;
@@ -200,6 +204,47 @@ fn main() {
     check(shell::testing::tab_count() == 2, "右键「关闭标签」关的是收到右键的窗口里的标签");
     window::set_context(second);
     check(shell::testing::tab_count() == 1, "另一个窗口的标签原样保留");
+
+    // ---- 设置是所有窗口共用的一份：窗口 A 改了一项，早就开着的窗口 B 再保存设置，A 的改动不能被盖掉 ----
+    // （以前每个窗口各读一份设置放在自己的壳里，B 存盘时把它手里那份旧值整份写回，A 刚改的就没了）
+    window::set_context(source);
+    check(!shell::history_merge_sites(), "起点：「合并相同网站」关着");
+    shell::set_history_merge_sites(true);
+    let source_top = shell::testing::webview_bounds().map(|b| b.top);
+    window::set_context(second);
+    check(shell::history_merge_sites(), "窗口 B 读到的已经是窗口 A 改的值，不用重开窗口");
+    // 窗口 B 在设置抽屉里把收藏栏改成常显，点保存
+    shell::toggle_drawer(Drawer::Settings);
+    check(shell::testing::drawer() == Some(Drawer::Settings), "窗口 B 打开设置抽屉");
+    settings_panel::testing::toggle(Ctl::BookmarkAutoHide);
+    settings_panel::testing::save();
+    window::set_context(second);
+    let saved = lite_core::prefs::Prefs::load();
+    check(saved.history_merge_sites, "窗口 B 保存之后，窗口 A 改的「合并相同网站」还在设置文件里");
+    let bar = Scale::for_window(second).px(bookmark_bar::BAR_H);
+    let second_top = shell::testing::webview_bounds().map(|b| b.top);
+    check(
+        saved.bookmark_bar_visible && !saved.bookmark_bar_auto_hide && second_top == source_top.map(|top| top + bar),
+        format!("窗口 B 的收藏栏改成常显：B 的内容区让出 {bar} 像素（{source_top:?} → {second_top:?}）"),
+    );
+    window::set_context(source);
+    let followed = shell::testing::webview_bounds().map(|b| b.top);
+    check(
+        followed == second_top,
+        format!("窗口 A 的收藏栏也跟着常显、内容区已经让位，不用等重新启动（{followed:?}）"),
+    );
+    // 改回去，不然后面的用例排版不一样
+    window::set_context(second);
+    shell::toggle_drawer(Drawer::Settings);
+    settings_panel::testing::toggle(Ctl::BookmarkAutoHide);
+    settings_panel::testing::save();
+    window::set_context(source);
+    check(
+        shell::testing::webview_bounds().map(|b| b.top) == source_top,
+        "改回去：窗口 A 的内容区顶边回到原处",
+    );
+    // 接下来的合并是在窗口 B 上做的：当前窗口切回 B
+    window::set_context(second);
 
     // 直接调用合并回去；目标窗销毁后再合并到它：失败，且源标签不丢
     check(shell::testing::merge_tab_into(0, source), "把右键撕离的 B 合并回去");

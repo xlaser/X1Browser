@@ -7,7 +7,7 @@ use crate::download_panel::DownloadButton;
 use crate::hover::HoverButton;
 use crate::tabbar::{TabBar, TABBAR_H};
 use lite_core::bookmarks::Bookmarks;
-use lite_core::prefs::Prefs;
+use lite_core::prefs::SharedPrefs;
 pub use lite_core::url::{normalize_input, start_page_html, START_URL};
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, NSObjectProtocol};
@@ -138,6 +138,8 @@ pub struct Shell {
     pub scripts_btn: Retained<NSButton>,
     /// 抽屉左边缘的宽度拖拽手柄/边线
     pub drawer_resize: Retained<crate::drawer::DrawerResizeHandle>,
+    /// 拖宽时盖在页面或抽屉上的半透明蒙版
+    pub drawer_resize_mask: Retained<crate::drawer::DrawerResizeMask>,
     /// 状态按钮（内存占用面板）
     pub stats_btn: Retained<NSButton>,
     /// 收藏栏的滑动容器（高度 0..BM_BAR_H，clipsToBounds）
@@ -164,7 +166,8 @@ pub struct Shell {
     pub last_recorded: RefCell<(String, String)>,
     pub tabs: RefCell<Vec<Rc<Tab>>>,
     pub current: Cell<usize>,
-    pub prefs: RefCell<Prefs>,
+    /// 设置：整个进程共用的一份（见 [`SharedPrefs`]），别的窗口改了这里读到的就是新值
+    pub prefs: SharedPrefs,
     /// 当前会话的 data store（隐私=nonPersistent / 磁盘=default）
     pub data_store: Retained<WKWebsiteDataStore>,
     /// 状态轮询定时器（读 title/url/进度/前进后退）
@@ -815,7 +818,7 @@ impl AddressFieldCell {
     }
 }
 
-// 地址栏：聚焦时自动全选
+// 地址栏：聚焦时自动全选；第一次点进来也全选，之后再点是定位光标（像 Chrome）
 define_class! {
     #[unsafe(super(NSTextField))]
     #[thread_kind = MainThreadOnly]
@@ -831,10 +834,17 @@ define_class! {
             yes
         }
 
+        /// 点一下地址栏。系统的控件是把光标放到点击处，那样第一次点进来「聚焦时全选」就落空了。
+        /// 原来没有焦点时补上整段选中：直接输入就是替换。已经在里面时不再全选——像 Chrome，
+        /// 不然鼠标没法把光标放到中间。只有地址栏这样，对话框里的输入框不走这里
         #[unsafe(method(mouseDown:))]
         unsafe fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
+            // 得在交给 super 之前问：super 处理这一下时地址栏就拿得到焦点了
+            let was_focused = self.currentEditor().is_some();
             let _: () = msg_send![super(self), mouseDown: event];
-            self.selectText(None);
+            if !was_focused {
+                self.selectText(None);
+            }
         }
     }
 }
@@ -899,7 +909,8 @@ impl Shell {
 
     pub fn build_at(initial_url: &str, origin: NSPoint, size: NSSize) -> Rc<Shell> {
         let mtm = MainThreadMarker::new().unwrap();
-        let prefs = Prefs::load();
+        // 设置是进程里共用的一份：第一个窗口读文件，后面的窗口接着用
+        let prefs = SharedPrefs::shared();
         let window_id = NEXT_WINDOW_ID.with(|n| {
             let id = n.get();
             n.set(id + 1);
@@ -909,7 +920,7 @@ impl Shell {
         let (w, h) = (size.width, size.height);
 
         // data store：内存模式缓存仅存内存、重启清空（进程级共享 store）；磁盘模式缓存落盘、重启保留
-        let data_store = if prefs.cache_backend == "memory" {
+        let data_store = if prefs.borrow().cache_backend == "memory" {
             MEMORY_STORE.with(|m| {
                 let mut slot = m.borrow_mut();
                 slot.get_or_insert_with(|| unsafe {
@@ -921,7 +932,7 @@ impl Shell {
             unsafe { WKWebsiteDataStore::defaultDataStore(mtm) }
         };
 
-        let (window, tabbar, content, entry, back, fwd, reload, star, gear, download, stats_btn, drawer, settings_drawer, stats_drawer, bookmarks_drawer, history_drawer, history_btn, scripts_drawer, scripts_btn, drawer_resize, bm_container, bmbar, status) = unsafe {
+        let (window, tabbar, content, entry, back, fwd, reload, star, gear, download, stats_btn, drawer, settings_drawer, stats_drawer, bookmarks_drawer, history_drawer, history_btn, scripts_drawer, scripts_btn, drawer_resize, drawer_resize_mask, bm_container, bmbar, status) = unsafe {
             // 子类不自动继承父类的构造方法，按 Objective-C 的写法直接调同一个构造器
             let window: Retained<LiteWindow> = msg_send![
                 super(LiteWindow::alloc(mtm).set_ivars(())),
@@ -1099,6 +1110,10 @@ impl Shell {
             let drawer_resize = crate::drawer::DrawerResizeHandle::new(mtm);
             root.addSubview(&drawer_resize);
 
+            let drawer_resize_mask = crate::drawer::DrawerResizeMask::new(mtm);
+            drawer_resize_mask.setHidden(true);
+            root.addSubview(&drawer_resize_mask);
+
             let status = NSTextField::new(mtm);
             status.setFrame(NSRect::new(NSPoint::new(w - 280.0, h - 30.0), NSSize::new(270.0, 22.0)));
             status.setEditable(false);
@@ -1111,10 +1126,10 @@ impl Shell {
             );
             root.addSubview(&status);
 
-            (window, tabbar, content, entry, back, fwd, reload, star, gear, download, stats_btn, drawer, settings_drawer, stats_drawer, bookmarks_drawer, history_drawer, history_btn, scripts_drawer, scripts_btn, drawer_resize, bm_container, bmbar, status)
+            (window, tabbar, content, entry, back, fwd, reload, star, gear, download, stats_btn, drawer, settings_drawer, stats_drawer, bookmarks_drawer, history_drawer, history_btn, scripts_drawer, scripts_btn, drawer_resize, drawer_resize_mask, bm_container, bmbar, status)
         };
 
-        let history = if prefs.history_enabled {
+        let history = if prefs.borrow().history_enabled {
             lite_core::history::History::open().ok()
         } else {
             None
@@ -1142,6 +1157,7 @@ impl Shell {
             scripts_drawer,
             scripts_btn,
             drawer_resize,
+            drawer_resize_mask,
             bm_container: bm_container.into_super(),
             bmbar,
             bm_overflow_menu: RefCell::new(None),
@@ -1159,7 +1175,7 @@ impl Shell {
             last_recorded: RefCell::new((String::new(), String::new())),
             tabs: RefCell::new(Vec::new()),
             current: Cell::new(0),
-            prefs: RefCell::new(prefs),
+            prefs,
             data_store,
             poll_timer: RefCell::new(None),
         });
@@ -1559,6 +1575,8 @@ impl Shell {
     /// 抽屉的显示/固定状态或窗口尺寸变化后重新布局：
     /// 固定时内容区让出右侧抽屉的宽度（页面重新排版），未固定时抽屉浮在内容上。
     pub fn apply_layout(&self) {
+        // 真正重排时蒙版必须收走：它只是拖动中的示意，不能留在新页面上
+        self.drawer_resize_mask.hide();
         let Some(root) = self.window.contentView() else { return };
         let b = root.bounds();
         let (bm_visible, bm_auto_hide) = {
@@ -1713,13 +1731,45 @@ impl Shell {
         }
     }
 
-    /// 拖动中实时改宽度（只更新内存 + 布局；松开鼠标再写盘）
-    pub fn set_drawer_width_live(&self, kind: crate::drawer::Drawer, width: f64) {
-        let Some(root) = self.window.contentView() else { return };
+    /// 拖宽的目标宽度收在合理范围里：不窄于这类抽屉的最小宽度，给页面至少留 160
+    fn clamped_resize_width(&self, kind: crate::drawer::Drawer, width: f64) -> f64 {
+        let Some(root) = self.window.contentView() else { return width };
         let win_w = root.bounds().size.width;
         let min = Self::drawer_min_width(kind);
         let max = (win_w - 160.0).max(min);
-        let width = width.clamp(min, max).round() as i32;
+        width.clamp(min, max).round()
+    }
+
+    /// 拖宽中只摆蒙版：拉宽盖蓝（抽屉左边多出来的那条），变窄盖红（抽屉最左边要去掉的那条）。
+    /// 不改设置、不调用 apply_layout；返回夹取后的目标宽度，由拖柄记着，松手时一次应用
+    pub fn preview_drawer_resize(&self, kind: crate::drawer::Drawer, start_w: f64, want: f64) -> f64 {
+        let target = self.clamped_resize_width(kind, want);
+        let drawer = match kind {
+            crate::drawer::Drawer::Downloads => &self.download_drawer,
+            crate::drawer::Drawer::Bookmarks => &self.bookmarks_drawer,
+            crate::drawer::Drawer::History => &self.history_drawer,
+            crate::drawer::Drawer::Settings => &self.settings_drawer,
+            crate::drawer::Drawer::Stats => &self.stats_drawer,
+            crate::drawer::Drawer::Scripts => &self.scripts_drawer,
+        };
+        let frame = drawer.frame();
+        match lite_core::drawer_resize::mask(
+            frame.origin.x as f32,
+            frame.origin.y as f32,
+            frame.size.height as f32,
+            start_w as f32,
+            target as f32,
+        ) {
+            Some((strip, mask)) => self.drawer_resize_mask.show(strip, mask),
+            None => self.drawer_resize_mask.hide(),
+        }
+        target
+    }
+
+    /// 拖宽结束：按目标宽度更新内存、重排抽屉和页面；调用方随后写盘。
+    /// 自检也用它直接设置宽度
+    pub fn set_drawer_width_live(&self, kind: crate::drawer::Drawer, width: f64) {
+        let width = self.clamped_resize_width(kind, width) as i32;
         {
             let mut p = self.prefs.borrow_mut();
             match kind {

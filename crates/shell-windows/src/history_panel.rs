@@ -197,7 +197,8 @@ impl HistoryPanel {
             page: Cell::new(0),
             page_size: Cell::new(100),
             total_filtered: Cell::new(0),
-            merge: Cell::new(false),
+            // 上次选的记在设置里（见 lite_core::prefs::Prefs::history_merge_sites）
+            merge: Cell::new(shell::history_merge_sites()),
             expanded: RefCell::new(HashSet::new()),
             heat: RefCell::new(Heat::default()),
             hover_heat: Cell::new(None),
@@ -1059,9 +1060,11 @@ impl HistoryPanel {
 // ---- 动作 ----
 
 impl HistoryPanel {
-    /// 「合并相同网站」开关：分页作用于站点组，展开只影响当前页
+    /// 「合并相同网站」开关：分页作用于站点组，展开只影响当前页。选了就记进设置，下次打开还是这样
     fn toggle_merge(&self) {
-        self.merge.set(!self.merge.get());
+        let on = !self.merge.get();
+        self.merge.set(on);
+        shell::set_history_merge_sites(on);
         self.expanded.borrow_mut().clear();
         self.page.set(0);
         self.repage();

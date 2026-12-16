@@ -604,6 +604,34 @@ pub mod testing {
         }
     }
 
+    /// 相当于在第 index 个输入框里 (x, y)（控件自己客户区的设备像素）按了一下左键再松开
+    pub fn field_click(index: usize, x: i32, y: i32) {
+        let field = DIALOG.with_borrow(|slot| slot.as_ref().and_then(|d| d.fields.get(index).copied()));
+        let Some(field) = field else { return };
+        let at = crate::win::mk_pos(x, y);
+        unsafe {
+            SendMessageW(field.0, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(at));
+            SendMessageW(field.0, WM_LBUTTONUP, Some(WPARAM(0)), Some(at));
+        }
+    }
+
+    /// 第 index 个输入框的选区 (起点, 终点)；没有选区时两者相等
+    pub fn field_selection(index: usize) -> Option<(usize, usize)> {
+        // 绑定里没有的 EM_GETSEL
+        const EM_GETSEL: u32 = 0x00B0;
+        let field = DIALOG.with_borrow(|slot| slot.as_ref().and_then(|d| d.fields.get(index).copied()))?;
+        let (mut from, mut to) = (0u32, 0u32);
+        unsafe {
+            SendMessageW(
+                field.0,
+                EM_GETSEL,
+                Some(WPARAM(&mut from as *mut u32 as usize)),
+                Some(LPARAM(&mut to as *mut u32 as isize)),
+            );
+        }
+        Some((from as usize, to as usize))
+    }
+
     /// 各输入框此刻的内容
     pub fn fields() -> Vec<String> {
         DIALOG.with_borrow(|slot| {

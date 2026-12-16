@@ -50,8 +50,32 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  let up=me(NSEventType::LeftMouseUp,objc2_foundation::NSPoint::new(hc.x-100.0,hc.y));
  let _:()=msg_send![&*sh.drawer_resize,mouseDown:&*down];
  let _:()=msg_send![&*sh.drawer_resize,mouseDragged:&*dragged];
+ ok &= expect((sh.history_drawer.frame().size.width-600.0).abs()<0.5, "拖动中抽屉不重排：仍是 600");
+ let df=sh.history_drawer.frame();
+ ok &= expect(sh.drawer_resize_mask.shown().is_some_and(|(s,k)|
+   k==lite_core::drawer_resize::Mask::Widen
+   && (s.x as f64-(win_w-700.0)).abs()<0.5 && (s.w as f64-100.0).abs()<0.5
+   && (s.y as f64-df.origin.y).abs()<0.5 && (s.h as f64-df.size.height).abs()<0.5),
+   "向左拉宽：蓝蒙版盖住抽屉左边多出来的 100pt");
  let _:()=msg_send![&*sh.drawer_resize,mouseUp:&*up];
- ok &= expect((sh.history_drawer.frame().size.width-700.0).abs()<0.5, "模拟向左拖 100pt → 宽度 700");
+ ok &= expect((sh.history_drawer.frame().size.width-700.0).abs()<0.5, "模拟向左拖 100pt，松手后宽度 700");
+ ok &= expect(sh.drawer_resize_mask.shown().is_none(), "松手后蒙版收走");
+ // 反向拖窄：拖动中同样只摆红蒙版，松手才回到 600
+ let hf=sh.drawer_resize.frame(); let hc=objc2_foundation::NSPoint::new(hf.origin.x+hf.size.width/2.0,hf.origin.y+hf.size.height/2.0);
+ let down=me(NSEventType::LeftMouseDown,hc);
+ let dragged=me(NSEventType::LeftMouseDragged,objc2_foundation::NSPoint::new(hc.x+100.0,hc.y));
+ let up=me(NSEventType::LeftMouseUp,objc2_foundation::NSPoint::new(hc.x+100.0,hc.y));
+ let _:()=msg_send![&*sh.drawer_resize,mouseDown:&*down];
+ let _:()=msg_send![&*sh.drawer_resize,mouseDragged:&*dragged];
+ ok &= expect((sh.history_drawer.frame().size.width-700.0).abs()<0.5, "向右拖动中抽屉仍是 700");
+ let df=sh.history_drawer.frame();
+ ok &= expect(sh.drawer_resize_mask.shown().is_some_and(|(s,k)|
+   k==lite_core::drawer_resize::Mask::Narrow
+   && (s.x as f64-df.origin.x).abs()<0.5 && (s.w as f64-100.0).abs()<0.5
+   && (s.y as f64-df.origin.y).abs()<0.5 && (s.h as f64-df.size.height).abs()<0.5),
+   "向右变窄：红蒙版盖住抽屉最左边要去掉的 100pt");
+ let _:()=msg_send![&*sh.drawer_resize,mouseUp:&*up];
+ ok &= expect((sh.history_drawer.frame().size.width-600.0).abs()<0.5 && sh.drawer_resize_mask.shown().is_none(), "松手才变窄到 600，红蒙版收走");
  sh.set_drawer_width_live(drawer::Drawer::History, 200.0);
  ok &= expect((sh.history_drawer.frame().size.width-320.0).abs()<0.5, "历史抽屉最小 320");
 

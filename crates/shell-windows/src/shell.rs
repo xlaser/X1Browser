@@ -12,7 +12,7 @@ use crate::window;
 use crate::win::Scale;
 use lite_core::bookmarks::{Bookmark, Bookmarks};
 use lite_core::history::{Entry, History};
-use lite_core::prefs::Prefs;
+use lite_core::prefs::{Prefs, SharedPrefs};
 use lite_core::ua::{self, Installed, Preset};
 use lite_core::url::{normalize_input, start_page_html, START_URL};
 use std::cell::{Cell, RefCell};
@@ -141,7 +141,8 @@ pub struct Tab {
 pub struct Shell {
     pub hwnd: HWND,
     pub address: HWND,
-    pub prefs: RefCell<Prefs>,
+    /// 设置：整个进程共用的一份（见 [`SharedPrefs`]），别的窗口改了这里读到的就是新值
+    pub prefs: SharedPrefs,
     pub bookmarks: Rc<Bookmarks>,
     pub history: RefCell<Option<History>>,
     pub tabs: RefCell<Vec<Rc<Tab>>>,
@@ -220,14 +221,14 @@ pub fn run(code: u32, arg: i64) {
 
 // ---- 建立 / 退出 ----
 
-/// 建壳：读设置、打开历史库。窗口过程在 WM_CREATE 里调用
+/// 建壳：接上进程共用的那份设置、打开历史库。窗口过程在 WM_CREATE 里调用
 pub fn create(hwnd: HWND, address: HWND) {
-    let prefs = Prefs::load();
-    let history = if prefs.history_enabled { History::open().ok() } else { None };
+    let prefs = SharedPrefs::shared();
+    let history = if prefs.borrow().history_enabled { History::open().ok() } else { None };
     let sh = Rc::new(Shell {
         hwnd,
         address,
-        prefs: RefCell::new(prefs),
+        prefs,
         bookmarks: Bookmarks::new(),
         history: RefCell::new(history),
         tabs: RefCell::new(Vec::new()),
@@ -877,6 +878,17 @@ impl Shell {
         }
     }
 
+    /// 历史库的接法跟着设置走：开就接上，关就断开。不动图标库——关掉历史时要清的图标库
+    /// 由改设置的那个窗口清过一遍了（见 [`Shell::set_history_enabled`]）
+    fn sync_history_enabled(&self, on: bool) {
+        let mut slot = self.history.borrow_mut();
+        if on && slot.is_none() {
+            *slot = History::open().ok();
+        } else if !on {
+            *slot = None;
+        }
+    }
+
     /// 这个站点是否在收藏夹里（图标库在关闭历史记录时只保留收藏的站点）
     pub fn site_is_bookmarked(&self, site: &str) -> bool {
         self.bookmarks
@@ -957,7 +969,8 @@ pub fn cookie_response_received() {
     crate::cookies::touch();
 }
 
-/// 页面提交到了新地址（点链接、重定向、后退前进）：地址栏立刻显示真实地址
+/// 页面提交到了新地址（点链接、重定向、后退前进）：地址栏立刻显示真实地址。
+/// `new_document` = 换了一份文档；同一个文档里脚本改地址（pushState / replaceState）也走这里，但只换地址栏
 pub fn on_source_changed(tab_id: u64, new_document: bool) {
     with_tab_shell(tab_id, |sh| {
         let Some(tab) = sh.tab_by_id(tab_id) else { return };
@@ -966,9 +979,11 @@ pub fn on_source_changed(tab_id: u64, new_document: bool) {
         let source = wv.source();
         *tab.url.borrow_mut() = shown_url(&source);
         sh.sync_address(&tab);
-        // 新的一页：上一页的图标清掉，这个站点以前取到过的先用着
-        crate::favicon::reset(&tab, &source);
         if new_document {
+            // 新的一页：上一页的图标清掉，这个站点以前取到过的先用着。
+            // 同一个文档里改地址不清：那样会把正取到一半的图标作废，之后也没人再发起一次
+            // （有的站加载完就用 replaceState 改地址，比如 YouTube）
+            crate::favicon::reset(&tab, &source);
             // 这个文档要的 localStorage 恢复脚本还没挂上（重定向到了别的 origin、注册没赶上这次提交）：当场补一针，
             // 之后才能从这个文档 dump（见 localstore.rs）。用不着恢复的内部页不动已经备好的那份
             if let Some((origin, script)) = crate::localstore::restore_for(&sh.prefs.borrow(), &source) {
@@ -1048,13 +1063,25 @@ pub fn on_navigation_completed(tab_id: u64, is_success: bool, error_status: i32)
         }
         let (url, title) = (tab.url.borrow().clone(), tab.title.borrow().clone());
         sh.record(&url, &title);
-        // 页面加载完：按页面声明的地址取图标
+        // 页面加载完：这次导航还没取到图标的话再来一回（DOM 就绪那回见 on_dom_ready；
+        // 取没取过由图标引擎记着）
         let wv = tab.webview.borrow();
         if let Some(wv) = wv.as_ref() {
             crate::favicon::load(&tab, wv);
         }
     });
     window::chrome_changed();
+}
+
+/// 页面的 DOM 就绪：头部的 <link rel=icon> 已经在了，声明的图标这时候就能取，不用等整页加载完
+pub fn on_dom_ready(tab_id: u64) {
+    with_tab_shell(tab_id, |sh| {
+        let Some(tab) = sh.tab_by_id(tab_id) else { return };
+        let wv = tab.webview.borrow();
+        if let Some(wv) = wv.as_ref() {
+            crate::favicon::load_declared(&tab, wv);
+        }
+    });
 }
 
 /// 导航失败的原因（WebView2 的错误码）→ 一句人话
@@ -1522,16 +1549,20 @@ impl Shell {
         self.saved_drawer_width(kind).min(Scale::for_window(self.hwnd).logical(w))
     }
 
-    /// 开 / 关一个抽屉：开着的再点一次是关，换一个开就替换
+    /// 开 / 关一个抽屉：开着的再点一次是关，换一个开就替换。
+    /// 先动浮层再动页面：浮层缩下去的地方由主窗口当场补干净（见 overlay 的 uncover），页面的子窗口随后长过来。
+    /// 反过来的话那块地方已经归了页面的子窗口，主窗口补不到，留着一帧抽屉的旧像素
     pub fn toggle_drawer(&self, kind: Drawer) {
         let next = if self.drawer.get() == Some(kind) { None } else { Some(kind) };
         self.drawer.set(next);
-        self.layout_webviews();
         window::overlay_changed();
+        self.layout_webviews();
     }
 
-    /// 改抽屉的宽度：只改内存，松开鼠标再写盘
-    pub fn set_drawer_width_live(&self, kind: Drawer, width: f32) {
+    /// 改抽屉的宽度（内存里，松开鼠标再写盘）并重排浮层。页面不在这里动：抽屉变窄时浮层让出来的地方
+    /// 先要补干净、抽屉先要按新宽度画出来，页面才长过来（见 overlay 的拖宽收尾和 toggle_drawer）。
+    /// 要页面跟着让位接着调 [`Shell::fit_page_to_drawer`]
+    fn set_drawer_width_live(&self, kind: Drawer, width: f32) {
         let (w, _) = crate::win::client_size(self.hwnd);
         let width = clamped_drawer_width(kind, width, Scale::for_window(self.hwnd).logical(w));
         {
@@ -1544,11 +1575,15 @@ impl Shell {
                 Drawer::Stats => p.drawer_stats_w = width,
             }
         }
-        // 固定着才要动页面（内容区让出抽屉的宽度）；浮着的抽屉盖在页面上，全屏时界面上只有页面
+        window::overlay_changed();
+    }
+
+    /// 页面内容区按抽屉此刻的宽度让位。固定着才要动（内容区让出抽屉的宽度）；
+    /// 浮着的抽屉盖在页面上，全屏时界面上只有页面
+    fn fit_page_to_drawer(&self) {
         if self.docked() && !window::fullscreen() {
             self.layout_webviews();
         }
-        window::overlay_changed();
     }
 
     /// 右下角的状态提示：3 秒后自己消失（窗口过程里有个一次性的定时器负责撤）
@@ -1595,13 +1630,13 @@ pub fn toggle_drawer(kind: Drawer) {
     crate::window::chrome_changed();
 }
 
-/// 关掉开着的抽屉（抽屉上的 ×）
+/// 关掉开着的抽屉（抽屉上的 ×）。先动浮层再动页面，道理见 [`Shell::toggle_drawer`]
 pub fn hide_drawer() {
     with_shell(|sh| {
         sh.drawer.set(None);
+        window::overlay_changed();
         sh.layout_webviews();
     });
-    window::overlay_changed();
 }
 
 /// 图钉：固定 / 浮动
@@ -1636,7 +1671,7 @@ pub fn page_clicked() {
 }
 
 /// 抽屉的宽度收在合理的范围里（逻辑像素，取整）：不窄于这类抽屉的最小宽度，给页面至少留 160。
-/// 拖宽时鼠标每动一下抽屉多宽，都从这里算
+/// 拖宽时蒙版指到的目标宽度、松手后抽屉多宽，都从这里算
 pub fn clamped_drawer_width(kind: Drawer, want: f32, window_width: f32) -> i32 {
     let min = drawer::min_width(kind);
     want.clamp(min, (window_width - 160.0).max(min)).round() as i32
@@ -1647,10 +1682,22 @@ pub fn begin_drawer_resize() -> Option<(Drawer, f32)> {
     with_shell(|sh| sh.drawer.get().map(|kind| (kind, sh.drawer_width(kind)))).flatten()
 }
 
-/// 改抽屉的宽度（内存里），重排页面和浮层。拖宽的过程中鼠标每动一下就调一次；
-/// 写盘另见 save_prefs
-pub fn resize_drawer(kind: Drawer, width: f32) {
+/// 拖宽结束的一步：改抽屉的宽度（内存里），重排浮层，先不动页面。
+/// 调用方接着把浮层画出来，再调 [`fit_page_to_drawer`] 让页面长过来——浮层让出来的地方先补干净了，
+/// 抽屉也不会露出按旧宽度画的像素。拖动过程中不调这里，只摆蒙版；写盘另见 save_prefs
+pub fn resize_drawer_live(kind: Drawer, width: f32) {
     with_shell(|sh| sh.set_drawer_width_live(kind, width));
+}
+
+/// 拖宽结束的收尾：页面内容区按抽屉此刻的宽度让位（跟在 resize_drawer_live 和浮层重画之后）
+pub fn fit_page_to_drawer() {
+    with_shell(|sh| sh.fit_page_to_drawer());
+}
+
+/// 改抽屉的宽度并让页面跟着让位，一步做完。不经鼠标的调用用这个（比如自检把抽屉拉宽）
+pub fn resize_drawer(kind: Drawer, width: f32) {
+    resize_drawer_live(kind, width);
+    fit_page_to_drawer();
 }
 
 /// 拖完调宽带（或者拖到一半断了）：宽度写进设置
@@ -1829,6 +1876,41 @@ pub fn open_url(url: &str, new_tab: bool) {
 /// 缓存模式是不是「磁盘」
 pub fn cache_is_disk() -> bool {
     with_shell(|sh| sh.prefs.borrow().cache_backend == "disk").unwrap_or(false)
+}
+
+/// 历史抽屉的「合并相同网站」开关：设置里记着的那个
+pub fn history_merge_sites() -> bool {
+    with_shell(|sh| sh.prefs.borrow().history_merge_sites).unwrap_or(false)
+}
+
+/// 改「合并相同网站」开关：记进设置、马上落盘。它不在设置抽屉里，没有「保存」那一步
+pub fn set_history_merge_sites(on: bool) {
+    with_shell(|sh| sh.prefs.borrow_mut().history_merge_sites = on);
+    save_prefs();
+}
+
+/// 设置改了、也存了盘（设置抽屉里点了保存，或者拖完了抽屉的宽度）：别的窗口里跟着设置走的东西也换过来。
+/// 内存里的设置是所有窗口共用的一份，别的窗口读到的已经是新值；这里补上不会自己变的那几样——
+/// 已开标签的浏览器标识、历史库的接法、收藏栏、页面排版。改设置的那个窗口由调用它的那一处自己应用
+pub fn prefs_saved() {
+    let current = window::window();
+    let others: Vec<(HWND, bool)> = all_shells()
+        .iter()
+        .map(|sh| (sh.hwnd, sh.prefs.borrow().history_enabled))
+        .collect();
+    for (hwnd, history_on) in others {
+        if hwnd == current {
+            continue;
+        }
+        window::set_context(hwnd);
+        with_shell(|sh| {
+            sh.apply_user_agent_all();
+            sh.sync_history_enabled(history_on);
+            crate::bookmark_bar::refresh();
+            window::content_changed();
+        });
+    }
+    window::set_context(current);
 }
 
 /// 设置里的清理白名单（一行，空格隔开的域名）

@@ -1,9 +1,13 @@
 //! 用户设置（settings.ini，内容整体加密存储——homepage 也是网址，
 //! 不落明文；加密为 XOR+base64 防扫描，非密码学强度）。
 //! 迁自原 shell.rs 的 Prefs；之后新增的字段只追加键，旧版本读到会忽略。
+//! 内存里的设置整个进程只有一份（[`SharedPrefs`]），所有窗口共用；别在窗口里各读一份。
 
 pub const SEARCH_BING: &str = "https://cn.bing.com/search?q=";
 pub const SEARCH_BAIDU: &str = "https://www.baidu.com/s?wd=";
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 #[derive(Clone)]
 pub struct Prefs {
@@ -43,6 +47,9 @@ pub struct Prefs {
     pub persist_localstorage: bool,
     /// 记录浏览历史（地址与标题加密存 SQLite）
     pub history_enabled: bool,
+    /// 历史抽屉的「合并相同网站」开关（按站点归组、子域名归主域）。
+    /// 抽屉上的开关不在设置抽屉里、没有「保存」那一步：点了就记进设置文件，下次打开还是这样
+    pub history_merge_sites: bool,
     /// 点击收藏/地址栏回车时在新标签页打开（保留当前页面）
     pub new_tab_links: bool,
     /// 使用系统 WebView 标识的兼容站点（空格/逗号分隔）
@@ -85,6 +92,7 @@ impl Default for Prefs {
             persist_cookies: true,
             persist_localstorage: true,
             history_enabled: true,
+            history_merge_sites: false,
             new_tab_links: false,
             ua_system_sites: crate::ua::DEFAULT_SYSTEM_UA_SITES.to_string(),
             bookmark_bar_auto_hide: true,
@@ -196,6 +204,9 @@ impl Prefs {
                     "history_enabled" => {
                         p.history_enabled = v.trim() != "false"
                     }
+                    "history_merge_sites" => {
+                        p.history_merge_sites = v.trim() == "true"
+                    }
                     "new_tab_links" => {
                         p.new_tab_links = v.trim() == "true"
                     }
@@ -270,7 +281,7 @@ impl Prefs {
 
     pub fn save(&self) {
         let plain = format!(
-            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\npersist_cookies={}\npersist_localstorage={}\nhistory_enabled={}\nnew_tab_links={}\nua_system_sites={}\nclear_whitelist={}\nblacklist={}\nblacklist_keep_cookies={}\nbookmark_bar_auto_hide={}\ndrawer_downloads_w={}\ndrawer_bookmarks_w={}\ndrawer_history_w={}\ndrawer_settings_w={}\ndrawer_stats_w={}\ndrawer_scripts_w={}\n",
+            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\npersist_cookies={}\npersist_localstorage={}\nhistory_enabled={}\nnew_tab_links={}\nua_system_sites={}\nclear_whitelist={}\nblacklist={}\nblacklist_keep_cookies={}\nbookmark_bar_auto_hide={}\ndrawer_downloads_w={}\ndrawer_bookmarks_w={}\ndrawer_history_w={}\ndrawer_settings_w={}\ndrawer_stats_w={}\ndrawer_scripts_w={}\nhistory_merge_sites={}\n",
             self.auto_switch_new_tab, self.search_engine, self.homepage,
             self.tab_min_width, self.tab_max_width, self.cache_backend, self.cache_quota_mb,
             self.ask_download_path, self.download_dir, self.ua_preset, self.ua_custom_major,
@@ -278,7 +289,7 @@ impl Prefs {
             self.bookmark_bar_visible, self.persist_cookies, self.persist_localstorage, self.history_enabled,
             self.new_tab_links, self.ua_system_sites, self.clear_whitelist, self.blacklist, self.blacklist_keep_cookies, self.bookmark_bar_auto_hide,
             self.drawer_downloads_w, self.drawer_bookmarks_w, self.drawer_history_w,
-            self.drawer_settings_w, self.drawer_stats_w, self.drawer_scripts_w
+            self.drawer_settings_w, self.drawer_stats_w, self.drawer_scripts_w, self.history_merge_sites
         );
         let enc = format!("LSET1:{}", crate::crypto::encrypt_ini(&plain));
         let _ = std::fs::write(Prefs::path(), enc);
@@ -312,6 +323,45 @@ impl Prefs {
     }
 }
 
+/// 整个进程共用的一份设置：设置文件只有一个，内存里也只留这一份，所有窗口一起用。
+/// 要是每个窗口各读一份，谁后保存谁就把别的窗口改过的项写回旧值——窗口 A 改了一项设置，
+/// 早先打开、手里还是旧设置的窗口 B 一保存，A 的改动就没了。
+///
+/// 用法和 `RefCell<Prefs>` 一样（`borrow()` / `borrow_mut()`）。[`SharedPrefs::shared`] 第一次调用时读设置文件，
+/// 之后拿到的都是同一份。两个壳的界面都在主线程上，所以它只按线程记一份
+#[derive(Clone)]
+pub struct SharedPrefs(Rc<RefCell<Prefs>>);
+
+thread_local! {
+    static SHARED: RefCell<Option<Rc<RefCell<Prefs>>>> = const { RefCell::new(None) };
+}
+
+impl SharedPrefs {
+    /// 进程里共用的那一份；还没有就现在读设置文件
+    pub fn shared() -> Self {
+        SharedPrefs(SHARED.with(|slot| {
+            slot.borrow_mut()
+                .get_or_insert_with(|| Rc::new(RefCell::new(Prefs::load())))
+                .clone()
+        }))
+    }
+
+    pub fn borrow(&self) -> std::cell::Ref<'_, Prefs> {
+        self.0.borrow()
+    }
+
+    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, Prefs> {
+        self.0.borrow_mut()
+    }
+
+    /// 自检用：忘掉共用的那一份（不写盘），下一次 [`Self::shared`] 重新读文件。
+    /// 换了数据目录之后要先调它，不然拿到的还是原来那个目录的设置
+    #[doc(hidden)]
+    pub fn forget() {
+        SHARED.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,6 +381,7 @@ mod tests {
         p.drawer_history_w = 610;
         p.drawer_settings_w = 440;
         p.drawer_stats_w = 480;
+        p.history_merge_sites = true;
         p.save();
         let q = Prefs::load();
         assert_eq!(q.homepage, "https://example.org/");
@@ -344,6 +395,46 @@ mod tests {
         assert_eq!(q.drawer_history_w, 610);
         assert_eq!(q.drawer_settings_w, 440);
         assert_eq!(q.drawer_stats_w, 480);
+        assert!(q.history_merge_sites);
+    }
+
+    /// 「合并相同网站」：旧版 settings.ini 没有这一项 → 关；写了就以写着的为准
+    #[test]
+    fn history_merge_switch_is_off_unless_the_file_says_otherwise() {
+        let _home = crate::paths::test_support::TempHome::new("prefs-history-merge");
+        assert!(!Prefs::load().history_merge_sites, "还没有设置文件：关");
+
+        let plain = "history_merge_sites=false\n";
+        let path = crate::paths::config_dir().join("settings.ini");
+        std::fs::write(path, format!("LSET1:{}", crate::crypto::encrypt_ini(plain))).unwrap();
+        assert!(!Prefs::load().history_merge_sites);
+
+        let mut p = Prefs::load();
+        p.history_merge_sites = true;
+        p.save();
+        assert!(Prefs::load().history_merge_sites);
+    }
+
+    /// 设置是所有窗口共用的一份：一处改了、存了盘，别处拿到的也是新值；后保存的不会把先前的改动盖回去
+    #[test]
+    fn settings_are_shared_by_every_window_in_the_process() {
+        let _home = crate::paths::test_support::TempHome::new("prefs-shared");
+        SharedPrefs::forget();
+        // 两个窗口各自「建壳」
+        let (a, b) = (SharedPrefs::shared(), SharedPrefs::shared());
+        a.borrow_mut().history_merge_sites = true;
+        a.borrow().save();
+        // B 手里没有一份旧设置：它存的盘带着 A 的改动
+        assert!(b.borrow().history_merge_sites, "B 读到的已经是 A 改的值");
+        b.borrow_mut().new_tab_links = true;
+        b.borrow().save();
+        let on_disk = Prefs::load();
+        assert!(on_disk.history_merge_sites, "A 改的还在：没被 B 的保存盖回去");
+        assert!(on_disk.new_tab_links);
+        // 后建的窗口接着用进程里这一份；忘掉之后才重新读盘
+        assert!(SharedPrefs::shared().borrow().new_tab_links);
+        SharedPrefs::forget();
+        assert!(SharedPrefs::shared().borrow().history_merge_sites, "重新读盘：A、B 存的都在");
     }
 
     #[test]

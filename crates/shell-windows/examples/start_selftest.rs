@@ -13,6 +13,8 @@
 //! - 地址栏的输入控件只占一行文字的高度、在药丸里上下居中（真机上贴顶画偏高，还盖住了聚焦时的上下边线）；
 //! - 地址栏回车打开一个网页：地址、标题跟着变；后退 / 前进的状态对，动作也灵；
 //! - 地址栏里 Ctrl+A 是全选，全选后接着输入是替换；Ctrl+退格 / Ctrl+Delete 删掉光标旁边的一个词；
+//! - 第一次点进地址栏：整段选中（以前只有点到输入框外面的边沿才全选，点到文字上光标就落在点击处）；
+//!   已经在地址栏里时再点是定位光标，像 Chrome；
 //! - 晚到的页面标题会补进历史；打开过的页面都记进了历史；
 //! - 收到「鼠标离开」的通知之后不再登记监视（登记了就是塞满界面线程的消息风暴，真实鼠标会点不了）。
 
@@ -175,6 +177,38 @@ fn main() {
         !recent.iter().any(|(url, _)| url.starts_with("about:") || url.starts_with("data:")),
         "内部页不记历史",
     );
+
+    // ---- 点一下地址栏 ----
+    // 自检窗口不上屏，真的焦点去不了输入框：「有焦点 / 没焦点」靠直接给控件送消息来模拟
+    let (left, top, right, bottom) = ui::address_rect();
+    // 点在文字中间靠左的地方（输入框客户区的设备像素）
+    let (x, y) = (40, (bottom - top) / 2);
+    let len = two.len();
+    check(ui::address_text() == two && !ui::address_focused(), "起点：地址栏里是当前地址，没有焦点");
+    ui::address_click(x, y);
+    let (from, to) = ui::address_selection();
+    check(
+        from == 0 && to == len,
+        format!("第一次点进地址栏：整段地址选中，接着输入就是替换（选区 {from}..{to}，共 {len} 个字符）"),
+    );
+    // 已经在地址栏里（比如刚按过 Ctrl+L、或者刚点过一下）：再点是定位光标，不全选——像 Chrome，
+    // 不然鼠标没法把光标放到中间
+    ui::address_focus(true);
+    check(ui::address_focused() && ui::address_selection() == (0, len), "模拟拿到焦点：聚焦时整段选中");
+    ui::address_click(x, y);
+    let (from, to) = ui::address_selection();
+    check(
+        from == to && from > 0 && from < len,
+        format!("已经在地址栏里时再点：光标落在点击处，不再全选（光标在 {from}）"),
+    );
+    // 点到别处再回来：又算是第一次，重新整段选中
+    ui::address_focus(false);
+    check(!ui::address_focused(), "模拟失去焦点：焦点去了别处");
+    ui::address_click(x, y);
+    let (from, to) = ui::address_selection();
+    check(from == 0 && to == len, format!("离开之后再点进来：又整段选中（选区 {from}..{to}）"));
+    check(ui::address_text() == two, "点来点去地址没变");
+    let _ = (left, right);
 
     // ---- 地址栏里的编辑快捷键 ----
     // 敲键时 TranslateMessage 给输入控件送的是字符：Ctrl+A 是 0x01、Ctrl+退格是 0x7F。

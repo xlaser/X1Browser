@@ -1,6 +1,7 @@
 //! 地址栏：系统的单行编辑控件（fields.rs）。药丸形底板由 toolbar.rs 画，
 //! 控件自己的背景通过 WM_CTLCOLOREDIT 刷成同一种颜色。
-//! 这个输入框自己的行为只有三条：回车打开、Esc 还原并把焦点交还页面、聚焦时全选。
+//! 这个输入框自己的行为只有四条：回车打开、Esc 还原并把焦点交还页面、聚焦时全选、
+//! 第一次点进来也全选（之后再点是定位光标，见 fields::click_selects_all）。
 
 use crate::fields::{self, Field, Hooks, Key};
 use crate::win::Scale;
@@ -80,6 +81,11 @@ pub fn create(parent: HWND, s: Scale, at: (f32, f32, f32, f32)) -> HWND {
             ..Hooks::default()
         },
     );
+    if field.is_valid() {
+        // 第一次点进地址栏：整段选中，直接输入就是替换；已经在里面时再点，光标落在点击处（像 Chrome）。
+        // 只有地址栏这样，对话框里的输入框点哪儿光标落哪儿
+        fields::click_selects_all(field);
+    }
     FIELDS.with_borrow_mut(|fields| fields.insert(parent.0 as isize, field));
     FIELD.with(|slot| slot.set(field));
     field.0

@@ -441,6 +441,8 @@ impl SettingsPanel {
         // 收藏栏的显示方式跟着设置走（展开 / 收起，页面内容区重新排版）
         crate::bookmark_bar::refresh();
         crate::window::content_changed();
+        // 别的窗口里要主动去应用的那几样也换过来（这个窗口的已经在上面应用过了）
+        shell::prefs_saved();
         shell::hide_drawer();
     }
 

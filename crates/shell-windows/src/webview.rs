@@ -13,7 +13,7 @@ use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     CapturePreviewCompletedHandler, ClearBrowsingDataCompletedHandler, ContainsFullScreenElementChangedEventHandler,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
+    DevToolsProtocolEventReceivedEventHandler, DOMContentLoadedEventHandler, DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
     HistoryChangedEventHandler,
     MoveFocusRequestedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
@@ -803,7 +803,8 @@ fn wire(tab_id: u64, parent: HWND, wv: &WebView) -> windows::core::Result<()> {
         )?;
         wv.core.add_SourceChanged(
             &SourceChangedEventHandler::create(Box::new(move |_sender, args| {
-                // 同一个文档里改地址（pushState、点锚点）不算新文档
+                // 同一个文档里改地址（脚本的 pushState / replaceState、点页内锚点）不算新文档：
+                // 地址栏照换，图标和 localStorage 的恢复都不重来
                 let mut fresh = BOOL(0);
                 let new_document = args.as_ref().and_then(|args| args.IsNewDocument(&mut fresh).ok()).is_some_and(|_| fresh.as_bool());
                 shell::on_source_changed(tab_id, new_document);
@@ -838,6 +839,17 @@ fn wire(tab_id: u64, parent: HWND, wv: &WebView) -> windows::core::Result<()> {
             })),
             &mut token,
         )?;
+        // 页面的 DOM 就绪（只报主文档的）：头部的 <link rel=icon> 已经在了，图标这时候就取，
+        // 不等整页加载完——图多、脚本重的站 load 事件来得晚
+        if let Ok(core) = wv.core.cast::<ICoreWebView2_2>() {
+            core.add_DOMContentLoaded(
+                &DOMContentLoadedEventHandler::create(Box::new(move |_sender, _args| {
+                    shell::on_dom_ready(tab_id);
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
         // 新窗口（target=_blank、window.open）：先同步留出一个新标签，请求挂起，
         // 等新标签的 WebView2 建好再交还给浏览器——页面拿到的窗口句柄是真实可用的，
         // 第三方登录弹窗那类写法不会失效（与 macOS 版把 web view 交给 WebKit 同义）

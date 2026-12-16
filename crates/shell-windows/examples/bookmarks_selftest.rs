@@ -344,6 +344,13 @@ fn main() {
     // 退格是编辑文字的：只删光标前的一个字，不该把对话框关掉（早先退格也被当成了「取消」）
     dlg::field_key(0, VK_BACK);
     check(dlg::fields() == ["新标", new.as_str()], "标题里按退格：删掉一个字");
+    // 对话框里的输入框不设「第一次点进来就全选」（那是地址栏的事）：点一下，光标落在点击处
+    dlg::field_click(0, 12, 5);
+    let selection = dlg::field_selection(0);
+    check(
+        selection.is_some_and(|(from, to)| from == to),
+        format!("对话框的输入框里点一下：光标落在点击处，不全选（选区 {selection:?}）"),
+    );
     check(
         dlg::finish_dialog(true) == Some(vec!["新标".to_string(), new.clone()]),
         "按过退格之后对话框还开着：按确定，交回删过的标题",
@@ -402,11 +409,33 @@ fn main() {
         tip == format!("{}\n{}", shell::bookmarks()[0].title, shell::bookmarks()[0].url),
         "收藏按钮 tooltip 是完整标题和完整网址",
     );
+    // 提示贴着按钮的正下方，不跟着鼠标：鼠标偏上时跟着鼠标的提示会压在按钮上
+    check(
+        shell_windows::tooltip::placed_below(shell_windows::overlay::hwnd()),
+        "收藏按钮的 tooltip 贴着按钮的正下方，不跟着鼠标走",
+    );
+    // 鼠标偏上、偏下：提示的文字和摆法都不变
+    ov::move_to(b0.0 + 10.0, b0.1 + 1.0);
+    check(
+        shell_windows::tooltip::text(shell_windows::overlay::hwnd()).as_deref() == Some(tip.as_str())
+            && shell_windows::tooltip::placed_below(shell_windows::overlay::hwnd()),
+        "鼠标贴着按钮上沿：提示还是那一个，还贴在按钮正下方",
+    );
+    ov::move_to(b0.0 + 10.0, b0.1 + b0.3 - 1.0);
+    check(
+        shell_windows::tooltip::text(shell_windows::overlay::hwnd()).as_deref() == Some(tip.as_str())
+            && shell_windows::tooltip::placed_below(shell_windows::overlay::hwnd()),
+        "鼠标贴着按钮下沿：提示还是那一个，还贴在按钮正下方",
+    );
     ov::move_to(b1.0 + 10.0, b1.1 + 12.0);
     check(bar::hover() == Some(Hit::Bookmark(1)), "移到下一个：换一个");
     ov::move_to(more.0 + 14.0, more.1 + 12.0);
     check(bar::hover() == Some(Hit::More), "移到「»」上");
     check(shell_windows::tooltip::text(shell_windows::overlay::hwnd()).as_deref() == Some("更多收藏"), "「»」的 tooltip 是「更多收藏」");
+    check(
+        shell_windows::tooltip::placed_below(shell_windows::overlay::hwnd()),
+        "「»」的 tooltip 也贴着按钮正下方",
+    );
     // 点按钮：打开那条收藏（当前标签是真实页面、「新标签打开」关着 → 就地打开）
     let n = shell::testing::tab_count();
     ov::click(b1.0 + b1.2 / 2.0, b1.1 + b1.3 / 2.0);

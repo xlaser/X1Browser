@@ -421,12 +421,40 @@ fn tooltip_for(hit: Option<Hit>) -> Option<String> {
     }
 }
 
+/// 悬停目标（一个按钮）在浮层上的矩形：提示贴着它摆
+fn hit_rect(hit: Hit, lay: &Layout, widths: &[f32]) -> Option<Rect> {
+    match hit {
+        Hit::Bookmark(i) => {
+            let (_, x) = lay.visible.iter().copied().find(|(k, _)| *k == i)?;
+            Some((x, bar_top() + BTN_Y, widths[i], BTN_H))
+        }
+        Hit::More => lay.overflow_x.map(|mx| (mx, bar_top() + BTN_Y, OVERFLOW_W, BTN_H)),
+    }
+}
+
+/// 悬停目标的提示：贴在那个按钮的正下方、左缘对齐。不跟着鼠标——鼠标偏上时跟着鼠标的提示
+/// 正好压在按钮上（2026-12-17 用户看到 bilibili 按钮被提示盖住了下半截）
+fn show_tip(hit: Option<Hit>) {
+    let owner = crate::overlay::hwnd();
+    let Some(text) = tooltip_for(hit) else {
+        crate::tooltip::set_text(owner, None);
+        return;
+    };
+    let (width, s) = metrics();
+    let (lay, widths) = plan(width, s);
+    // 悬停目标是刚算出来的，正常都在栏上；万一不在，退回跟着鼠标
+    match hit.and_then(|hit| hit_rect(hit, &lay, &widths)) {
+        Some(rect) => crate::tooltip::set_text_below(owner, Some(text), rect),
+        None => crate::tooltip::set_text(owner, Some(text)),
+    }
+}
+
 /// 鼠标移到栏上的 (x, y)（浮层坐标）。返回悬停变了没有
 pub fn on_move(x: f32, y: f32) -> bool {
     let (width, _) = metrics();
     note_mouse(x, y, width);
     let hit = hit_test(x, y);
-    crate::tooltip::set_text(crate::overlay::hwnd(), tooltip_for(hit));
+    show_tip(hit);
     STATE.with_borrow_mut(|s| s.set_hover(hit))
 }
 
@@ -652,16 +680,14 @@ pub mod testing {
     pub fn button(i: usize) -> Option<Rect> {
         let (width, s) = metrics();
         let (lay, widths) = plan(width, s);
-        let (_, x) = lay.visible.iter().copied().find(|(k, _)| *k == i)?;
-        Some((x, bar_top() + BTN_Y, widths[i], BTN_H))
+        hit_rect(Hit::Bookmark(i), &lay, &widths)
     }
 
     /// 「»」按钮（浮层坐标）；全部放得下时是 None
     pub fn more_button() -> Option<Rect> {
         let (width, s) = metrics();
-        let (lay, _) = plan(width, s);
-        let mx = lay.overflow_x?;
-        Some((mx, bar_top() + BTN_Y, OVERFLOW_W, BTN_H))
+        let (lay, widths) = plan(width, s);
+        hit_rect(Hit::More, &lay, &widths)
     }
 
     /// 收进「»」里的收藏的序号

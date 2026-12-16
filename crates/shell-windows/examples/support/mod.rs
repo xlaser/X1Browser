@@ -32,6 +32,8 @@ pub fn init() {
     let _ = std::fs::create_dir_all(&dir);
     std::env::set_var("APPDATA", &dir);
     std::env::set_var("LOCALAPPDATA", &dir);
+    // 设置在内存里是进程共用的一份：换了数据目录，先前读进来的那份作废
+    lite_core::prefs::SharedPrefs::forget();
     // 配置是空的：别让「第一次启动拿随包带的规则起头」把四份订阅拷进来（要试这条路的自检自己打开）
     shell_windows::adblock::testing::bundled(false);
     shell_windows::init().expect("初始化失败");

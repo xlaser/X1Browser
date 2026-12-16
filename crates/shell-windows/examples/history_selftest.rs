@@ -10,7 +10,8 @@
 //! - 时间范围：小时 / 天 / 月的区间滑块，鼠标拖拇指实时筛，近端越不过远端；
 //! - 记录多了能用滚轮卷；
 //! - 清空历史尊重清理白名单，提示里说明保留了多少条；清数据给出提示；
-//! - 每次打开抽屉回到浏览模式。
+//! - 每次打开抽屉回到浏览模式；
+//! - 「合并相同网站」的选择记在设置文件里：新开的窗口照上次的来。
 //!
 //! 时间范围那一段的用例和 macOS 版的 history_range_selftest 一致。
 
@@ -23,10 +24,11 @@ use shell_windows::shell;
 use shell_windows::tabbar::TABBAR_H;
 use shell_windows::toolbar::{self, Tool};
 use shell_windows::tooltip;
-use shell_windows::window::testing as ui;
+use shell_windows::window::{self, testing as ui};
 use std::time::{SystemTime, UNIX_EPOCH};
 use support::check;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
 
 type Spot = (f32, f32);
 
@@ -348,6 +350,7 @@ fn main() {
     shell::testing::add_history("https://other.com/z", "other Z", n - 500);
     hist::set_range(3, 0, 0);
     hist::toggle_merge();
+    check(lite_core::prefs::Prefs::load().history_merge_sites, "打开「合并相同网站」：记进设置文件");
     let kinds = hist::item_kinds();
     check(
         kinds == ["site:163.com:2:false", "site:example.com:2:false", "site:other.com:1:false"],
@@ -377,6 +380,7 @@ fn main() {
     check(hist::page_info() == (0, 1, 3, 200), "每页 200：站点组重新合成一页");
     hist::toggle_merge();
     check(!hist::merge(), "关掉合并：回到按日期分组的普通列表");
+    check(!lite_core::prefs::Prefs::load().history_merge_sites, "关掉「合并相同网站」：设置文件里也关了");
 
     // ---- 250 条普通记录的分页：100 / 200 / 500 与页码夹取 ----
     hist::clear_history();
@@ -407,6 +411,28 @@ fn main() {
     check(shell::testing::drawer().is_none(), "Esc：关抽屉");
     click_tool(Tool::History);
     check(shell::testing::drawer() == Some(Drawer::History) && !hist::editing(), "再打开：回到浏览模式");
+
+    // ---- 「合并相同网站」的选择记在设置里：以后建的窗口照上次的来 ----
+    // 面板是一个窗口一份、第一次用到才建。设置是所有窗口共用的一份，所以这里验的是「新建的面板初值取自设置」；
+    // 重新启动后从文件读回来那一步由核心库的单元测试覆盖（lite-core 的 prefs 测试）
+    hist::toggle_merge();
+    check(hist::merge() && lite_core::prefs::Prefs::load().history_merge_sites, "打开合并：记进设置文件");
+    let first = ui::main_window();
+    check(ui::hidden_window(None), "再开一个窗口");
+    support::wait(20_000, "第二个窗口建好", || shell::testing::window_count() == 2);
+    let second = shell::all_shells().into_iter().find(|sh| sh.hwnd != first).map(|sh| sh.hwnd).expect("第二个窗口");
+    // 等待期间另一个窗口的定时器会把当前窗口切走：读之前先切过去
+    window::set_context(second);
+    check(shell::testing::drawer().is_none(), "新窗口的抽屉都关着");
+    shell::toggle_drawer(Drawer::History);
+    check(
+        shell::testing::drawer() == Some(Drawer::History) && hist::merge(),
+        "新窗口的历史抽屉按设置里的来：合并开着",
+    );
+    check(window::post_message(WM_CLOSE, 0, 0), "关掉第二个窗口");
+    support::wait(10_000, "第二个窗口关掉", || shell::testing::window_count() == 1);
+    window::set_context(first);
+    check(shell::testing::drawer() == Some(Drawer::History) && hist::merge(), "回到第一个窗口：它的抽屉和开关都没动");
 
     support::finish();
 }

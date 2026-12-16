@@ -3,10 +3,26 @@
 //! 磁盘上只有密文：用 SQLite 查看器打开 `icons.db` 看不到任何站点，也看不到图片。
 //! 站点标识是 `scheme://host[:port]`，同一站点的所有页面共用一条图标。
 //! 用的密钥是从本机数据密钥派生的子密钥，所以同一网址在这里、在历史库、在收藏夹里的密文互不相同。
+//!
+//! 什么时候取、取哪张、什么时候落盘给谁，也都在这个模块里（[`IconCache`]）：各平台共用这一份规则，
+//! 壳只提供下载和图片编解码（见 [`Platform`]）。
+//!
+//! ```ignore
+//! lite_core::icons
+//! ├─ IconStore      磁盘上的 icons.db（加密）
+//! ├─ IconCache      内存缓存 + 取图状态机 + 落盘策略
+//! └─ 地址与解析      site_key / resolve_url / declared_icon_hrefs …
+//! ```
 
 use crate::secure::{self, Key};
 use crate::sqlite::{Db, Step};
 use std::path::{Path, PathBuf};
+
+mod cache;
+pub use cache::{
+    deliver, Events, Icon, IconCache, Platform, SiteState, TabEvent, TabRef, Ticket, CANVAS_PX,
+    MAX_DECLARED_TRIES, MAX_ICON_BYTES, MAX_MEMORY_SITES, MAX_SITE_FETCHES, REQUEST_TIMEOUT,
+};
 
 /// 最多保留的站点数（超出按最近写入时间淘汰）
 pub const MAX_ICONS: usize = 1000;
@@ -75,6 +91,18 @@ impl IconStore {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// 自检用：删掉磁盘上的图标库（主文件和 SQLite 的两个附带文件）。先放掉所有库句柄再调
+    #[doc(hidden)]
+    pub fn remove_files() -> Result<(), String> {
+        for name in ["icons.db", "icons.db-wal", "icons.db-shm"] {
+            let path = db_path().with_file_name(name);
+            if path.exists() {
+                std::fs::remove_file(&path).map_err(|e| format!("删除 {} 失败：{e}", path.display()))?;
+            }
+        }
+        Ok(())
     }
 
     /// 写入（同一站点覆盖）。超过上限时淘汰最久没写入的站点。
@@ -300,6 +328,227 @@ pub fn site_key(url: &str) -> Option<String> {
 /// 站点根目录下的默认图标地址
 pub fn icon_url(site: &str) -> String {
     format!("{site}/favicon.ico")
+}
+
+/// 在页面里读它声明的图标地址的脚本：只返回 URL 字符串，不把图片二进制拖进脚本结果里。
+/// 打分规则与 [`declared_icon_hrefs`] 一致，分最高的那个
+pub const ICON_SCRIPT: &str = r#"(() => {
+    const links = Array.from(document.querySelectorAll('link[rel]')).filter(link => {
+        const tokens = link.rel.toLowerCase().split(/\s+/);
+        return tokens.includes('icon') || tokens.includes('apple-touch-icon') ||
+            tokens.includes('apple-touch-icon-precomposed');
+    });
+    const score = link => {
+        const rel = link.rel.toLowerCase();
+        if (rel.includes('apple-touch-icon')) return 1;
+        const sizes = link.sizes.value.toLowerCase().trim();
+        if (sizes === 'any') return 5;
+        const tokens = sizes.split(/\s+/);
+        if (tokens.includes('32x32')) return 4;
+        if (tokens.includes('16x16')) return 3;
+        return 2;
+    };
+    links.sort((a, b) => score(b) - score(a));
+    return links.length ? links[0].href : '';
+})()"#;
+
+/// 响应体像不像网页（声明图标只可能在网页里）
+pub(crate) fn looks_like_html(body: &[u8]) -> bool {
+    let head = &body[..body.len().min(1024)];
+    let text = String::from_utf8_lossy(head);
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    text.starts_with('<')
+}
+
+/// 现在的时刻，Unix 秒
+pub(crate) fn now_ts() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+// ---- 地址 ----
+
+/// "http://host[:port]/path?query#frag" 的三段：协议（小写）、主机段（原样，含端口）、其余部分
+struct Parts {
+    scheme: String,
+    authority: String,
+    rest: String,
+}
+
+fn split_http(url: &str) -> Option<Parts> {
+    let (scheme, after) = url.trim().split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let authority = &after[..end];
+    if host_of(authority).is_empty() {
+        return None;
+    }
+    Some(Parts {
+        scheme: scheme.to_ascii_lowercase(),
+        authority: authority.to_string(),
+        rest: after[end..].to_string(),
+    })
+}
+
+/// 主机段里的主机名：去掉帐号信息和端口（IPv6 地址用方括号包着，里面的冒号不算端口）
+fn host_of(authority: &str) -> &str {
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    if host.starts_with('[') {
+        host.split_once(']').map(|(host, _)| host).unwrap_or(host)
+    } else {
+        host.rsplit_once(':').map(|(host, _)| host).unwrap_or(host)
+    }
+}
+
+/// 是不是一条 http / https 的地址（带主机）
+pub fn is_http_url(url: &str) -> bool {
+    split_http(url).is_some()
+}
+
+/// 站点根目录的 /favicon.ico；不是 http / https 的地址没有
+pub fn fallback_url(page_url: &str) -> Option<String> {
+    let page = split_http(page_url)?;
+    let url = format!("{}://{}/favicon.ico", page.scheme, page.authority);
+    is_http_url(&url).then_some(url)
+}
+
+/// 相对地址按页面地址解析成绝对地址；只认 http/https（data: 的图标之类不取）。
+/// 路径里的 `.`、`..` 按 RFC 3986 去掉，和页面引擎解析出来的绝对地址一致
+pub fn resolve_url(href: &str, page_url: &str) -> Option<String> {
+    let page = split_http(page_url)?;
+    // 浏览器会忽略地址里的制表符和换行
+    let href: String = href.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+    let href = href.trim();
+    if href.is_empty() {
+        return None;
+    }
+    let path = page.rest.split(['?', '#']).next().unwrap_or("").to_string();
+    let url = if let Some((scheme, _)) = href.split_once(':').filter(|(scheme, _)| is_scheme(scheme)) {
+        // 带协议的只能是 http / https
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        href.to_string()
+    } else if href.starts_with("//") {
+        format!("{}:{}", page.scheme, href)
+    } else if href.starts_with('/') {
+        format!("{}://{}{}", page.scheme, page.authority, href)
+    } else if href.starts_with('?') {
+        // 只换查询串，路径不变
+        format!("{}://{}{}", page.scheme, page.authority, path + href)
+    } else if href.starts_with('#') {
+        // 纯片段：不是一张图
+        return None;
+    } else {
+        // 相对当前目录：路径最后一段换成它
+        let dir = path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+        format!("{}://{}{}/{}", page.scheme, page.authority, dir, href)
+    };
+    is_http_url(&url).then(|| normalize_path(&url))
+}
+
+fn is_scheme(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// 地址里的路径部分去掉 `.` 和 `..`；协议、主机、查询串、片段原样
+fn normalize_path(url: &str) -> String {
+    let (before, after) = match url.find(['?', '#']) {
+        Some(at) => (&url[..at], &url[at..]),
+        None => (url, ""),
+    };
+    // 路径从主机段之后的第一个斜杠开始
+    let start = before
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|at| before.len() - rest.len() + at));
+    let Some(start) = start else { return url.to_string() };
+    let (prefix, path) = before.split_at(start);
+    let mut out = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            _ => out.push(segment),
+        }
+    }
+    let mut url = format!("{prefix}/{}", out.join("/"));
+    // 以斜杠结尾、或者最后一层是 `.` / `..`：都还是个目录，结尾的斜杠留着
+    if !out.is_empty() && path.rsplit('/').next().is_some_and(|last| matches!(last, "" | "." | "..")) {
+        url.push('/');
+    }
+    url.push_str(after);
+    url
+}
+
+// ---- 自检与离屏预览用 ----
+
+/// 纯色 16×16 RGBA PNG，当「网站图标」用（离屏预览里看得见；透明的测试图会让人误以为没画）。
+/// 取回的图标会放大成 32×32，所以看得出到底有没有画上
+#[doc(hidden)]
+pub fn solid_png(rgb: [u8; 3]) -> Vec<u8> {
+    const N: usize = 16;
+    let mut raw = Vec::with_capacity(N * (1 + N * 4));
+    for _ in 0..N {
+        raw.push(0);
+        for _ in 0..N {
+            raw.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut checked = kind.to_vec();
+        checked.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&checked).to_be_bytes());
+    }
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&(N as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(N as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &zlib_stored(&raw));
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// zlib 流，内容用不压缩的存储块（PNG 允许，省得引入压缩实现）
+fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let count = data.len().div_ceil(65535).max(1);
+    for (i, part) in data.chunks(65535).enumerate() {
+        out.push(u8::from(i + 1 == count));
+        out.extend_from_slice(&(part.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(part.len() as u16)).to_le_bytes());
+        out.extend_from_slice(part);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &byte in bytes {
+        c ^= byte as u32;
+        for _ in 0..8 {
+            c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
 }
 
 /// 只解析页面开头的这么多字节：`<link rel=icon>` 都在 `<head>` 里
@@ -577,6 +826,88 @@ mod tests {
             icon_url("http://example.com:8080"),
             "http://example.com:8080/favicon.ico"
         );
+    }
+
+    #[test]
+    fn relative_icon_addresses_resolve_against_the_page() {
+        let page = "https://example.com/a/b.html?x=1#top";
+        assert_eq!(resolve_url("/i.png", page).as_deref(), Some("https://example.com/i.png"));
+        assert_eq!(resolve_url("i.png", page).as_deref(), Some("https://example.com/a/i.png"));
+        // 路径里的 . 和 .. 去掉，和页面引擎解析出来的绝对地址一致
+        assert_eq!(resolve_url("../i.png", page).as_deref(), Some("https://example.com/i.png"));
+        assert_eq!(resolve_url("./i.png", page).as_deref(), Some("https://example.com/a/i.png"));
+        assert_eq!(
+            resolve_url("/a/./b/../i.png?v=1", page).as_deref(),
+            Some("https://example.com/a/i.png?v=1")
+        );
+        assert_eq!(
+            resolve_url("//cdn.example.com/i.png", page).as_deref(),
+            Some("https://cdn.example.com/i.png")
+        );
+        assert_eq!(
+            resolve_url("http://other.example/i.png", page).as_deref(),
+            Some("http://other.example/i.png")
+        );
+        assert_eq!(
+            resolve_url("?i.png", page).as_deref(),
+            Some("https://example.com/a/b.html?i.png")
+        );
+        assert_eq!(
+            resolve_url("/i.png", "http://127.0.0.1:8080").as_deref(),
+            Some("http://127.0.0.1:8080/i.png")
+        );
+        assert_eq!(resolve_url("/i.png", "http://[::1]:9/p").as_deref(), Some("http://[::1]:9/i.png"));
+        // 主机名里的点不是路径段；结尾的斜杠、大小写原样留着
+        assert_eq!(resolve_url("/i.png", "https://example.com").as_deref(), Some("https://example.com/i.png"));
+        assert_eq!(
+            resolve_url("HTTPS://Example.COM/a/../b/", "https://x.example/").as_deref(),
+            Some("HTTPS://Example.COM/b/")
+        );
+    }
+
+    #[test]
+    fn non_web_addresses_are_not_icons() {
+        for href in ["", "  ", "data:image/png;base64,AAAA", "javascript:void(0)", "#icon", "ftp://x/i.png", "a:b"] {
+            assert_eq!(resolve_url(href, "https://example.com/"), None, "{href}");
+        }
+        assert!(!is_http_url("https:///no-host"));
+        assert!(is_http_url("HTTPS://Example.COM/x"));
+        assert_eq!(resolve_url("/i.png", "about:blank"), None);
+        assert_eq!(resolve_url("/i.png", "file:///C:/x.html"), None);
+        assert_eq!(resolve_url("/i.png", "http:///no-host"), None);
+    }
+
+    #[test]
+    fn root_icon_keeps_port_and_drops_the_rest() {
+        assert_eq!(fallback_url("https://example.com/a/b?x#y").as_deref(), Some("https://example.com/favicon.ico"));
+        assert_eq!(fallback_url("http://localhost:8080/").as_deref(), Some("http://localhost:8080/favicon.ico"));
+        assert_eq!(fallback_url("about:start"), None);
+        assert_eq!(fallback_url(""), None);
+    }
+
+    #[test]
+    fn only_html_bodies_are_parsed() {
+        assert!(looks_like_html(b"<!doctype html><html>"));
+        assert!(looks_like_html(b"\n  <html><head>"));
+        assert!(looks_like_html("\u{feff}<HTML>".as_bytes()));
+        assert!(!looks_like_html(b"%PDF-1.7 ..."));
+        assert!(!looks_like_html(b"{\"json\": true}"));
+        assert!(!looks_like_html(b""));
+    }
+
+    #[test]
+    fn checksums_match_reference_vectors() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let wiki = zlib_stored(b"Wikipedia");
+        assert_eq!(&wiki[wiki.len() - 4..], &0x11E6_0398u32.to_be_bytes());
+    }
+
+    #[test]
+    fn solid_png_has_the_png_signature_and_size() {
+        let png = solid_png([0x1A, 0x73, 0xE8]);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(&png[16..24], &[0, 0, 0, 16, 0, 0, 0, 16]);
+        assert!(png.len() < MAX_PNG_BYTES);
     }
 
     #[test]

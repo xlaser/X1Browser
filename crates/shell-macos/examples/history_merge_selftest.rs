@@ -41,6 +41,7 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  let mut ok=true;
  ok &= expect(history_panel::debug_sites().is_empty(), "默认不合并：无站点组头");
  history_panel::debug_set_merge(true);
+ ok &= expect(lite_core::prefs::Prefs::load().history_merge_sites, "开关的选法记进设置文件");
  let sites=history_panel::debug_sites();
  ok &= expect(sites.len()==3, "合并后 3 个站点组");
  ok &= expect(sites.iter().any(|(k,c,e)| k=="163.com" && *c==3 && !*e), "163.com 归组 3 条默认收起");
@@ -50,6 +51,7 @@ fn main(){ objc2::rc::autoreleasepool(|_| unsafe {
  ok &= expect(sites2.iter().any(|(k,_,e)| k=="163.com" && *e), "展开 163.com");
  ok &= expect(history_panel::debug_entries().len()==6, "页内条目=6（含展开子条目）");
  history_panel::debug_set_merge(false);
+ ok &= expect(!lite_core::prefs::Prefs::load().history_merge_sites, "关掉后设置文件里也关了");
  ok &= expect(history_panel::debug_sites().is_empty(), "关闭合并恢复平铺");
  if ok { println!("✅ 历史合并自检全部通过"); std::process::exit(0); }
  println!("❌ 历史合并自检有失败项"); std::process::exit(1);

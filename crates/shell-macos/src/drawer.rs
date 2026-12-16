@@ -397,9 +397,103 @@ pub fn hide(shell: &DrawerShell) {
     with_shell(|sh| sh.apply_layout());
 }
 
+pub struct ResizeMaskIvars {
+    kind: Cell<Option<lite_core::drawer_resize::Mask>>,
+}
+
+// 拖宽时的半透明蒙版：只画颜色，不改变抽屉、页面或设置。
+// 盖哪一条、什么颜色由 lite_core::drawer_resize 决定，和 Windows 版共用。
+define_class! {
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ResizeMaskIvars]
+    pub struct DrawerResizeMask;
+
+    impl DrawerResizeMask {
+        #[unsafe(method(isFlipped))]
+        unsafe fn is_flipped(&self) -> Bool {
+            Bool::YES
+        }
+
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        unsafe fn mouse_down_can_move_window(&self) -> Bool {
+            Bool::NO
+        }
+
+        #[unsafe(method(drawRect:))]
+        unsafe fn draw_rect(&self, _dirty: NSRect) {
+            let Some(kind) = self.ivars().kind.get() else { return };
+            let color = kind.color();
+            let (r, g, b) = (
+                ((color >> 16) & 0xFF) as f64 / 255.0,
+                ((color >> 8) & 0xFF) as f64 / 255.0,
+                (color & 0xFF) as f64 / 255.0,
+            );
+            let bounds = self.bounds();
+            NSColor::colorWithSRGBRed_green_blue_alpha(
+                r,
+                g,
+                b,
+                lite_core::drawer_resize::ALPHA as f64 / 255.0,
+            )
+            .setFill();
+            NSBezierPath::fillRect(bounds);
+            // 实线指明抽屉左缘最后落在哪儿：拉宽在色块左缘，变窄在右缘
+            let edge = lite_core::drawer_resize::EDGE as f64;
+            let x = if kind.edge_on_left() { bounds.origin.x } else { bounds.origin.x + bounds.size.width - edge };
+            NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0).setFill();
+            NSBezierPath::fillRect(NSRect::new(
+                NSPoint::new(x, bounds.origin.y),
+                NSSize::new(edge, bounds.size.height),
+            ));
+        }
+    }
+
+    unsafe impl NSObjectProtocol for DrawerResizeMask {}
+}
+
+impl DrawerResizeMask {
+    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(ResizeMaskIvars { kind: Cell::new(None) });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    /// 盖到 `strip`（窗口客户区坐标）上
+    pub fn show(&self, strip: lite_core::drawer_resize::Strip, kind: lite_core::drawer_resize::Mask) {
+        self.setFrame(NSRect::new(
+            NSPoint::new(strip.x as f64, strip.y as f64),
+            NSSize::new(strip.w as f64, strip.h as f64),
+        ));
+        self.ivars().kind.set(Some(kind));
+        self.setHidden(false);
+        self.setNeedsDisplay(true);
+    }
+
+    pub fn hide(&self) {
+        self.ivars().kind.set(None);
+        self.setHidden(true);
+    }
+
+    /// 自检用：此刻该盖着的蒙版
+    pub fn shown(&self) -> Option<(lite_core::drawer_resize::Strip, lite_core::drawer_resize::Mask)> {
+        let kind = self.ivars().kind.get()?;
+        let f = self.frame();
+        Some((
+            lite_core::drawer_resize::Strip {
+                x: f.origin.x as f32,
+                y: f.origin.y as f32,
+                w: f.size.width as f32,
+                h: f.size.height as f32,
+            },
+            kind,
+        ))
+    }
+}
+
 pub struct ResizeHandleIvars {
     hover: Cell<bool>,
-    drag: Cell<Option<(f64, f64, Drawer)>>,
+    /// (按下时的 x, 原宽度, 最后目标宽度, 抽屉)
+    drag: Cell<Option<(f64, f64, f64, Drawer)>>,
 }
 
 define_class! {
@@ -480,23 +574,32 @@ define_class! {
             let Some(kind) = with_shell(|sh| sh.visible_drawer_kind()).flatten() else { return };
             let start_x = event.locationInWindow().x;
             let start_w = with_shell(|sh| sh.drawer_visible_width(kind)).unwrap_or(DRAWER_W);
-            self.ivars().drag.set(Some((start_x, start_w, kind)));
+            self.ivars().drag.set(Some((start_x, start_w, start_w, kind)));
+            with_shell(|sh| sh.drawer_resize_mask.hide());
             RESIZING.with(|r| r.set(true));
         }
 
         #[unsafe(method(mouseDragged:))]
         unsafe fn mouse_dragged(&self, event: &objc2_app_kit::NSEvent) {
-            let Some((start_x, start_w, kind)) = self.ivars().drag.get() else { return };
+            let Some((start_x, start_w, _, kind)) = self.ivars().drag.get() else { return };
             let dx = event.locationInWindow().x - start_x;
-            with_shell(|sh| sh.set_drawer_width_live(kind, start_w - dx));
+            // 只摆蒙版，不改设置、不调用 apply_layout：抽屉里的列表和页面保持不动，不会拖出影子
+            let target = with_shell(|sh| sh.preview_drawer_resize(kind, start_w, start_w - dx)).unwrap_or(start_w);
+            self.ivars().drag.set(Some((start_x, start_w, target, kind)));
         }
 
         #[unsafe(method(mouseUp:))]
         unsafe fn mouse_up(&self, _event: &objc2_app_kit::NSEvent) {
-            if self.ivars().drag.get().is_some() {
-                with_shell(|sh| sh.save_drawer_widths());
+            if let Some((_, start_w, target, kind)) = self.ivars().drag.take() {
+                with_shell(|sh| {
+                    // 先收蒙版，再按最后的目标宽度重排一次、写盘
+                    sh.drawer_resize_mask.hide();
+                    if target != start_w {
+                        sh.set_drawer_width_live(kind, target);
+                        sh.save_drawer_widths();
+                    }
+                });
             }
-            self.ivars().drag.set(None);
             RESIZING.with(|r| r.set(false));
         }
     }

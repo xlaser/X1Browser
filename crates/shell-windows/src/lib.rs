@@ -36,6 +36,8 @@ pub mod localstore;
 #[cfg(target_os = "windows")]
 pub mod overlay;
 #[cfg(target_os = "windows")]
+pub mod resize_mask;
+#[cfg(target_os = "windows")]
 pub mod scroll;
 #[cfg(target_os = "windows")]
 pub mod settings_panel;

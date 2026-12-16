@@ -272,14 +272,14 @@ try {
 
   Write-Host '== 浏览器还开着：占着文件，不重新打包（假的 tasklist 报一个在运行的；假的 cargo 一被调到就喊） =='
   Set-FakeTasklist 'x1-browser-windows.exe                 1234 Console                    1     20,000 K'
-  # 沙箱里有一份 release 产物，另有一个比它新的源码文件：本来该重新打包
+  # 沙箱里有一份 release 产物，另有一个比它新的图标资源：本来该重新打包
   $SB = Join-Path $FAKE 'sb'
-  New-Item -ItemType Directory -Force -Path (Join-Path $SB 'platform/windows'), (Join-Path $SB 'crates'), (Join-Path $SB 'target/dist/windows/X1Browser') | Out-Null
+  New-Item -ItemType Directory -Force -Path (Join-Path $SB 'platform/windows'), (Join-Path $SB 'assets'), (Join-Path $SB 'target/dist/windows/X1Browser') | Out-Null
   Copy-Item -LiteralPath $RUN -Destination (Join-Path $SB 'platform/windows')
   Set-Content -LiteralPath (Join-Path $SB 'target/dist/windows/.profile') -Value 'release' -Encoding Ascii
   $Exe = Join-Path $SB 'target/dist/windows/X1Browser/x1-browser-windows.exe'
   Set-Content -LiteralPath $Exe -Value 'x' -Encoding Ascii
-  Set-Content -LiteralPath (Join-Path $SB 'crates/newer.rs') -Value 'x' -Encoding Ascii
+  Set-Content -LiteralPath (Join-Path $SB 'assets/x1-browser.ico') -Value 'x' -Encoding Ascii
   (Get-Item -LiteralPath $Exe).LastWriteTime = [datetime]'2020-01-01'
   $out = Invoke-Entry (Join-Path $SB 'platform/windows/run-windows.ps1') '--dry-run' -WorkDir $env:SystemRoot
   $rc = $RC

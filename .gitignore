@@ -8,6 +8,8 @@ vendor/
 
 # 截图与调试产物
 *.png
+# Windows 应用图标的透明母版，不是截图；需要随源码分发
+!assets/x1-browser.png
 *.xwd
 *.log
 *.deb
@@ -16,6 +18,8 @@ vendor/
 target/
 
 # 工具脚本缓存
+__pycache__/
+*.pyc
 .mimosa/
 .zcode/
 .superpowers/

@@ -55,7 +55,7 @@ if [ ! -f "${BIN}" ]; then
   NEED=1; REASON="还没有打包产物"
 elif [ "$(cat "${STAMP}" 2>/dev/null)" != "${PROFILE}" ]; then
   NEED=1; REASON="现有产物不是 ${PROFILE} 构建"
-elif [ -n "$(find crates Cargo.toml Cargo.lock platform/windows/make-dist.sh platform/macos/resources \
+elif [ -n "$(find crates Cargo.toml Cargo.lock assets platform/windows/make-dist.sh platform/macos/resources \
               -type f -not -path '*/.mimosa/*' -not -path '*/target/*' -newer "${BIN}" 2>/dev/null | head -n 1)" ]; then
   NEED=1; REASON="源码有改动"
 else

@@ -203,13 +203,13 @@ printf '#!/bin/sh\necho "x1-browser-windows.exe                 1234 Console    
 chmod +x "${FAKE}/bin/tasklist"
 printf '#!/bin/sh\necho "CARGO WAS CALLED" >&2\nexit 3\n' > "${FAKE}/bin/cargo"
 chmod +x "${FAKE}/bin/cargo"
-# 沙箱里有一份 release 产物，另有一个比它新的源码文件：本来该重新打包
+# 沙箱里有一份 release 产物，另有一个比它新的图标资源：本来该重新打包
 SB="$(mktemp -d)"
-mkdir -p "${SB}/platform/windows" "${SB}/crates" "${SB}/target/dist/windows/X1Browser"
+mkdir -p "${SB}/platform/windows" "${SB}/assets" "${SB}/target/dist/windows/X1Browser"
 cp "${RUN}" "${SB}/platform/windows/run-windows.sh"
 echo release > "${SB}/target/dist/windows/.profile"
 echo x > "${SB}/target/dist/windows/X1Browser/x1-browser-windows.exe"
-echo x > "${SB}/crates/newer.rs"
+echo x > "${SB}/assets/x1-browser.ico"
 touch -d '2020-01-01' "${SB}/target/dist/windows/X1Browser/x1-browser-windows.exe"
 out="$(cd / && PATH="${FAKE}/bin:${PATH}" bash "${SB}/platform/windows/run-windows.sh" --dry-run 2>&1)"; rc=$?
 assert_status "run-windows.sh：源码有改动但浏览器还开着，--dry-run 退出码 0" 0 "${rc}"

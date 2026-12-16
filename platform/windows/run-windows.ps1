@@ -29,7 +29,7 @@ function Get-Usage {
 # 有没有比产物新的源码文件。自检的临时状态目录（.mimosa、target）不算源码
 function Test-SourceNewer {
   param([datetime]$BinTimeUtc)
-  $roots = 'crates', 'Cargo.toml', 'Cargo.lock', 'platform/windows/make-dist.ps1', 'platform/macos/resources'
+  $roots = 'crates', 'Cargo.toml', 'Cargo.lock', 'assets', 'platform/windows/make-dist.ps1', 'platform/macos/resources'
   foreach ($root in $roots) {
     $item = Get-Item -LiteralPath (Join-Path $DIR $root) -Force -ErrorAction Ignore
     if (-not $item) { continue }

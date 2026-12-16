@@ -146,6 +146,7 @@ platform/windows/make-dist.ps1 debug                    # debug（带控制台�
 - 快捷键：Ctrl+T/W/L/Q/R/D、Ctrl+±/0、Alt+←/→、F5、F11、Ctrl+Tab
 
 **Windows**（64 位 Windows 原生壳，规则与 macOS 版一致，观感按 Windows 的习惯）：
+- 应用图标：透明背景的 X1 图标，16–256 像素多尺寸 ICO；嵌入 exe，并用于窗口、任务栏和 Alt+Tab，不再使用系统默认图标
 - 多标签 / 多窗口：切换即时显示不重载、拖拽重排、中键关闭、页面链接/弹窗自动开新标签；标签栏兼作标题栏（右端最小化 / 最大化 / 关闭，空白处拖动窗口、双击缩放）。标签太多时左锚定，收进 Chrome 式 chevron；多标签窗口撕离时有跟随指针的页面预览卡，单标签窗口不可撕离；标签可跨窗口合并，标签右键可移到新窗口 / 合并到窗口 / 关闭。
   设置是所有窗口共用的一份（`lite-core` 里的 `SharedPrefs`）：哪个窗口改了、存了，别的窗口读到的就是新值，后保存的不会把先前的改动盖回去；
   一个窗口保存设置之后，别的窗口的收藏栏、页面排版、已开标签的浏览器标识、历史库也跟着换过来
@@ -199,9 +200,9 @@ vendor/cef-rs/      CEF Rust 绑定（独立 workspace，gitignore，来源见�
 platform/
   macos/            run-macos.sh / 打包资源
   linux/            run.sh / make-dist.sh / sysroot / .desktop
-  windows/          run-windows / make-dist（.ps1 与 .sh 各一份）
+  windows/          run-windows / make-dist（.ps1 与 .sh 各一份）/ 应用图标生成脚本
 cef/                CEF 二进制缓存（gitignore；只有 Linux 壳用）
-assets/             图标
+assets/             图标（Windows 的透明 PNG 母版与多尺寸 ICO）
 docs/               设计文档 / 实施计划 / 麒麟踩坑记录 / 截图
 ```
 

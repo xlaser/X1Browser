@@ -367,6 +367,22 @@ pub fn activate_existing() -> bool {
     false
 }
 
+/// 可执行文件里的应用图标（build.rs 写入的 ID 1）。LR_SHARED 由系统管理，不用销毁
+fn app_icon(small: bool) -> HICON {
+    let (width, height) = if small {
+        unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) }
+    } else {
+        unsafe { (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON)) }
+    };
+    // MAKEINTRESOURCEW(1)：数值资源 ID 直接放在指针的低位，不是字符串地址
+    let id = PCWSTR(1 as *const u16);
+    unsafe {
+        LoadImageW(Some(win::instance()), id, IMAGE_ICON, width, height, LR_SHARED)
+            .map(|handle| HICON(handle.0))
+            .unwrap_or_default()
+    }
+}
+
 /// 建窗口；初始地址（命令行参数）由 shell 打开。失败返回 false。
 /// `show`：false = 窗口留在后台不上屏（给自检用）
 pub fn create(initial: Option<String>, show: bool) -> bool {
@@ -375,6 +391,8 @@ pub fn create(initial: Option<String>, show: bool) -> bool {
         lpfnWndProc: Some(wndproc),
         hInstance: win::instance(),
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+        hIcon: app_icon(false),
+        hIconSm: app_icon(true),
         lpszClassName: CLASS_NAME,
         ..Default::default()
     };
@@ -1850,6 +1868,15 @@ pub mod testing {
     /// 主窗口
     pub fn main_window() -> HWND {
         hwnd()
+    }
+
+    /// 主窗口类的大 / 小应用图标都加载到了（不是系统默认图标）
+    pub fn has_app_icon() -> bool {
+        let mut class = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, ..Default::default() };
+        unsafe { GetClassInfoExW(Some(win::instance()), CLASS_NAME, &mut class) }
+            .is_ok()
+            && !class.hIcon.is_invalid()
+            && !class.hIconSm.is_invalid()
     }
 
     /// 自检用：把「指针底下压着哪个窗口」定住（None = 问系统）。真实指针在哪儿自检说了不算，

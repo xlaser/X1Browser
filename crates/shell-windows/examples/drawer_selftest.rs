@@ -6,8 +6,9 @@
 //! - 没有抽屉、没有提示时浮层藏着；开抽屉后浮层显示，窗口区域正好是抽屉 + 调宽带，
 //!   区域之外鼠标穿到页面；浮层压在页面的子窗口上面，后建出来的页面也盖不住它；
 //! - 图钉：固定后页面内容区让出抽屉的宽度；
-//! - 拖调宽带：拖的时候抽屉和页面不动、只有一条示意线跟着鼠标，松手才改宽度并写进设置；
-//!   最窄、最宽都有界；拖到一半丢了鼠标就不改；设置抽屉不窄于 440；
+//! - 拖调宽带：拖的时候抽屉和页面跟着鼠标实时改，松手才把宽度写进设置；鼠标消息比一帧还密时
+//!   一帧只重排一次，攒下的那一下等定时器，不等下一条鼠标消息；
+//!   最窄、最宽都有界；拖到一半丢了鼠标，宽度停在最后指的地方、照样写进设置；设置抽屉不窄于 440；
 //! - 换抽屉互斥，再点一次关掉；
 //! - 状态提示：出现时浮层上有它的一块，对鼠标透明（HTTRANSPARENT），3 秒后自己消失；
 //! - Esc 关抽屉；点页面收起没固定的抽屉，固定的不动，按在抽屉自己身上不算
@@ -93,6 +94,13 @@ fn main() {
     let width = ui::window_width();
 
     // ---- 没有抽屉、没有提示 ----
+    // 头一次加载要是失败了，右下角会出一句提示、浮层跟着显示 3 秒。下面验的是「没有抽屉时浮层藏着」，
+    // 和它没关系：有提示就先单独记一笔，等它没了再往下
+    let toast = shell::status();
+    check(toast.is_none(), format!("页面加载完没有出错提示（{:?}）", toast));
+    if toast.is_some() {
+        support::wait(4_000, "出错提示消失", || shell::status().is_none());
+    }
     check(!ov::visible(), "没有抽屉时浮层是藏着的");
     check(ui::mouse_hook_installed(), "鼠标钩子装上了（鼠标滑到地址栏上时收藏栏马上展开靠它）");
     check(ui::page_window_exists(), "主窗口底下有了页面的子窗口");
@@ -138,33 +146,58 @@ fn main() {
     );
 
     // ---- 拖调宽带 ----
-    // 拖的过程中抽屉和页面都不动，只有一条示意线跟着鼠标；松手才按线的位置改宽度。
-    // 鼠标每动一下就重排一遍的话，页面跟不上，会拖出一串影子
+    // 拖的过程中抽屉和页面跟着鼠标实时改（和 macOS 版一样）：宽度只在内存里改，松手才写进设置
     let (before, page_before) = (drawer_rect(), page_right());
     ov::move_to(r.0 - 4.0, r.1 + 200.0);
-    check(ov::guide().is_none(), "还没按下去：没有示意线");
+    check(!ov::dragging(), "还没按下去：没有在拖");
     ov::left_down(r.0 - 4.0, r.1 + 200.0);
-    check(ov::guide().is_some_and(|(x, _, _)| (x - r.0).abs() < 0.6), "按下调宽带：示意线落在抽屉现在的左缘上");
+    check(
+        ov::dragging() && drawer_rect() == before && (page_right() - page_before).abs() < 0.6,
+        "按下调宽带：开始拖，鼠标还没动时抽屉和页面都不动",
+    );
     ov::move_to(r.0 - 64.0, r.1 + 200.0);
-    let line = ov::guide();
+    let mid = drawer_rect();
     check(
-        line.is_some_and(|(x, y, h)| (x - (width - 500.0)).abs() < 0.6 && (y - r.1).abs() < 0.6 && (h - r.3).abs() < 0.6),
-        format!("拖到一半：示意线指在 500 宽的地方，上下和抽屉一样齐（{line:?}）"),
+        (mid.2 - 500.0).abs() < 0.01
+            && (mid.0 - (width - 500.0)).abs() < 0.01
+            && (mid.1 - r.1).abs() < 0.6
+            && (mid.3 - r.3).abs() < 0.6,
+        format!("拖到一半：抽屉已经跟着变到 500 宽、左缘贴着鼠标，上下不变（{mid:?}）"),
     );
+    check((page_right() - (width - 500.0)).abs() < 0.6, "拖到一半：页面内容区跟着让位");
     check(
-        drawer_rect() == before
-            && shell::testing::drawer_width(Drawer::History) == drawer::DEFAULT_W
-            && (page_right() - page_before).abs() < 0.6,
-        "拖到一半：抽屉和页面都没动",
+        shell::testing::drawer_width(Drawer::History) == 500.0 && lite_core::prefs::Prefs::load().drawer_history_w != 500,
+        "拖到一半：宽度只在内存里，设置还没写",
     );
-    check(shell::testing::prefs().drawer_history_w != 500, "拖到一半：设置还没写");
     ov::left_up(r.0 - 64.0, r.1 + 200.0);
-    check(shell::testing::drawer_width(Drawer::History) == 500.0, "往左拖 60：松手后抽屉变宽到 500");
-    check(ov::guide().is_none(), "松手：示意线收走");
-    check(shell::testing::prefs().drawer_history_w == 500, "松开后宽度写进设置");
-    check((page_right() - (width - 500.0)).abs() < 0.6, "页面内容区跟着让位");
+    check(!ov::dragging(), "松手：不拖了");
+    check(shell::testing::drawer_width(Drawer::History) == 500.0, "往左拖 60：抽屉变宽到 500");
+    check(lite_core::prefs::Prefs::load().drawer_history_w == 500, "松开后宽度写进设置");
+    check((page_right() - (width - 500.0)).abs() < 0.6, "页面内容区让着位");
     let r = drawer_rect();
     check((r.0 - (width - 500.0)).abs() < 0.01 && (r.2 - 500.0).abs() < 0.01, "抽屉矩形跟着变");
+    // 鼠标消息比一帧还密（高回报率的鼠标一秒上千条）：一帧只重排一次，攒下的那一下等下一拍的定时器，
+    // 不靠再来一条鼠标消息。往左挪了多少按设备像素算（显示缩放不是 100% 时逻辑坐标取整后会差一点）
+    let s = Scale::for_window(window::window());
+    let left = |to: f32| s.logical(s.px(r.0 - 4.0) - s.px(to));
+    let (after_first, after_second) = ((500.0 + left(r.0 - 24.0)).round(), (500.0 + left(r.0 - 44.0)).round());
+    ov::move_to(r.0 - 4.0, r.1 + 200.0);
+    ov::left_down(r.0 - 4.0, r.1 + 200.0);
+    ov::move_to(r.0 - 24.0, r.1 + 200.0);
+    ov::move_to(r.0 - 44.0, r.1 + 200.0);
+    check(
+        ov::dragging() && shell::testing::drawer_width(Drawer::History) == after_first,
+        format!("一帧里连着挪两下：只排了第一下（{}）", shell::testing::drawer_width(Drawer::History)),
+    );
+    support::wait(1_000, "攒下的那一下排上了", || shell::testing::drawer_width(Drawer::History) == after_second);
+    let r = drawer_rect();
+    check((r.2 - after_second).abs() < 0.01, format!("定时器到点：抽屉跟着到了 {after_second}"));
+    ov::left_up(r.0 - 44.0, r.1 + 200.0);
+    check(!ov::dragging(), "松手：不拖了");
+    check(
+        lite_core::prefs::Prefs::load().drawer_history_w as f32 == after_second,
+        "松开后宽度写进设置",
+    );
     // 往右拖过界：最窄 320
     ov::drag(r.0 - 4.0, r.1 + 200.0, r.0 + 296.0, r.1 + 200.0);
     check(shell::testing::drawer_width(Drawer::History) == 320.0, "往右拖过界：最窄停在 320");
@@ -181,16 +214,29 @@ fn main() {
     ov::drag(r.0 - 4.0, r.1 + 200.0, r.0 + 296.0, r.1 + 200.0);
     let got = shell::testing::drawer_width(Drawer::History);
     check(got == (widest - moved).round(), format!("再往右拖 300：{got}（要 {}）", (widest - moved).round()));
-    // 拖到一半鼠标捕获被别处抢走（Alt+Tab 之类）：宽度不改，示意线收走
+    // 拖到一半鼠标捕获被别处抢走（Alt+Tab 之类）：不拖了，宽度停在鼠标最后指的地方，照样写进设置
     let (r, kept) = (drawer_rect(), shell::testing::drawer_width(Drawer::History));
+    check(lite_core::prefs::Prefs::load().drawer_history_w as f32 == kept, "上面拖完的宽度已经在设置里");
     ov::move_to(r.0 - 4.0, r.1 + 200.0);
     ov::left_down(r.0 - 4.0, r.1 + 200.0);
     ov::move_to(r.0 - 54.0, r.1 + 200.0);
-    check(ov::guide().is_some_and(|(x, _, _)| (x - (r.0 - 50.0)).abs() < 0.6), "又拖到一半：示意线跟到 50 像素外");
+    let mid = drawer_rect();
+    check(
+        ov::dragging() && (mid.0 - (r.0 - 50.0)).abs() < 0.6 && (mid.2 - (r.2 + 50.0)).abs() < 0.6,
+        format!("又拖到一半：抽屉跟着变宽 50（{mid:?}）"),
+    );
+    check(
+        lite_core::prefs::Prefs::load().drawer_history_w as f32 == kept,
+        "拖到一半：设置里还是原来的宽度",
+    );
     ov::capture_lost();
     check(
-        shell::testing::drawer_width(Drawer::History) == kept && drawer_rect() == r && ov::guide().is_none(),
-        "拖到一半丢了鼠标：宽度不改，示意线收走",
+        !ov::dragging() && shell::testing::drawer_width(Drawer::History) == mid.2 && drawer_rect() == mid,
+        "拖到一半丢了鼠标：不拖了，宽度停在鼠标最后指的地方",
+    );
+    check(
+        lite_core::prefs::Prefs::load().drawer_history_w as f32 == mid.2,
+        "拖到一半丢了鼠标：这个宽度照样写进设置",
     );
 
     // ---- 后建出来的页面盖不住浮层 ----

@@ -14,11 +14,12 @@ use crate::win::{self, Scale};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CombineRgn, CreateRectRgnIndirect, CreateSolidBrush, DeleteObject, EndPaint,
-    GetWindowRgn, HDC, HGDIOBJ, PAINTSTRUCT, PtInRegion, RGN_OR, ScreenToClient, SetWindowRgn,
+    BeginPaint, ClientToScreen, CombineRgn, CreateRectRgnIndirect, DeleteObject, EndPaint, GetWindowRgn, HDC,
+    HGDIOBJ, PAINTSTRUCT, PtInRegion, RGN_OR, ScreenToClient, SetWindowRgn, UpdateWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VIRTUAL_KEY,
@@ -31,18 +32,27 @@ const CLASS_NAME: PCWSTR = w!("X1BrowserOverlay");
 /// 右下角状态提示的大小（逻辑像素）
 const STATUS_W: f32 = 270.0;
 const STATUS_H: f32 = 22.0;
+/// 拖宽时两次重排至少隔多久：和屏幕的一帧差不多。鼠标消息来得比这密得多，每一条都重排一遍，
+/// 页面跟不上，白费的那些也没人看得见
+const DRAG_FRAME: Duration = Duration::from_millis(1000 / 60);
 
 /// 矩形（逻辑像素，相对主窗口客户区）：x, y, 宽, 高
 pub type Rect = crate::drawer::Rect;
 
-/// 正在拖宽：哪一种抽屉、按下时的 x 和宽度，以及示意线此刻指着的宽度
+/// 正在拖宽：哪一种抽屉、按下时的 x 和宽度，以及此刻的宽度
 #[derive(Clone, Copy)]
 struct Drag {
     kind: Drawer,
     start_x: f32,
     start_w: f32,
-    /// 示意线此刻指着的宽度（逻辑像素）：松手就按它改
+    /// 此刻的宽度（逻辑像素）：拖的过程中实时生效，松手才写进设置
     target: f32,
+    /// 已经排到界面上的宽度。鼠标来得比一帧还密时，后面的先攒着，到下一拍再排（见 [`apply_drag`]）
+    applied: f32,
+    /// 上一次重排的时刻
+    last: Instant,
+    /// 攒下的那一次挂着定时器没有（见 [`drag_tick`]）
+    tick_scheduled: bool,
 }
 
 /// 只跟「鼠标现在指着浮层上什么、按着什么」有关的状态，面板里的悬停由各面板自己管
@@ -66,12 +76,11 @@ struct OverlayState {
     parent: HWND,
     mouse: Mouse,
     shown: Option<Drawer>,
-    guide: HWND,
 }
 
 impl OverlayState {
     fn new(parent: HWND) -> Self {
-        OverlayState { window: HWND::default(), parent, mouse: Mouse::default(), shown: None, guide: HWND::default() }
+        OverlayState { window: HWND::default(), parent, mouse: Mouse::default(), shown: None }
     }
 }
 
@@ -81,8 +90,6 @@ thread_local! {
     static MOUSE: RefCell<Mouse> = RefCell::new(Mouse::default());
     /// 面板认为开着的抽屉（已经收到 open、还没收到 close）
     static SHOWN: Cell<Option<Drawer>> = const { Cell::new(None) };
-    /// 拖宽时的示意线窗口（见 [`guide_to`]）
-    static GUIDE: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static STATES: RefCell<HashMap<isize, OverlayState>> = RefCell::new(HashMap::new());
     static CURRENT: Cell<isize> = const { Cell::new(0) };
 }
@@ -100,7 +107,6 @@ pub(crate) fn set_context(id: isize) {
                 parent: PARENT.with(Cell::get),
                 mouse: MOUSE.with_borrow_mut(|mouse| std::mem::take(mouse)),
                 shown: SHOWN.with(Cell::get),
-                guide: GUIDE.with(Cell::get),
             };
             states.insert(previous, old);
         }
@@ -109,7 +115,6 @@ pub(crate) fn set_context(id: isize) {
         PARENT.with(|slot| slot.set(next.parent));
         MOUSE.with_borrow_mut(|mouse| *mouse = next.mouse);
         SHOWN.with(|slot| slot.set(next.shown));
-        GUIDE.with(|slot| slot.set(next.guide));
     });
 }
 
@@ -121,7 +126,6 @@ fn save_context() {
         parent: PARENT.with(Cell::get),
         mouse: MOUSE.with_borrow_mut(|mouse| std::mem::take(mouse)),
         shown: SHOWN.with(Cell::get),
-        guide: GUIDE.with(Cell::get),
     };
     STATES.with_borrow_mut(|states| states.insert(id, state));
 }
@@ -214,7 +218,6 @@ pub fn create(parent: HWND) -> HWND {
                 kind.panel().controls(hwnd);
             }
         }
-        guide_create(parent);
         crate::tooltip::attach(hwnd);
         save_context();
         hwnd
@@ -226,7 +229,6 @@ pub fn shutdown() {
     if let Some(kind) = SHOWN.with(|s| s.replace(None)) {
         kind.panel().close();
     }
-    guide_hide();
     crate::tooltip::detach(WINDOW.with(Cell::get));
     STATES.with_borrow_mut(|states| states.remove(&CURRENT.with(Cell::get)));
     CURRENT.with(|slot| slot.set(0));
@@ -358,93 +360,6 @@ pub fn invalidate() {
     let hwnd = WINDOW.with(Cell::get);
     if !hwnd.is_invalid() {
         win::invalidate(hwnd);
-    }
-}
-
-// ---- 拖宽时的示意线 ----
-
-/// 示意线窗口的类名、它多宽（逻辑像素）
-const GUIDE_CLASS: PCWSTR = w!("X1BrowserResizeGuide");
-const GUIDE_W: f32 = 2.0;
-
-/// 画布上的颜色（0xAARRGGBB）→ 画刷用的 COLORREF（0x00BBGGRR）
-const fn colorref(c: gfx::Color) -> COLORREF {
-    COLORREF((c & 0xFF) << 16 | (c & 0xFF00) | ((c >> 16) & 0xFF))
-}
-
-extern "system" fn guide_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // 它只是给人看的：鼠标落到它上面一律穿过去
-    if msg == WM_NCHITTEST {
-        return win::lresult(HTTRANSPARENT);
-    }
-    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
-}
-
-/// 建示意线窗口：主窗口名下的一个弹出窗口，只有一条线那么宽，平时藏着。
-/// 它得盖在页面上面，而页面是另一个进程的窗口，画不上去，所以单独开一个窗口。
-/// 建不出来就没有示意线（拖宽照样能用，只是拖的时候没线看）
-fn guide_create(owner: HWND) {
-    let class = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(guide_proc),
-        hInstance: win::instance(),
-        hCursor: unsafe { LoadCursorW(None, IDC_SIZEWE).unwrap_or_default() },
-        hbrBackground: unsafe { CreateSolidBrush(colorref(drawer::ACCENT)) },
-        lpszClassName: GUIDE_CLASS,
-        ..Default::default()
-    };
-    let hwnd = unsafe {
-        if RegisterClassExW(&class) == 0 {
-            return;
-        }
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            GUIDE_CLASS,
-            PCWSTR::null(),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            Some(owner),
-            None,
-            Some(win::instance()),
-            None,
-        )
-        .unwrap_or_default()
-    };
-    GUIDE.with(|g| g.set(hwnd));
-}
-
-/// 把示意线摆到 `x`（逻辑像素，相对主窗口客户区）：抽屉的左缘松手后会落到这儿，线的右缘贴着它；
-/// 竖向占满抽屉那么高。主窗口没显示时（自检）只摆位置不显示
-fn guide_to(l: &Layout, x: f32) {
-    let (guide, parent) = (GUIDE.with(Cell::get), PARENT.with(Cell::get));
-    let Some((_, r)) = l.drawer else { return };
-    if guide.is_invalid() || parent.is_invalid() {
-        return;
-    }
-    let s = Scale::for_window(parent);
-    let shown = unsafe { IsWindowVisible(parent).as_bool() };
-    let mut origin = POINT::default();
-    unsafe {
-        let _ = ClientToScreen(parent, &mut origin);
-    }
-    let (y, h) = win::span(s, r.1, r.1 + r.3);
-    let wide = s.px(GUIDE_W).max(1);
-    let flags = SWP_NOZORDER | SWP_NOACTIVATE | if shown { SWP_SHOWWINDOW } else { SET_WINDOW_POS_FLAGS(0) };
-    unsafe {
-        let _ = SetWindowPos(guide, None, origin.x + s.px(x) - wide, origin.y + y, wide, h, flags);
-    }
-}
-
-/// 示意线收走（松手了，或者拖动被打断）
-fn guide_hide() {
-    let guide = GUIDE.with(Cell::get);
-    if !guide.is_invalid() {
-        unsafe {
-            let _ = ShowWindow(guide, SW_HIDE);
-        }
     }
 }
 
@@ -650,16 +565,20 @@ fn on_mouse_move(hwnd: HWND, at: Option<(f32, f32)>) {
         m.dragging
     });
     if let Some(drag) = drag {
-        // 往左拖是拉宽。拖的过程中只挪示意线，抽屉和页面都不动：鼠标每动一下就重排一遍，
-        // 页面跟不上，会拖出一串影子。宽度等松手再改（见 on_left_up）
+        // 往左拖是拉宽。拖的过程中抽屉和页面跟着鼠标实时改（和 macOS 版一样）：宽度只在内存里改，
+        // 松手才写进设置（见 reset_press）。一帧最多重排一次（见 apply_drag）
         let target = shell::clamped_drawer_width(drag.kind, drag.start_w - (x - drag.start_x), l.width) as f32;
         if target != drag.target {
-            MOUSE.with_borrow_mut(|m| {
-                if let Some(d) = m.dragging.as_mut() {
-                    d.target = target;
-                }
+            let due = MOUSE.with_borrow_mut(|m| {
+                let Some(d) = m.dragging.as_mut() else { return false };
+                d.target = target;
+                d.applied != d.target && d.last.elapsed() >= DRAG_FRAME
             });
-            guide_to(&l, l.width - target);
+            if due {
+                apply_drag(drag.kind, target);
+            } else {
+                schedule_tick();
+            }
         }
     } else {
         // 收藏栏：悬停高亮；鼠标在栏上这件事也告诉它（自动隐藏的靠这个保持展开）
@@ -736,15 +655,22 @@ fn on_left_down(hwnd: HWND, at: (i32, i32)) {
     let l = layout();
     if l.edge.is_some_and(|r| drawer::contains(r, x, y)) {
         let started = MOUSE.with_borrow_mut(|m| {
-            m.dragging = shell::begin_drawer_resize().map(|(kind, w)| Drag { kind, start_x: x, start_w: w, target: w });
+            m.dragging = shell::begin_drawer_resize().map(|(kind, w)| Drag {
+                kind,
+                start_x: x,
+                start_w: w,
+                target: w,
+                applied: w,
+                // 按下去时算作刚够一帧：第一次挪动马上生效
+                last: Instant::now() - DRAG_FRAME,
+                tick_scheduled: false,
+            });
             m.dragging
         });
-        if let Some(drag) = started {
+        if started.is_some() {
             unsafe {
                 SetCapture(hwnd);
             }
-            // 示意线先落在抽屉现在的左缘上
-            guide_to(&l, l.width - drag.target);
         }
         return;
     }
@@ -770,17 +696,11 @@ fn on_left_down(hwnd: HWND, at: (i32, i32)) {
 fn on_left_up(hwnd: HWND, at: (i32, i32)) {
     let (x, y) = logical(hwnd, at);
     let (dragging, pressed, bar_pressed) = MOUSE.with_borrow(|m| (m.dragging, m.pressed, m.bar_pressed));
-    if let Some(drag) = dragging {
-        // 释放捕获会送来 WM_CAPTURECHANGED，把拖动状态清掉、示意线收走。
+    if dragging.is_some() {
+        // 释放捕获会送来 WM_CAPTURECHANGED，把拖动状态清掉、宽度写进设置（见 reset_press）。
         // 捕获本来就不在手上时没有那条消息，自己再收一遍尾（收两遍没有副作用）
         release();
         reset_press();
-        // 松手才真的改宽度：抽屉和页面只重排这一次。没挪过就不动它
-        if drag.target != drag.start_w {
-            shell::resize_drawer(drag.kind, drag.target);
-        }
-        // 拖完才把宽度写进设置
-        shell::save_prefs();
         return;
     }
     if let Some(pressed) = pressed {
@@ -812,17 +732,78 @@ fn release() {
     }
 }
 
+/// 把拖到的宽度排到界面上：抽屉和页面都按它改，抽屉当场重画（见 paint_now）
+fn apply_drag(kind: Drawer, width: f32) {
+    shell::resize_drawer(kind, width);
+    MOUSE.with_borrow_mut(|m| {
+        if let Some(d) = m.dragging.as_mut() {
+            d.applied = width;
+            d.last = Instant::now();
+        }
+    });
+    paint_now();
+}
+
+/// 浮层当场重画，不等下一条绘制消息：拖得快的时候鼠标消息排在绘制消息前面，窗口区域已经挪了、
+/// 画面还停在上一帧，露出来的是旧像素
+fn paint_now() {
+    let hwnd = WINDOW.with(Cell::get);
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = UpdateWindow(hwnd);
+        }
+    }
+}
+
+/// 这一次先攒着：主窗口上挂一拍定时器，到点排掉（见 drag_tick）。鼠标停住不动、再没有下一条消息，
+/// 攒下的那一次也要排上；已经挂着就不用再挂
+fn schedule_tick() {
+    let already = MOUSE.with_borrow_mut(|m| {
+        m.dragging.as_mut().is_some_and(|d| std::mem::replace(&mut d.tick_scheduled, true))
+    });
+    if !already {
+        crate::window::drag_timer(true);
+    }
+}
+
+/// 主窗口的定时器到点（拖宽中）：把攒下的那一次排上，定时器撤掉，下一次挪动再按需挂
+pub fn drag_tick() {
+    let pending = MOUSE.with_borrow_mut(|m| {
+        m.dragging.as_mut().and_then(|d| {
+            d.tick_scheduled = false;
+            (d.applied != d.target).then_some((d.kind, d.target))
+        })
+    });
+    crate::window::drag_timer(false);
+    if let Some((kind, width)) = pending {
+        apply_drag(kind, width);
+    }
+}
+
 /// 失去捕获：按着的、拖着的都作废，面板里的拖动也通知到。
-/// 拖宽拖到一半断了：宽度不改，示意线收走
+/// 拖宽拖到一半断了：宽度停在鼠标最后指的地方，照样写进设置
 fn reset_press() {
-    let had = MOUSE.with_borrow_mut(|m| {
+    let (had, resized, leftover) = MOUSE.with_borrow_mut(|m| {
         let had = m.pressed.is_some() || m.dragging.is_some() || m.bar_pressed;
+        let (resized, leftover) = match m.dragging {
+            Some(d) => (d.target != d.start_w, (d.applied != d.target).then_some((d.kind, d.target))),
+            None => (false, None),
+        };
         m.pressed = None;
         m.dragging = None;
         m.bar_pressed = false;
-        had
+        (had, resized, leftover)
     });
-    guide_hide();
+    crate::window::drag_timer(false);
+    // 最后一下挪动还没排上（见 on_mouse_move）：按鼠标最后指的宽度排好，当场重画
+    if let Some((kind, width)) = leftover {
+        shell::resize_drawer(kind, width);
+        paint_now();
+    }
+    // 拖的过程中宽度只在内存里改，到这里才落盘。没挪过就不写
+    if resized {
+        shell::save_prefs();
+    }
     bookmark_bar::cancel_press();
     let l = layout();
     let panel_changed = l.drawer.is_some_and(|(kind, r)| kind.panel().mouse(Msg::Cancel, 0.0, 0.0, drawer::body_rect(r)));
@@ -886,7 +867,7 @@ fn on_set_cursor(hwnd: HWND, lp: LPARAM) -> Option<LRESULT> {
         logical(hwnd, (pt.x, pt.y))
     };
     let l = layout();
-    // 拖宽的时候抽屉不跟着鼠标走：指到页面上了也还是左右箭头
+    // 拖宽的时候鼠标可能已经不在调宽带上（拖到最窄 / 最宽时抽屉停住了）：还是左右箭头
     let on_edge = MOUSE.with_borrow(|m| m.dragging.is_some()) || l.edge.is_some_and(|r| drawer::contains(r, at.0, at.1));
     let on_header = header_at(&l, at.0, at.1).is_some();
     let on_hand = l.drawer.is_some_and(|(kind, r)| kind.panel().hand(at.0, at.1, drawer::body_rect(r)));
@@ -1049,22 +1030,9 @@ pub mod testing {
         c.save_png(path)
     }
 
-    /// 拖宽时的示意线：(线的右缘, 顶边, 高度)（逻辑像素，相对窗口左上角）。没在拖宽是 None
-    pub fn guide() -> Option<(f32, f32, f32)> {
-        if MOUSE.with_borrow(|m| m.dragging.is_none()) {
-            return None;
-        }
-        let (guide, parent) = (GUIDE.with(Cell::get), PARENT.with(Cell::get));
-        if guide.is_invalid() || parent.is_invalid() {
-            return None;
-        }
-        let (mut r, mut origin) = (RECT::default(), POINT::default());
-        unsafe {
-            let _ = GetWindowRect(guide, &mut r);
-            let _ = ClientToScreen(parent, &mut origin);
-        }
-        let s = Scale::for_window(parent);
-        Some((s.logical(r.right - origin.x), s.logical(r.top - origin.y), s.logical(r.bottom - r.top)))
+    /// 此刻是不是在拖宽
+    pub fn dragging() -> bool {
+        MOUSE.with_borrow(|m| m.dragging.is_some())
     }
 
     /// 往浮层发一个按键

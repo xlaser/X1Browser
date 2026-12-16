@@ -40,6 +40,8 @@ const TIMER_POLL: usize = 1;
 const TIMER_STATUS: usize = 2;
 /// 定时器：收藏栏滑出 / 收回的动画（只在滑动期间跑）
 const TIMER_BAR: usize = 3;
+/// 定时器：拖宽抽屉时攒下的那一次重排（只在拖宽期间跑）
+const TIMER_DRAG: usize = 4;
 /// 投递动作用的消息号（shell::Action 从 WebView2 回调、地址栏、快捷键来到窗口过程）
 pub const WM_ACTION: u32 = WM_APP + 1;
 /// 绑定里没有的消息
@@ -198,6 +200,16 @@ pub fn bar_timer(on: bool) {
         win::set_timer(hwnd(), TIMER_BAR, 1000 / 60);
     } else {
         win::kill_timer(hwnd(), TIMER_BAR);
+    }
+}
+
+/// 拖宽抽屉时鼠标消息比一帧还密，攒下的那一次重排挂在这个定时器上，到点排掉
+/// （见 overlay::drag_tick）。定时器挂在主窗口上，不挂在浮层上：消息到了主窗口才会切到它那个窗口的状态
+pub fn drag_timer(on: bool) {
+    if on {
+        win::set_timer(hwnd(), TIMER_DRAG, 1000 / 60);
+    } else {
+        win::kill_timer(hwnd(), TIMER_DRAG);
     }
 }
 
@@ -468,6 +480,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             win::kill_timer(hwnd, TIMER_POLL);
             win::kill_timer(hwnd, TIMER_STATUS);
             win::kill_timer(hwnd, TIMER_BAR);
+            win::kill_timer(hwnd, TIMER_DRAG);
             // 面板和撕离预览收尾要用到壳，排在壳销毁之前
             tear_preview::cancel();
             overlay::shutdown();
@@ -540,6 +553,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 shell::expire_status();
             } else if wp.0 == TIMER_BAR {
                 bookmark_bar::tick();
+            } else if wp.0 == TIMER_DRAG {
+                overlay::drag_tick();
             }
             return win::OK;
         }

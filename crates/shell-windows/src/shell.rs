@@ -1508,7 +1508,10 @@ impl Shell {
                 Drawer::Stats => p.drawer_stats_w = width,
             }
         }
-        self.layout_webviews();
+        // 固定着才要动页面（内容区让出抽屉的宽度）；浮着的抽屉盖在页面上，全屏时界面上只有页面
+        if self.docked() && !window::fullscreen() {
+            self.layout_webviews();
+        }
         window::overlay_changed();
     }
 
@@ -1597,7 +1600,7 @@ pub fn page_clicked() {
 }
 
 /// 抽屉的宽度收在合理的范围里（逻辑像素，取整）：不窄于这类抽屉的最小宽度，给页面至少留 160。
-/// 拖宽时示意线停在哪儿、松手后抽屉多宽，都从这里算
+/// 拖宽时鼠标每动一下抽屉多宽，都从这里算
 pub fn clamped_drawer_width(kind: Drawer, want: f32, window_width: f32) -> i32 {
     let min = drawer::min_width(kind);
     want.clamp(min, (window_width - 160.0).max(min)).round() as i32
@@ -1608,12 +1611,13 @@ pub fn begin_drawer_resize() -> Option<(Drawer, f32)> {
     with_shell(|sh| sh.drawer.get().map(|kind| (kind, sh.drawer_width(kind)))).flatten()
 }
 
-/// 改抽屉的宽度（内存里），重排页面和浮层。拖宽是松手之后才调
+/// 改抽屉的宽度（内存里），重排页面和浮层。拖宽的过程中鼠标每动一下就调一次；
+/// 写盘另见 save_prefs
 pub fn resize_drawer(kind: Drawer, width: f32) {
     with_shell(|sh| sh.set_drawer_width_live(kind, width));
 }
 
-/// 拖完调宽带：宽度写进设置
+/// 拖完调宽带（或者拖到一半断了）：宽度写进设置
 pub fn save_prefs() {
     with_shell(|sh| sh.prefs.borrow().save());
 }

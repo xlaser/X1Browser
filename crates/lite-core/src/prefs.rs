@@ -21,9 +21,10 @@ pub struct Prefs {
     pub tab_min_width: i32,
     /// 标签头最宽宽度（px）
     pub tab_max_width: i32,
-    /// 缓存后端：memory（隐私模式，重启清空） / disk（保留登录态）
+    /// 缓存模式：memory（隐私模式，缓存在内存里，重启清空） / disk（缓存落盘，保留登录态）
     pub cache_backend: String,
-    /// 内存缓存配额（MB），超限触发按站点 LRU 驱逐
+    /// 磁盘缓存的上限（MB），只对 disk 模式有意义：Windows 壳把它交给页面引擎（见 [`crate::cache`]）。
+    /// 内存模式的缓存在内存里，由页面引擎自适应。Linux 壳的内存模式另拿它当内存盘的上限
     pub cache_quota_mb: u32,
     /// 每次下载前询问保存位置（false = 直接存默认目录）
     pub ask_download_path: bool,
@@ -160,7 +161,7 @@ impl Prefs {
                     }
                     "cache_quota_mb" => {
                         if let Ok(n) = v.trim().parse::<u32>() {
-                            // 64MB–2TB：支持大内存机器按物理内存百分比分配（最高 80%）
+                            // 64 MB – 2 TB
                             if (64..=2097152).contains(&n) { p.cache_quota_mb = n; }
                         }
                     }

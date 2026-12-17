@@ -124,7 +124,7 @@ platform/windows/make-dist.ps1 debug                    # debug（带控制台�
 
 **通用**（lite-core 共享逻辑）：
 - 收藏夹：☆/★ 收藏当前页，收藏栏左键打开/中键新标签/右键重命名删除；加密存储（XOR+base64 防扫描，非密码学强度）
-- 设置：自动切换新标签、搜索引擎（必应/百度）、主页、缓存模式（隐私/disk）、下载目录、下载前是否询问保存位置
+- 设置：自动切换新标签、搜索引擎（必应/百度）、主页、缓存模式（内存 / 磁盘）、磁盘缓存大小、下载目录、下载前是否询问保存位置
 - 地址栏智能判定：URL 直达 / 搜索词走搜索引擎；内置起始页（零网络请求）
 - 隐私模式（默认）：缓存重启即清（Linux: /dev/shm；macOS: WKWebView 的 nonPersistentDataStore，纯内存零落盘；Windows: WebView2 的 InPrivate，只在内存里）
 
@@ -167,6 +167,7 @@ platform/windows/make-dist.ps1 debug                    # debug（带控制台�
   规则在 `lite-core` 里，和 macOS 版是同一份代码；壳只管下载和图片编解码。页面 DOM 就绪就取标签的图标，不等整页加载完；
   壳自己发的请求（取图标、更新订阅规则）跟随系统代理设置，自动配置脚本（PAC）也认
 - 隐私模式（默认）：每个标签的页面数据只在内存里（InPrivate），重启清空；可选「内存模式加密保存 Cookie / localStorage」——登录态写进 AES-256-CBC+HMAC 加密的 `cookies.enc`，网站存在 localStorage 里的数据写进加密的 `localstorage.enc`，重启后自动恢复。三档策略与 macOS 版一致：清理白名单域名一律保留、历史黑名单域名一律不落盘、其余站点跟开关
+- 磁盘缓存大小：缓存模式选「磁盘（保留登录态）」时可以设（64 MB – 16 GB，默认 1 GB），壳把它作为 `--disk-cache-size` 交给 WebView2，重启后生效。它是软上限：实测缓存停在设定值的 1.3 到 2 倍之间，超了淘汰最久没用的，Cookie、localStorage 等站点数据不受影响。内存模式的缓存在内存里，由 WebView2 自适应，设置里不出这个滑块
 - 后台标签休眠：长时间没看的后台标签关掉页面、释放内存，切回时重新加载（可关）
 - 网页全屏：页面的 HTML5 全屏收起整个界面（标签栏、工具栏、收藏栏、抽屉、提示），Esc 退出
 
@@ -177,7 +178,8 @@ platform/windows/make-dist.ps1 debug                    # debug（带控制台�
   （`proprietary_codecs=true ffmpeg_branding="Chrome"`），已不在构建路径上，留作存档。
 - **Linux CPU 占用偏高**：主进程约 1 核忙等（麒麟 XWayland 与 CEF X 交互的已知问题，详见 kylin-notes）。
 - **Linux GPU**：海思显卡无用户态驱动，走 SwiftShader 软渲染（`--disable-gpu`）；macOS 无此限制。
-- **「缓存容量」滑块只对 Linux 版生效**：macOS / Windows 的设置里也有这个滑块，但这两个壳没有按站点 LRU 驱逐的实现，拖了不生效（后续迭代）。
+- **缓存大小能设的只有两种情况**：Windows 的磁盘模式（见上面「磁盘缓存大小」）和 Linux 的内存模式——那边的「内存模式」是把 CEF 的缓存目录放进 `/dev/shm`，每 30 秒检查一次，超了按最久没用的先删；Linux 的磁盘模式不生效。
+  **macOS 版的设置里还有这个滑块，但两种模式下都不生效**：WKWebView 不提供设置缓存大小的接口，缓存大小由系统 WebKit 自定（这个滑块待去掉）。
 - macOS / Windows 未含：恢复已关闭的标签（Cmd/Ctrl+Shift+T）。
 - **Windows 没有安装包和代码签名**：`target/dist/windows/X1Browser/` 是免安装目录，拷走即用；
   没签名的 exe 从网上下载后首次运行会有 SmartScreen 提示。
@@ -230,6 +232,7 @@ Windows 壳的每个面板都有一趟自检（`crates/shell-windows/examples/*_
 跑完自己收拾干净。退出码 0 = 全部通过。有两个例外：一个进程里建不出第二份页面引擎，所以「重新启动」要分几趟跑、
 共用一个数据目录、每趟都是真正的全新进程——`cookie_persist_selftest` 分三趟（`--write`、`--relaunch`、`--no-backup`），
 `localstorage_persist_selftest` 分两趟（`--write`、`--relaunch`），命令写在各自源文件的开头。
+`disk_cache_selftest` 不是面板自检：设 64 MB 的磁盘缓存上限、下载 400 MiB，量缓存目录有没有停在上限附近。
 release 版（`cargo build --release -p shell-windows --examples`）跑出来是同一套结果。
 自检给窗口的鼠标、键盘消息是投递 / 发送的，不是真实输入：系统怎么处理真实输入（消息的先后、悬停和「离开」
 通知）只有真窗口上才看得全。碰到「自检全过、真鼠标却不灵」，用调试版带环境变量启动

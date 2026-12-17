@@ -190,12 +190,11 @@ fn main() {
     click_tool(Tool::Gear);
     let prefs = shell::testing::prefs();
     let form = sp::form();
-    let total = shell_windows::win::total_memory_mb() as f32;
-    let want_pct = (2048.0 * 100.0 / total).clamp(1.0, 80.0);
     check(!form.auto_switch && form.new_tab_links && form.bookmark_bar && !form.bookmark_auto_hide, "复选框是设置里的值");
     check(!form.ask_download && form.engine == 0 && form.cache == 0 && form.ua == 0, "下拉是设置里的值（必应 / 内存 / Chrome）");
     check(form.history_enabled == prefs.history_enabled && form.adblock_enabled == prefs.adblock_enabled, "隐私与性能、广告过滤的开关是设置里的值");
-    check((form.quota_pct - want_pct).abs() < 0.5, format!("缓存容量由 MB 换算成百分比：{}%（这台机器 {} MB 内存）", form.quota_pct, total as u64));
+    check(form.quota_mb == 2048, "磁盘缓存大小是设置里的值（2048 MB）");
+    check(!sp::slider_shown(), "内存模式：没有缓存大小的滑块（缓存在内存里，由页面引擎自适应）");
     let fields = sp::field_text(Ctl::Homepage) == "about:start" && sp::field_text(Ctl::DownloadDir) == download_text && sp::field_text(Ctl::AdblockSubs) == rules_url;
     check(fields, "输入框里是设置里的文字");
     check(sp::sites(UA) == ["atcoder.jp", "*.github.com"] && sp::sites(WL).is_empty(), "两个站点列表是设置里的值");
@@ -264,10 +263,23 @@ fn main() {
     click(Ctl::BookmarkBar, "显示收藏栏");
     click(Ctl::BookmarkAutoHide, "自动隐藏");
     check(sp::form().bookmark_bar && sp::form().bookmark_auto_hide, "「显示收藏栏」开着：「自动隐藏」点得动");
-    sp::drag_slider(50.0);
+    // 磁盘缓存大小的滑块只有磁盘模式才有
+    sp::select(Ctl::Cache, 1);
     support::run_for(40);
-    check((sp::form().quota_pct - 50.0).abs() <= 1.5, format!("拖动缓存容量滑块到一半：{:.0}%", sp::form().quota_pct));
-    check(sp::slider_label().starts_with("50%"), format!("滑块右边的文字跟着变：{}", sp::slider_label()));
+    let lay = layout();
+    let (mode, slider) = (lay.rect(Ctl::Cache), lay.rect(Ctl::Slider));
+    check(slider.is_some_and(|s| s.1 >= mode.unwrap().1 + mode.unwrap().3), "切到磁盘模式：滑块出现在「缓存模式」下一行");
+    check(slider.is_some_and(|s| s.1 + s.3 <= lay.rect(Ctl::DownloadDir).unwrap().1 + 0.5), "滑块不压到「下载目录」");
+    sp::drag_slider(0.5);
+    support::run_for(40);
+    check(sp::quota_mb() == 1536, format!("拖动磁盘缓存大小到中间：落在 1536 MB（{}）", sp::quota_mb()));
+    check(sp::slider_label() == "1.5 GB", format!("滑块右边的文字跟着变：{}", sp::slider_label()));
+    sp::drag_slider(1.0);
+    support::run_for(40);
+    check(sp::quota_mb() == 16384 && sp::slider_label() == "16 GB", format!("拖到最右：16 GB（{}，{}）", sp::quota_mb(), sp::slider_label()));
+    sp::select(Ctl::Cache, 0);
+    support::run_for(40);
+    check(!sp::slider_shown() && sp::quota_mb() == 16384, "切回内存模式：滑块收起，数留在表单里");
     sp::set_field(Ctl::DownloadDir, "");
     sp::auto_pick(Some(&download_text));
     click(Ctl::Browse, "浏览");
@@ -401,27 +413,25 @@ fn main() {
 
     // ---- 9. 保存：写进设置，马上生效 ----
     let before = shell::testing::prefs();
-    let total = shell_windows::win::total_memory_mb() as f32;
     sp::toggle(Ctl::AutoSwitch);
     sp::toggle(Ctl::HistoryEnabled);
     sp::select(Ctl::Engine, 1);
     sp::select(Ctl::Cache, 1);
     sp::select(Ctl::Ua, 3);
-    sp::drag_slider(60.0);
+    sp::drag_slider(0.6);
     support::run_for(40);
     sp::set_field(Ctl::Homepage, "https://example.com/home");
     sp::set_field(Ctl::DownloadDir, &root.join("不存在的目录").to_string_lossy());
     sp::set_sites(UA, &["AtCoder.jp", "*.github.com/x"]);
     sp::set_sites(WL, &["a.com", "b.com", "A.COM"]);
-    let pct = sp::form().quota_pct;
+    let quota = sp::quota_mb();
     click(Ctl::Save, "保存");
     let after = shell::testing::prefs();
     check(shell::testing::drawer().is_none(), "点「保存」：抽屉关了");
     check(after.auto_switch_new_tab && after.search_engine == "baidu" && after.cache_backend == "disk" && after.ua_preset == "system", "复选框、下拉写进了设置");
     check(after.homepage == "https://example.com/home" && after.download_dir == before.download_dir, "主页写进了设置；下载目录不是已有的目录，原来的不变");
     check(after.ua_system_sites == "atcoder.jp *.github.com" && after.clear_whitelist == "a.com b.com", "两个站点列表规范化、去重后写进设置");
-    let want_mb = ((pct / 100.0 * total).round() as u32).max(64);
-    check(after.cache_quota_mb == want_mb, format!("缓存容量 {:.0}% → {} MB", pct, after.cache_quota_mb));
+    check(quota == 2048 && after.cache_quota_mb == quota, format!("磁盘缓存大小写进了设置：{} MB", after.cache_quota_mb));
     check(lite_core::prefs::Prefs::load().homepage == after.homepage, "设置写进了盘");
     // 「记录浏览历史」关掉马上生效：往历史库里写不进去
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);

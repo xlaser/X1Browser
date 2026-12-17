@@ -1,5 +1,92 @@
-//! 内存缓存按站点 LRU 驱逐（迁自原 main.rs；CEF 无页面级 API，atime 近似）。
-//! unix（Linux/macOS）实现体；其他平台空操作。
+//! 缓存大小的设置项，和 Linux 壳内存模式的 LRU 驱逐。
+//!
+//! 设置里的「缓存大小」指磁盘缓存的上限：磁盘模式下缓存在页面引擎的数据目录里，由壳把上限交给
+//! 页面引擎（WebView2 收 `--disk-cache-size`）。内存模式的缓存在内存里，由页面引擎自适应，
+//! 不设上限，界面上不该出现可拖的滑块。WKWebView 不提供设置缓存大小的接口。
+//!
+//! LRU 驱逐（迁自原 main.rs；CEF 无页面级 API，atime 近似）只给 Linux 壳的内存模式用：
+//! 那里的「内存模式」是把 CEF 的缓存目录放进 /dev/shm，不是 CEF 的隐私模式，所以要有上限，
+//! 免得把内存盘写满。unix（Linux/macOS）实现体；其他平台空操作。
+
+/// 「磁盘缓存大小」滑块上的档位（MB）：64 MB 到 16 GB，相邻两档相差不到两倍
+pub const QUOTA_STEPS: [u32; 15] = [64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384];
+
+/// 离 `mb` 最近的档位是第几档；正好在两档当中时取上面那档，超出两头就停在端点
+pub fn quota_step(mb: u32) -> usize {
+    let last = QUOTA_STEPS.len() - 1;
+    if mb <= QUOTA_STEPS[0] {
+        return 0;
+    }
+    if mb >= QUOTA_STEPS[last] {
+        return last;
+    }
+    let up = QUOTA_STEPS.iter().position(|&s| s >= mb).unwrap_or(last);
+    let down = up - 1;
+    if QUOTA_STEPS[up] - mb <= mb - QUOTA_STEPS[down] {
+        up
+    } else {
+        down
+    }
+}
+
+/// 滑块右边的文字：「64 MB」「1.5 GB」「16 GB」
+pub fn quota_label(mb: u32) -> String {
+    if mb < 1024 {
+        return format!("{mb} MB");
+    }
+    let gb = mb as f64 / 1024.0;
+    if (gb - gb.round()).abs() < 0.05 {
+        format!("{:.0} GB", gb.round())
+    } else {
+        format!("{gb:.1} GB")
+    }
+}
+
+/// 交给页面引擎的启动参数：HTTP 磁盘缓存的上限（字节）
+pub fn disk_cache_arg(mb: u32) -> String {
+    format!("--disk-cache-size={}", u64::from(mb) * 1024 * 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_size_snaps_to_the_nearest_step() {
+        assert_eq!(quota_step(1), 0);
+        assert_eq!(quota_step(64), 0);
+        // 100 离 64 远、离 128 近
+        assert_eq!(quota_step(100), 1);
+        // 正好在 128 和 256 当中：取上面那档
+        assert_eq!(quota_step(192), 2);
+        assert_eq!(quota_step(1024), 6);
+        // 差一点到下一档：算下一档；刚过一档：还是这一档
+        assert_eq!(quota_step(2047), 8);
+        assert_eq!(quota_step(1025), 6);
+        assert_eq!(quota_step(2048), 8);
+        assert_eq!(quota_step(u32::MAX), QUOTA_STEPS.len() - 1);
+        // 每一档都映射回自己，而且一档不落
+        for (i, &mb) in QUOTA_STEPS.iter().enumerate() {
+            assert_eq!(quota_step(mb), i, "{mb} MB");
+        }
+    }
+
+    #[test]
+    fn sizes_are_written_in_mb_or_gb() {
+        assert_eq!(quota_label(64), "64 MB");
+        assert_eq!(quota_label(768), "768 MB");
+        assert_eq!(quota_label(1024), "1 GB");
+        assert_eq!(quota_label(1536), "1.5 GB");
+        assert_eq!(quota_label(3072), "3 GB");
+        assert_eq!(quota_label(16384), "16 GB");
+    }
+
+    #[test]
+    fn the_engine_argument_is_in_bytes() {
+        assert_eq!(disk_cache_arg(64), "--disk-cache-size=67108864");
+        assert_eq!(disk_cache_arg(1024), "--disk-cache-size=1073741824");
+    }
+}
 
 #[cfg(unix)]
 mod imp {

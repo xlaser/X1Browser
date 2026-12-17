@@ -248,7 +248,14 @@ pub fn create(hwnd: HWND, address: HWND) {
 
 /// 打开第一个标签，开始建页面引擎（WebView2 环境，异步）
 pub fn start(initial: Option<String>) {
-    webview::create_environment(&lite_core::paths::cache_dir(), on_environment_ready);
+    // 磁盘模式：HTTP 缓存落在用户数据目录里，上限是设置里的「磁盘缓存大小」。页面引擎一个进程只起一次，
+    // 所以改了上限要重启才生效。内存模式的缓存在内存里，由页面引擎自适应，不设上限
+    let cache_arg = with_shell(|sh| {
+        let p = sh.prefs.borrow();
+        (p.cache_backend == "disk").then(|| lite_core::cache::disk_cache_arg(p.cache_quota_mb))
+    })
+    .flatten();
+    webview::create_environment(&lite_core::paths::cache_dir(), cache_arg, on_environment_ready);
     let url = initial.filter(|u| u == START_URL || lite_core::url::looks_like_url(u)).unwrap_or_else(|| START_URL.to_string());
     with_shell(|sh| sh.new_tab(&url, true));
 }

@@ -305,8 +305,9 @@ fn call_cdp(core: &ICoreWebView2, method: &str, params: &str) -> bool {
     }
 }
 
-/// 异步创建环境；完成后在主线程回调（参数 = 是否成功）。环境已存在时直接回调
-pub fn create_environment(user_data_folder: &Path, done: impl FnOnce(bool) + 'static) {
+/// 异步创建环境；完成后在主线程回调（参数 = 是否成功）。环境已存在时直接回调。
+/// `cache_arg` 是磁盘模式下交给页面引擎的缓存上限（见 [`lite_core::cache::disk_cache_arg`]），内存模式传 None
+pub fn create_environment(user_data_folder: &Path, cache_arg: Option<String>, done: impl FnOnce(bool) + 'static) {
     if environment().is_some() {
         done(true);
         return;
@@ -319,7 +320,10 @@ pub fn create_environment(user_data_folder: &Path, done: impl FnOnce(bool) + 'st
             let _ = options7.SetReleaseChannels(COREWEBVIEW2_RELEASE_CHANNELS_STABLE);
         }
     }
-    let extra = EXTRA_ARGS.with_borrow(|list| list.join(" "));
+    // 自检追加的参数排在缓存上限的后面
+    let mut args: Vec<String> = cache_arg.into_iter().collect();
+    args.extend(EXTRA_ARGS.with_borrow(|list| list.clone()));
+    let extra = args.join(" ");
     if !extra.is_empty() {
         let args = crate::win::wide(&extra);
         unsafe {

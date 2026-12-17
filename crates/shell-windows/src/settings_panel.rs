@@ -2,7 +2,7 @@
 //! 底下一条固定的底栏（保存 / 取消）。表单里改的是草稿，点了「保存」才写进设置、关抽屉；
 //! 关抽屉、Esc、「取消」都是丢掉改动。
 //! 保存后马上生效的：主页、搜索引擎、浏览器标识（已开的标签不重载页面，之后的请求就用新的）、
-//! 记不记历史、收藏栏的显示方式。缓存模式和容量、后台标签休眠要重启才生效。
+//! 记不记历史、收藏栏的显示方式。缓存模式、磁盘缓存大小、后台标签休眠要重启才生效。
 //!
 //! 和 macOS 版的差别只在控件：下拉是系统弹出菜单，输入框是系统的编辑控件，其余（复选框、滑块、
 //! 按钮、分组卡片、站点列表）由壳自绘。纵向重排是每次按状态从头再算一遍（见 [`SettingsPanel::compute`]），
@@ -15,6 +15,7 @@ use crate::scroll::Scroll;
 use crate::shell;
 use crate::site_list::{self, SiteList};
 use crate::win::Scale;
+use lite_core::cache::{quota_label, quota_step, QUOTA_STEPS};
 use lite_core::site_list::parse_input;
 use lite_core::ua::Preset;
 use lite_core::whitelist;
@@ -134,8 +135,9 @@ pub struct Layout {
     pub cards: [Rect; 5],
     /// 点得着的控件的位置。没显示的不在这里（没选「自定义版本」时的版本号输入框）
     pub ctl: Vec<(Ctl, Rect)>,
-    // 只是文字的地方：滑块右边的「20% · 3.2 GB」、几个小标题、几段说明、广告过滤的状态行
+    // 只是文字的地方：磁盘模式下滑块右边的「1 GB」、内存模式下「缓存大小」那一行的说明、几个小标题、几段说明、广告过滤的状态行
     pub slider_label: Rect,
+    pub note_cache: Rect,
     pub label_ua: Rect,
     pub note_ua: Rect,
     pub label_subs: Rect,
@@ -178,28 +180,14 @@ fn card_heights(ua_rows: usize, wl_rows: usize, bl_rows: usize, status_lines: us
     ([214.0, 182.0, 176.0, 188.0, 292.0], [0.0, 0.0, extra(ua_rows), status, extra(wl_rows) + BLACKLIST_SECTION_H + extra(bl_rows)])
 }
 
-/// 缓存容量的滑块（物理内存的 1%–80%）和设置里的 MB 数互相换算
-fn pct_from_mb(mb: u32, total_mb: f32) -> f32 {
-    (mb as f32 * 100.0 / total_mb.max(1.0)).clamp(1.0, 80.0)
+/// 滑块上的位置（0 最左、1 最右）和「磁盘缓存大小」（MB）互相换算：滑块只在档位之间跳（见 [`QUOTA_STEPS`]）
+fn slider_pos(mb: u32) -> f32 {
+    quota_step(mb) as f32 / (QUOTA_STEPS.len() - 1) as f32
 }
 
-fn mb_from_pct(pct: f32, total_mb: f32) -> u32 {
-    (pct / 100.0 * total_mb).round().max(1.0) as u32
-}
-
-/// 滑块右边的文字：「20% · 3.2 GB」
-fn pct_label(pct: f32, total_mb: f32) -> String {
-    let mb = pct / 100.0 * total_mb;
-    if mb >= 1024.0 {
-        format!("{:.0}% · {:.1} GB", pct, mb / 1024.0)
-    } else {
-        format!("{:.0}% · {:.0} MB", pct, mb)
-    }
-}
-
-fn total_mb() -> f32 {
-    crate::win::total_memory_mb() as f32
-}
+/// 内存模式下「缓存大小」这一行的说明：缓存在内存里，由页面引擎自适应，没有可设的上限。
+/// 默认抽屉宽度下控件列 216 宽，这句话放得下；抽屉拉到最窄时和同一列的其它控件一样被截成「由页面引擎自…」
+const CACHE_NOTE: &str = "由页面引擎自适应";
 
 /// `r` 落在 `clip` 里的那一截；太矮（露不出字）就是 None
 fn inside(r: Rect, clip: Rect) -> Option<Rect> {
@@ -220,8 +208,8 @@ pub struct Form {
     pub engine: usize,
     /// 0 内存 / 1 磁盘
     pub cache: usize,
-    /// 缓存容量：物理内存的百分之几（1–80）
-    pub quota_pct: f32,
+    /// 磁盘缓存的上限（MB），就是设置里的那个数。只有磁盘模式下滑块才改它
+    pub quota_mb: u32,
     pub ask_download: bool,
     /// 浏览器标识下拉的序号（见 [`Preset::index`]）
     pub ua: usize,
@@ -292,7 +280,7 @@ impl SettingsPanel {
                 bookmark_auto_hide: false,
                 engine: 0,
                 cache: 0,
-                quota_pct: 20.0,
+                quota_mb: 1024,
                 ask_download: false,
                 ua: 0,
                 adblock_enabled: false,
@@ -331,7 +319,7 @@ impl SettingsPanel {
             bookmark_auto_hide: prefs.bookmark_bar_auto_hide,
             engine: usize::from(prefs.search_engine == "baidu"),
             cache: usize::from(prefs.cache_backend == "disk"),
-            quota_pct: pct_from_mb(prefs.cache_quota_mb, total_mb()),
+            quota_mb: prefs.cache_quota_mb,
             ask_download: prefs.ask_download_path,
             ua: preset.index(),
             adblock_enabled: prefs.adblock_enabled,
@@ -369,7 +357,6 @@ impl SettingsPanel {
         let ua_sites = parse_input(&self.ua_sites.value().join(" ")).join(" ");
         let clear_whitelist = parse_input(&self.whitelist.value().join(" ")).join(" ");
         let blacklist = parse_input(&self.blacklist.value().join(" ")).join(" ");
-        let quota_mb = mb_from_pct(f.quota_pct, total_mb());
         let was_enabled = shell::with_shell(|sh| sh.prefs.borrow().adblock_enabled).unwrap_or(false);
         let was_persisting = shell::with_shell(|sh| sh.prefs.borrow().persist_cookies).unwrap_or(false);
         shell::with_shell(|sh| {
@@ -381,7 +368,7 @@ impl SettingsPanel {
                     p.homepage = homepage.trim().to_string();
                 }
                 p.cache_backend = if f.cache == 1 { "disk" } else { "memory" }.to_string();
-                p.cache_quota_mb = quota_mb.max(64);
+                p.cache_quota_mb = f.quota_mb;
                 if !download_dir.trim().is_empty() && std::path::Path::new(download_dir.trim()).is_dir() {
                     p.download_dir = download_dir.trim().to_string();
                 }
@@ -498,6 +485,8 @@ impl SettingsPanel {
             *card = at(i, (0.0, 0.0, card_w, base[i] + delta[i]));
         }
         let custom = self.ua_is_custom();
+        // 磁盘缓存大小的滑块只在磁盘模式下出现：内存模式的缓存在内存里，由页面引擎自适应，那一行改成一句说明
+        let disk = self.form.borrow().cache == 1;
         // 选了「自定义版本」：下拉给版本号输入框让位，右缘 = 输入框左缘 − 8
         let ua_w = if custom { (ctrl_w - UA_CUSTOM_W - 8.0).max(80.0) } else { ctrl_w };
         let ua_h = site_list::height(self.ua_sites.rows());
@@ -516,7 +505,6 @@ impl SettingsPanel {
             (Ctl::Engine, at(0, (CARD_CTRL_X, ROW0 + 96.0, ctrl_w, 26.0))),
             (Ctl::Homepage, at(0, (CARD_CTRL_X, ROW0 + 133.0, ctrl_w, 24.0))),
             (Ctl::Cache, at(1, (CARD_CTRL_X, ROW0, ctrl_w, 26.0))),
-            (Ctl::Slider, at(1, (CARD_CTRL_X, ROW0 + 38.0, slider_w, 24.0))),
             (Ctl::DownloadDir, at(1, (CARD_CTRL_X, ROW0 + 71.0, flex_w, 24.0))),
             (Ctl::Browse, at(1, (card_w - CARD_PAD - SIDE_W, ROW0 + 70.0, SIDE_W, 26.0))),
             (Ctl::AskDownload, at(1, (CARD_PAD, ROW0 + 106.0, inner, 20.0))),
@@ -539,12 +527,16 @@ impl SettingsPanel {
         if custom {
             ctl.push((Ctl::UaCustom, at(2, (card_w - CARD_PAD - UA_CUSTOM_W, ROW0 + 2.0, UA_CUSTOM_W, 22.0))));
         }
+        if disk {
+            ctl.push((Ctl::Slider, at(1, (CARD_CTRL_X, ROW0 + 38.0, slider_w, 24.0))));
+        }
         Layout {
             view: (0.0, 0.0, w, (h - FOOTER_H).max(0.0)),
             content_h,
             cards,
             ctl,
             slider_label: at(1, (card_w - CARD_PAD - SIDE_W, ROW0 + 40.0, SIDE_W, 20.0)),
+            note_cache: at(1, (CARD_CTRL_X, ROW0 + 41.0, ctrl_w, 20.0)),
             label_ua: at(2, (CARD_PAD, ROW0 + 34.0, inner, 20.0)),
             note_ua: at(2, (CARD_PAD, ROW0 + 60.0 + ua_h + 8.0, inner, 34.0)),
             label_subs: at(3, (CARD_PAD, ROW0 + 34.0, SUBS_CTRL_X - CARD_PAD - 8.0, 20.0)),
@@ -681,18 +673,19 @@ impl SettingsPanel {
         }
     }
 
-    /// 滑块上的横坐标 → 百分比。和画滑块用同一套换算，拇指才跟得上鼠标
-    fn pct_at(x: f32, r: Rect) -> f32 {
+    /// 滑块上的横坐标 → 离它最近的档位是第几档。和画滑块用同一套换算，拇指才跟得上鼠标
+    fn step_at(x: f32, r: Rect) -> usize {
         let inner = (r.2 - THUMB * 2.0).max(1.0);
-        ((x - r.0 - THUMB) / inner * 79.0 + 1.0).clamp(1.0, 80.0)
+        let pos = ((x - r.0 - THUMB) / inner).clamp(0.0, 1.0);
+        (pos * (QUOTA_STEPS.len() - 1) as f32).round() as usize
     }
 
     fn drag_slider(&self, x: f32, lay: &Layout) {
         let Some(r) = lay.rect(Ctl::Slider) else { return };
-        let pct = Self::pct_at(x, r).round();
+        let mb = QUOTA_STEPS[Self::step_at(x, r)];
         let changed = {
             let mut f = self.form.borrow_mut();
-            std::mem::replace(&mut f.quota_pct, pct) != pct
+            std::mem::replace(&mut f.quota_mb, mb) != mb
         };
         if changed {
             crate::overlay::invalidate();
@@ -977,13 +970,13 @@ fn draw_button(p: &Painter, r: Rect, label: &str, hot: bool, primary: bool) {
     p.text_in(&text, r, PX, false, if primary { WHITE } else { TEXT }, Canvas::CENTER);
 }
 
-/// 缓存容量的滑块：1%–80%
-fn draw_slider(p: &Painter, r: Rect, pct: f32) {
+/// 磁盘缓存大小的滑块：`pos` 是拇指的位置（0 最左、1 最右）
+fn draw_slider(p: &Painter, r: Rect, pos: f32) {
     let cy = r.1 + r.3 / 2.0;
     let inner = r.2 - THUMB * 2.0;
     p.fill_round((r.0 + THUMB, cy - 2.0, inner, 4.0), 2.0, TRACK);
     // 拖过的那一段是蓝的
-    let x = r.0 + THUMB + inner * (pct - 1.0) / 79.0;
+    let x = r.0 + THUMB + inner * pos.clamp(0.0, 1.0);
     p.fill_round((r.0 + THUMB, cy - 2.0, (x - r.0 - THUMB).max(0.0), 4.0), 2.0, ACCENT);
     p.fill_circle(x, cy, THUMB, WHITE);
     p.stroke_circle(x, cy, THUMB - 0.75, 1.5, ACCENT);
@@ -1059,9 +1052,15 @@ impl SettingsPanel {
         // 缓存与下载
         row_label(&p, x1, r(Ctl::Cache), "缓存模式");
         draw_popup(&p, r(Ctl::Cache), ["内存（重启清空）", "磁盘（保留登录态）"][form.cache.min(1)], hover == Some(Ctl::Cache));
-        row_label(&p, x1, r(Ctl::Slider), "缓存容量");
-        draw_slider(&p, r(Ctl::Slider), form.quota_pct);
-        p.text_in(&pct_label(form.quota_pct, total_mb()), lay.slider_label, PX, false, TEXT, Canvas::RIGHT);
+        if form.cache == 1 {
+            row_label(&p, x1, r(Ctl::Slider), "磁盘缓存大小");
+            draw_slider(&p, r(Ctl::Slider), slider_pos(form.quota_mb));
+            p.text_in(&quota_label(form.quota_mb), lay.slider_label, PX, false, TEXT, Canvas::RIGHT);
+        } else {
+            // 内存模式没有可设的上限：这一行不放滑块，写明缓存在内存里、由页面引擎自适应
+            row_label(&p, x1, lay.note_cache, "缓存大小");
+            p.text_in(&p.ellipsis(CACHE_NOTE, lay.note_cache.2, PX), lay.note_cache, PX, false, NOTE, Canvas::LEFT);
+        }
         row_label(&p, x1, r(Ctl::DownloadDir), "下载目录");
         self.draw_field(&p, self.download_dir.get(), r(Ctl::DownloadDir), "");
         draw_button(&p, r(Ctl::Browse), "浏览…", hover == Some(Ctl::Browse), false);
@@ -1446,9 +1445,19 @@ pub mod testing {
         panel().update_rules();
     }
 
-    /// 滑块上的文字，比如「20% · 3.2 GB」
+    /// 滑块右边的文字，比如「1 GB」
     pub fn slider_label() -> String {
-        pct_label(panel().form.borrow().quota_pct, total_mb())
+        quota_label(panel().form.borrow().quota_mb)
+    }
+
+    /// 「磁盘缓存大小」此刻是多少（MB）
+    pub fn quota_mb() -> u32 {
+        panel().form.borrow().quota_mb
+    }
+
+    /// 磁盘缓存大小的滑块在不在（只有磁盘模式才有）
+    pub fn slider_shown() -> bool {
+        layout().is_some_and(|lay| lay.rect(Ctl::Slider).is_some())
     }
 
     // ---- 站点列表 ----
@@ -1575,13 +1584,13 @@ pub mod testing {
         Some((ox + r.0 + chip.0 + chip.2 - 8.0, oy + r.1 + chip.1 + chip.3 / 2.0))
     }
 
-    /// 滑块拖到某个百分比（发真实的鼠标消息）
-    pub fn drag_slider(pct: f32) -> Option<()> {
+    /// 把滑块拖到某个位置（0 最左、1 最右；发真实的鼠标消息）
+    pub fn drag_slider(pos: f32) -> Option<()> {
         let (body, _) = panel().geom.get()?;
         let lay = panel().compute(body.2, body.3);
         let r = lay.rect(Ctl::Slider)?;
         let (y, inner) = (body.1 + r.1 + r.3 / 2.0, r.2 - THUMB * 2.0);
-        let to = body.0 + r.0 + THUMB + inner * (pct.clamp(1.0, 80.0) - 1.0) / 79.0;
+        let to = body.0 + r.0 + THUMB + inner * pos.clamp(0.0, 1.0);
         crate::overlay::testing::drag(body.0 + r.0 + THUMB + 1.0, y, to, y);
         Some(())
     }
@@ -1664,13 +1673,53 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_slider_round_trips_through_megabytes() {
-        assert_eq!(mb_from_pct(pct_from_mb(2048, 16384.0), 16384.0), 2048);
-        // 设置里的容量超出滑块的范围：夹到 1%–80%
-        assert_eq!(pct_from_mb(1, 16384.0), 1.0);
-        assert_eq!(pct_from_mb(16384, 16384.0), 80.0);
-        assert_eq!(pct_label(20.0, 2048.0), "20% · 410 MB");
-        assert_eq!(pct_label(50.0, 16384.0), "50% · 8.0 GB");
+    fn the_cache_slider_jumps_between_steps() {
+        // 默认卡片里的滑块：130 宽
+        let r = (170.0, 74.0, 130.0, 24.0);
+        let inner = r.2 - THUMB * 2.0;
+        // 每一档：由大小算出位置，由位置找回的还是这一档
+        for (i, &mb) in QUOTA_STEPS.iter().enumerate() {
+            let pos = slider_pos(mb);
+            assert!((pos * (QUOTA_STEPS.len() - 1) as f32 - i as f32).abs() < 1e-3, "{mb} MB");
+            let x = r.0 + THUMB + inner * pos;
+            assert_eq!(QUOTA_STEPS[SettingsPanel::step_at(x, r)], mb);
+        }
+        // 拖出两头：停在端点那一档
+        assert_eq!(SettingsPanel::step_at(-100.0, r), 0);
+        assert_eq!(SettingsPanel::step_at(10_000.0, r), QUOTA_STEPS.len() - 1);
+        // 设置里的数不在档位上（旧版本按内存百分比存的）：拇指停在最近的档位，文字照旧写这个数
+        assert_eq!(QUOTA_STEPS[quota_step(100)], 128);
+        assert_eq!(slider_pos(100), slider_pos(128));
+        assert_eq!(quota_label(100), "100 MB");
+    }
+
+    #[test]
+    fn the_cache_slider_only_exists_in_disk_mode() {
+        let p = SettingsPanel::new();
+        let lay = p.compute(440.0, 700.0);
+        assert!(lay.rect(Ctl::Slider).is_none(), "内存模式：缓存在内存里，由页面引擎自适应，没有滑块");
+        // 那一行换成说明：在控件列里，右缘贴卡片的右边距
+        let note = lay.note_cache;
+        assert!((note.0 - lay.cards[1].0 - CARD_CTRL_X).abs() < 0.5 && (note.2 - 216.0).abs() < 0.5);
+        assert!((lay.cards[1].0 + lay.cards[1].2 - CARD_PAD - note.0 - note.2).abs() < 0.5);
+        // 卡片高度不随缓存模式变：下面的「下载目录」在同一个位置
+        let dir_before = lay.rect(Ctl::DownloadDir);
+        // 切到磁盘模式：滑块出现在「缓存模式」的下一行，不和「下载目录」重叠，右边的文字在它右边
+        p.select(Ctl::Cache, 1);
+        let lay = p.compute(440.0, 700.0);
+        let (slider, mode) = (lay.rect(Ctl::Slider).unwrap(), lay.rect(Ctl::Cache).unwrap());
+        assert!(slider.1 >= mode.1 + mode.3);
+        assert!(slider.1 + slider.3 <= lay.rect(Ctl::DownloadDir).unwrap().1 + 0.5);
+        assert_eq!(lay.rect(Ctl::DownloadDir), dir_before);
+        assert!(lay.slider_label.0 >= slider.0 + slider.2);
+        assert!((slider.0 - lay.cards[1].0 - CARD_CTRL_X).abs() < 0.5);
+        // 拖到中间：落在正中的那一档
+        p.drag_slider(slider.0 + THUMB + (slider.2 - THUMB * 2.0) * 0.5, &lay);
+        assert_eq!(p.form.borrow().quota_mb, QUOTA_STEPS[(QUOTA_STEPS.len() - 1) / 2]);
+        // 切回内存：滑块收起，数留着（设置里还是它）
+        p.select(Ctl::Cache, 0);
+        assert!(p.compute(440.0, 700.0).rect(Ctl::Slider).is_none());
+        assert_eq!(p.form.borrow().quota_mb, QUOTA_STEPS[(QUOTA_STEPS.len() - 1) / 2]);
     }
 
     #[test]
@@ -1788,7 +1837,9 @@ mod tests {
         p.form.borrow_mut().auto_switch = true;
         p.form.borrow_mut().bookmark_bar = true;
         p.form.borrow_mut().bookmark_auto_hide = true;
-        p.form.borrow_mut().quota_pct = 25.0;
+        // 磁盘模式，滑块才画得出来
+        p.form.borrow_mut().cache = 1;
+        p.form.borrow_mut().quota_mb = 1536;
         p.form.borrow_mut().ua = Preset::Custom(0).index();
         p.form.borrow_mut().history_enabled = true;
         p.scroll.borrow_mut().jump(0.0, 1.0, f32::INFINITY);
@@ -1810,8 +1861,9 @@ mod tests {
             ReleaseDC(None, screen);
         }
         c.clear(gfx::rgb(0xE8, 0xEA, 0xED));
-        // (左边, 宽, 表单卷上去多少)
-        for (x, width, scroll) in [(8.0, 440.0, 0.0), (464.0, 440.0, 760.0), (920.0, 312.0, 300.0)] {
+        // (左边, 宽, 表单卷上去多少, 缓存模式)：前两幅磁盘模式画出滑块，最后一幅内存模式、窄卡片，看那一行的说明
+        for (x, width, scroll, cache) in [(8.0, 440.0, 0.0, 1), (464.0, 440.0, 760.0, 1), (920.0, 312.0, 300.0, 0)] {
+            p.form.borrow_mut().cache = cache;
             let top = 8.0;
             c.fill_at(x as i32, top as i32, width as i32, h - 16, WHITE);
             drawer::render_header(&c, Scale(1.0), x, top, width, drawer::Drawer::Settings.title(), false, None, false);

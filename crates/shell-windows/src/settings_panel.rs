@@ -2,7 +2,7 @@
 //! 底下一条固定的底栏（保存 / 取消）。表单里改的是草稿，点了「保存」才写进设置、关抽屉；
 //! 关抽屉、Esc、「取消」都是丢掉改动。
 //! 保存后马上生效的：主页、搜索引擎、浏览器标识（已开的标签不重载页面，之后的请求就用新的）、
-//! 记不记历史、收藏栏的显示方式。缓存模式、磁盘缓存大小、数据目录、后台标签休眠要重启才生效。
+//! 记不记历史、收藏栏的显示方式、后台标签休眠的时长。缓存模式、磁盘缓存大小、数据目录要重启才生效。
 //!
 //! 和 macOS 版的差别只在控件：下拉是系统弹出菜单，输入框是系统的编辑控件，其余（复选框、滑块、
 //! 按钮、分组卡片、站点列表）由壳自绘。纵向重排是每次按状态从头再算一遍（见 [`SettingsPanel::compute`]），
@@ -185,7 +185,7 @@ const DATA_SECTION_H: f32 = 54.0;
 fn card_heights(ua_rows: usize, wl_rows: usize, bl_rows: usize, status_lines: usize, disk: bool) -> ([f32; 5], [f32; 5]) {
     let extra = |rows: usize| site_list::height(rows) - site_list::height(1);
     let status = STATUS_LINE_H * (status_lines.max(1) - 1) as f32;
-    ([214.0, 182.0, 176.0, 188.0, 292.0], [0.0, if disk { DATA_SECTION_H } else { 0.0 }, extra(ua_rows), status, extra(wl_rows) + BLACKLIST_SECTION_H + extra(bl_rows)])
+    ([214.0, 182.0, 176.0, 188.0, 302.0], [0.0, if disk { DATA_SECTION_H } else { 0.0 }, extra(ua_rows), status, extra(wl_rows) + BLACKLIST_SECTION_H + extra(bl_rows)])
 }
 
 /// 滑块上的位置（0 最左、1 最右）和「磁盘缓存大小」（MB）互相换算：滑块只在档位之间跳（见 [`QUOTA_STEPS`]）
@@ -228,7 +228,7 @@ pub struct Form {
     /// 浏览器标识下拉的序号（见 [`Preset::index`]）
     pub ua: usize,
     pub adblock_enabled: bool,
-    pub tab_sleep: bool,
+    pub tab_sleep_minutes: i32,
     pub persist_cookies: bool,
     pub persist_localstorage: bool,
     pub history_enabled: bool,
@@ -303,7 +303,7 @@ impl SettingsPanel {
                 ask_download: false,
                 ua: 0,
                 adblock_enabled: false,
-                tab_sleep: false,
+                tab_sleep_minutes: lite_core::tab_sleep::DEFAULT_MINUTES,
                 persist_cookies: false,
                 persist_localstorage: false,
                 history_enabled: false,
@@ -345,7 +345,7 @@ impl SettingsPanel {
             ask_download: prefs.ask_download_path,
             ua: preset.index(),
             adblock_enabled: prefs.adblock_enabled,
-            tab_sleep: prefs.tab_sleep_enabled,
+            tab_sleep_minutes: prefs.tab_sleep_minutes,
             persist_cookies: prefs.persist_cookies,
             persist_localstorage: prefs.persist_localstorage,
             history_enabled: prefs.history_enabled,
@@ -417,7 +417,7 @@ impl SettingsPanel {
                 }
                 p.ask_download_path = f.ask_download;
                 p.adblock_enabled = f.adblock_enabled;
-                p.tab_sleep_enabled = f.tab_sleep;
+                p.tab_sleep_minutes = f.tab_sleep_minutes;
                 p.persist_cookies = f.persist_cookies;
                 p.persist_localstorage = f.persist_localstorage;
                 p.history_enabled = f.history_enabled;
@@ -542,7 +542,7 @@ impl SettingsPanel {
         let wl_h = site_list::height(self.whitelist.rows());
         let bl_h = site_list::height(self.blacklist.rows());
         // 黑名单接在白名单说明下面：白名单长高时，这一块整体往下挪
-        let bl_label_y = ROW0 + 248.0 + (wl_h - site_list::height(1));
+        let bl_label_y = ROW0 + 258.0 + (wl_h - site_list::height(1));
         let bl_sites_y = bl_label_y + 26.0;
         let bl_keep_y = bl_sites_y + bl_h + 8.0;
         let note_bl_y = bl_keep_y + 24.0;
@@ -563,11 +563,11 @@ impl SettingsPanel {
             (Ctl::AdblockSubs, at(3, (SUBS_CTRL_X, ROW0 + 31.0, (card_w - SUBS_CTRL_X - CARD_PAD).max(40.0), 24.0))),
             (Ctl::AdblockRules, at(3, (CARD_PAD, ROW0 + 64.0, 150.0, 28.0))),
             (Ctl::AdblockUpdate, at(3, (CARD_PAD + 158.0, ROW0 + 64.0, 90.0, 28.0))),
-            (Ctl::TabSleep, at(4, (CARD_PAD, ROW0, inner, 20.0))),
-            (Ctl::PersistCookies, at(4, (CARD_PAD, ROW0 + 60.0, inner, 20.0))),
-            (Ctl::PersistLocalstorage, at(4, (CARD_PAD, ROW0 + 90.0, inner, 20.0))),
-            (Ctl::HistoryEnabled, at(4, (CARD_PAD, ROW0 + 120.0, inner, 20.0))),
-            (Ctl::Whitelist, at(4, (CARD_PAD, ROW0 + 176.0, inner, wl_h))),
+            (Ctl::TabSleep, at(4, (CARD_CTRL_X, ROW0, ctrl_w, 26.0))),
+            (Ctl::PersistCookies, at(4, (CARD_PAD, ROW0 + 70.0, inner, 20.0))),
+            (Ctl::PersistLocalstorage, at(4, (CARD_PAD, ROW0 + 100.0, inner, 20.0))),
+            (Ctl::HistoryEnabled, at(4, (CARD_PAD, ROW0 + 130.0, inner, 20.0))),
+            (Ctl::Whitelist, at(4, (CARD_PAD, ROW0 + 186.0, inner, wl_h))),
             (Ctl::Blacklist, at(4, (CARD_PAD, bl_sites_y, inner, bl_h))),
             (Ctl::BlacklistKeep, at(4, (CARD_PAD, bl_keep_y, inner, 20.0))),
             (Ctl::Save, (w - FOOTER_EDGE - BTN_W, h - FOOTER_H + 11.0, BTN_W, BTN_H)),
@@ -596,9 +596,9 @@ impl SettingsPanel {
             status_ad: at(3, (CARD_PAD, ROW0 + 98.0, inner, 20.0 + status_extra)),
             status_lines,
             note_ad: at(3, (CARD_PAD, ROW0 + 120.0 + status_extra, inner, 20.0)),
-            note_sleep: at(4, (CARD_PAD + 20.0, ROW0 + 22.0, inner - 20.0, 34.0)),
-            label_wl: at(4, (CARD_PAD, ROW0 + 150.0, inner, 20.0)),
-            note_wl: at(4, (CARD_PAD, ROW0 + 176.0 + wl_h + 8.0, inner, 34.0)),
+            note_sleep: at(4, (CARD_PAD, ROW0 + 32.0, inner, 34.0)),
+            label_wl: at(4, (CARD_PAD, ROW0 + 160.0, inner, 20.0)),
+            note_wl: at(4, (CARD_PAD, ROW0 + 186.0 + wl_h + 8.0, inner, 34.0)),
             label_bl: at(4, (CARD_PAD, bl_label_y, inner, 20.0)),
             note_bl: at(4, (CARD_PAD, note_bl_y, inner, 34.0)),
         }
@@ -680,7 +680,6 @@ impl SettingsPanel {
                 Ctl::BookmarkAutoHide if f.bookmark_bar => f.bookmark_auto_hide = !f.bookmark_auto_hide,
                 Ctl::AskDownload => f.ask_download = !f.ask_download,
                 Ctl::AdblockEnabled => f.adblock_enabled = !f.adblock_enabled,
-                Ctl::TabSleep => f.tab_sleep = !f.tab_sleep,
                 Ctl::PersistCookies => f.persist_cookies = !f.persist_cookies,
                 Ctl::PersistLocalstorage => f.persist_localstorage = !f.persist_localstorage,
                 Ctl::HistoryEnabled => f.history_enabled = !f.history_enabled,
@@ -699,6 +698,7 @@ impl SettingsPanel {
                 Ctl::Engine => f.engine = index.min(1),
                 Ctl::Cache => f.cache = index.min(1),
                 Ctl::Ua => f.ua = index.min(Preset::Custom(0).index()),
+                Ctl::TabSleep => f.tab_sleep_minutes = lite_core::tab_sleep::minutes_at(index),
                 _ => {}
             }
         }
@@ -718,6 +718,7 @@ impl SettingsPanel {
         let titles: Vec<String> = match ctl {
             Ctl::Engine => ["必应", "百度"].map(str::to_string).into(),
             Ctl::Cache => ["内存（重启清空）", "磁盘（保留登录态）"].map(str::to_string).into(),
+            Ctl::TabSleep => lite_core::tab_sleep::titles(),
             _ => ua_titles(),
         };
         // 编号从 1 起：0 是「用户没选」
@@ -1152,8 +1153,9 @@ impl SettingsPanel {
         draw_note(&p, lay.note_ad, "规则更新后对新打开的标签生效");
 
         // 隐私与性能
-        draw_check_row(&p, r(Ctl::TabSleep), "后台标签休眠（切回时重新加载）", form.tab_sleep, true);
-        draw_note(&p, lay.note_sleep, "长时间没看或内存紧张时释放页面内存；播放音视频的标签不会休眠");
+        row_label(&p, lay.cards[4].0, r(Ctl::TabSleep), "后台标签休眠");
+        draw_popup(&p, r(Ctl::TabSleep), lite_core::tab_sleep::label(form.tab_sleep_minutes), hover == Some(Ctl::TabSleep));
+        draw_note(&p, lay.note_sleep, "超过设定时长没看或内存紧张时释放页面内存，切回时重新加载；播放音视频的标签不会休眠");
         draw_check_row(&p, r(Ctl::PersistCookies), "内存模式加密保存 Cookie（重启后保持登录）", form.persist_cookies, true);
         draw_check_row(&p, r(Ctl::PersistLocalstorage), "内存模式加密保存 localStorage（重启后保留）", form.persist_localstorage, true);
         draw_check_row(&p, r(Ctl::HistoryEnabled), "记录浏览历史（地址与标题加密存储，可随时清空）", form.history_enabled, true);
@@ -1257,11 +1259,10 @@ impl SettingsPanel {
             | Ctl::BookmarkAutoHide
             | Ctl::AskDownload
             | Ctl::AdblockEnabled
-            | Ctl::TabSleep
             | Ctl::PersistCookies
             | Ctl::PersistLocalstorage
             | Ctl::HistoryEnabled => self.toggle(ctl),
-            Ctl::Engine | Ctl::Cache | Ctl::Ua => self.popup(ctl, lay.rect(ctl).unwrap_or_default()),
+            Ctl::Engine | Ctl::Cache | Ctl::Ua | Ctl::TabSleep => self.popup(ctl, lay.rect(ctl).unwrap_or_default()),
             Ctl::Slider => {
                 self.dragging.set(true);
                 self.capture();
@@ -1875,7 +1876,7 @@ mod tests {
             assert!((r.0 - card.0 - CARD_PAD).abs() < 0.5 && (card.0 + card.2 - CARD_PAD - r.0 - r.2).abs() < 0.5);
             assert_eq!(r.3, 24.0);
         }
-        assert_eq!(lay.content_h, 1242.0);
+        assert_eq!(lay.content_h, 1252.0);
         // 拉宽到 700：卡片 660，站点列表 632
         let wide = p.compute(700.0, h);
         assert!(wide.cards.iter().all(|c| (c.2 - 660.0).abs() < 0.5));
@@ -1932,6 +1933,24 @@ mod tests {
         p.toggle(Ctl::BookmarkBar);
         p.toggle(Ctl::BookmarkAutoHide);
         assert!(p.form.borrow().bookmark_auto_hide);
+    }
+
+    /// 后台标签休眠是隐私卡里的一个下拉：和别的控件列对齐，选项从 5 分钟到 24 小时再到永不休眠
+    #[test]
+    fn the_sleep_time_popup_sits_in_the_control_column() {
+        let p = SettingsPanel::new();
+        let lay = p.compute(440.0, 700.0);
+        let r = lay.rect(Ctl::TabSleep).unwrap();
+        assert!((r.0 - lay.cards[4].0 - CARD_CTRL_X).abs() < 0.5, "{r:?}");
+        assert!((lay.cards[4].0 + lay.cards[4].2 - CARD_PAD - (r.0 + r.2)).abs() < 0.5, "{r:?}");
+        // 说明在它下面，不压着下面的复选框
+        assert!(lay.note_sleep.1 >= r.1 + r.3);
+        assert!(lay.rect(Ctl::PersistCookies).unwrap().1 >= lay.note_sleep.1 + lay.note_sleep.3);
+        // 选「永不休眠」写进草稿；再选回第一档 5 分钟
+        p.select(Ctl::TabSleep, lite_core::tab_sleep::choice_index(lite_core::tab_sleep::NEVER));
+        assert_eq!(p.form.borrow().tab_sleep_minutes, lite_core::tab_sleep::NEVER);
+        p.select(Ctl::TabSleep, 0);
+        assert_eq!(p.form.borrow().tab_sleep_minutes, lite_core::tab_sleep::MIN_MINUTES);
     }
 
     #[test]

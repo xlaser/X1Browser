@@ -160,6 +160,9 @@ pub struct Shell {
     pub drawer_pinned: Cell<bool>,
     /// 右下角的状态提示和它该消失的时刻
     pub status: RefCell<Option<(String, Instant)>>,
+    /// 上一次后台标签休眠检查的时刻：每个窗口各记各的（不只比一次），
+    /// 不然多窗口时一个窗口刚查过，别的窗口这一轮就被降频挡掉了
+    pub last_sleep_check: Cell<Option<Instant>>,
 }
 
 thread_local! {
@@ -245,6 +248,7 @@ pub fn create(hwnd: HWND, address: HWND) {
         drawer: Cell::new(None),
         drawer_pinned: Cell::new(false),
         status: RefCell::new(None),
+        last_sleep_check: Cell::new(None),
     });
     SHELLS.with_borrow_mut(|shells| shells.insert(hwnd.0 as isize, sh.clone()));
     activate_window(hwnd);
@@ -1388,54 +1392,50 @@ impl Shell {
         self.maybe_suspend_inactive();
     }
 
-    /// 后台标签休眠检查（由 0.3 秒轮询调用）：
-    /// 非当前、超过 30 分钟没看、且不在播放音视频的标签，关掉它的页面、释放内存；切回时重新加载。
-    /// 内存紧张时不等 30 分钟：系统内存有压力（10 秒），或者页面进程的占用超过预算（60 秒），
-    /// 先休眠最久没看的那个
+    /// 后台标签休眠检查（由 0.3 秒轮询调用）：规则和 macOS 版共用（见 `lite_core::tab_sleep::plan`）。
+    /// 非当前、超过设定时间（设置里 5 分钟～24 小时，或永不休眠）没看、且不在播放音视频的标签，
+    /// 关掉它的页面释放内存；切回时重新加载。内存紧张时不等到时间：系统内存有压力（10 秒），
+    /// 或者页面进程的占用超过预算（60 秒），先休眠最久没看的那个
     fn maybe_suspend_inactive(&self) {
-        if !self.prefs.borrow().tab_sleep_enabled {
+        let minutes = self.prefs.borrow().tab_sleep_minutes;
+        if minutes <= 0 {
             return;
         }
-        // 降频到 5 秒：休眠的粒度是 10 秒 / 60 秒 / 30 分钟，没必要每 0.3 秒去问一遍进程内存
-        thread_local! {
-            static LAST_CHECK: Cell<Option<Instant>> = const { Cell::new(None) };
-        }
+        // 降频到 5 秒：休眠的粒度是 10 秒 / 60 秒 / 几分钟，没必要每 0.3 秒去问一遍进程内存。
+        // 时刻记在这个窗口的壳上：多窗口时各查各的，谁先查过都不会把别人的这一轮挡掉
         let now = Instant::now();
-        if let Some(last) = LAST_CHECK.with(Cell::get) {
-            if now.duration_since(last) < Duration::from_secs(5) {
+        if let Some(last) = self.last_sleep_check.get() {
+            if now.duration_since(last) < lite_core::tab_sleep::CHECK_INTERVAL {
                 return;
             }
         }
-        LAST_CHECK.with(|last| last.set(Some(now)));
+        self.last_sleep_check.set(Some(now));
         let current = self.current.get();
         let pressure = crate::stats::memory_pressure_level();
         // 页面进程的占用超过物理内存的四分之一就算超预算（下限 512 MB，上限 8 GB）
         let budget = (crate::win::total_memory_mb() * 1_048_576 / 4).clamp(512 * 1024 * 1024, 8 * 1024 * 1024 * 1024);
         let over_budget = crate::stats::page_memory_total() > budget;
-        let mut best: Option<(Rc<Tab>, Duration)> = None;
-        for (i, tab) in self.tabs.borrow().iter().enumerate() {
-            if i == current || tab.suspended.get() || tab.loading.get() {
-                continue;
-            }
-            let idle = now.saturating_duration_since(tab.last_active.get());
-            let due = idle >= Duration::from_secs(30 * 60)
-                || (over_budget && idle >= Duration::from_secs(60))
-                || (pressure >= 2 && idle >= Duration::from_secs(10));
-            if !due {
-                continue;
-            }
-            let playing = tab.webview.borrow().as_ref().is_some_and(WebView::is_playing_audio);
-            if playing {
-                // 正在播放：顺延，等播放结束再考虑
-                tab.last_active.set(now);
-                continue;
-            }
-            // 一轮只休眠一个：优先最久没看的，下一轮接着判断
-            if best.as_ref().is_none_or(|(_, idle_of_best)| idle > *idle_of_best) {
-                best = Some((tab.clone(), idle));
-            }
+        let tabs = self.tabs.borrow();
+        let status: Vec<lite_core::tab_sleep::TabStatus> = tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| lite_core::tab_sleep::TabStatus {
+                current: i == current,
+                suspended: tab.suspended.get(),
+                loading: tab.loading.get(),
+                idle: now.saturating_duration_since(tab.last_active.get()),
+            })
+            .collect();
+        let plan = lite_core::tab_sleep::plan(minutes, pressure, over_budget, &status, |i| {
+            tabs[i].webview.borrow().as_ref().is_some_and(WebView::is_playing_audio)
+        });
+        for i in plan.defer {
+            // 正在播放：顺延，等播放结束再考虑
+            tabs[i].last_active.set(now);
         }
-        if let Some((tab, _)) = best {
+        if let Some(i) = plan.suspend {
+            let tab = tabs[i].clone();
+            drop(tabs);
             self.suspend_tab(&tab);
         }
     }
@@ -2336,6 +2336,17 @@ pub mod testing {
     pub fn playing_audio(index: usize) -> bool {
         let tab = with_shell(|sh| sh.tabs.borrow().get(index).cloned()).flatten();
         tab.and_then(|tab| tab.webview.borrow().as_ref().map(WebView::is_playing_audio)).unwrap_or(false)
+    }
+
+    /// 把所有标签的页面引擎静音 / 取消静音（自检里试「正在出声的标签不休眠」时不发出声音）
+    pub fn mute_all(muted: bool) {
+        for sh in all_shells() {
+            for tab in sh.tabs.borrow().iter() {
+                if let Some(wv) = tab.webview.borrow().as_ref() {
+                    wv.set_muted(muted);
+                }
+            }
+        }
     }
 
     /// 在当前标签的页面里 (x, y) 处点一下左键（CSS 像素）：走调试协议，页面认这是用户点的

@@ -129,7 +129,7 @@ fn card_of(ctl: Ctl) -> usize {
 }
 
 /// 控件列里的那几个（下拉和输入框）
-const COLUMN: [Ctl; 4] = [Ctl::Engine, Ctl::Homepage, Ctl::Cache, Ctl::Ua];
+const COLUMN: [Ctl; 5] = [Ctl::Engine, Ctl::Homepage, Ctl::Cache, Ctl::Ua, Ctl::TabSleep];
 
 fn main() {
     support::init();

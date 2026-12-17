@@ -6,7 +6,8 @@
 //! 1. 后台标签应被休眠（webview 释放、suspended=true），标题/地址保留；
 //! 2. 当前标签即使很老也不休眠；
 //! 3. 切回休眠标签应自动恢复（重建 webview）并重载原地址；
-//! 4. 关掉「后台标签休眠」开关后，同样老的后台标签不再休眠。
+//! 4. 设为「永不休眠」后，同样老的后台标签不再休眠；
+//! 5. 设为 5 分钟：4 分钟没看不动，6 分钟才休眠（休眠时长可配置）。
 
 #![allow(dead_code)]
 
@@ -87,7 +88,7 @@ fn main() {
         let mtm = MainThreadMarker::new().unwrap();
         objc2_app_kit::NSApp(mtm).setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
-        // 临时 HOME，默认配置（tab_sleep_enabled 默认开）
+        // 临时 HOME，默认配置（休眠时长默认 30 分钟）
         let root = std::env::temp_dir().join(format!("lite-tab-sleep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("Library/Application Support/X1Browser")).unwrap();
@@ -136,15 +137,37 @@ fn main() {
             "恢复后可继续加载",
         );
 
-        // 4) 关掉开关后不再休眠
-        sh.prefs.borrow_mut().tab_sleep_enabled = false;
+        // 4) 设为「永不休眠」后不再休眠（要真的跑过几轮检查，不能只拨开关）
+        sh.prefs.borrow_mut().tab_sleep_minutes = lite_core::tab_sleep::NEVER;
         sh.switch_tab(1);
         let new_old = Instant::now()
-            .checked_sub(Duration::from_secs(31 * 60))
+            .checked_sub(Duration::from_secs(48 * 60 * 60))
             .unwrap();
         tab0.last_active.set(new_old);
-        pump(0.6);
-        all_ok &= expect(!tab0.suspended.get(), "关闭开关后老标签不再休眠");
+        let slept = wait_until(&sh, 6.0, || tab0.suspended.get());
+        all_ok &= expect(!slept && !tab0.suspended.get(), "永不休眠：48 小时没看的后台标签也不休眠");
+
+        // 5) 设为 5 分钟：4 分钟没看不动，6 分钟才休眠
+        sh.prefs.borrow_mut().tab_sleep_minutes = 5;
+        tab0.last_active.set(
+            Instant::now()
+                .checked_sub(Duration::from_secs(4 * 60))
+                .unwrap(),
+        );
+        // 系统内存压力大时会提前休眠（压力 ≥ 2 满 10 秒），这时「4 分钟还不休眠」不成立，跳过这一条
+        if stats::memory_pressure_level() < 2 {
+            let slept = wait_until(&sh, 6.0, || tab0.suspended.get());
+            all_ok &= expect(!slept && !tab0.suspended.get(), "5 分钟档：4 分钟没看还不休眠");
+        } else {
+            println!("（系统内存压力大，跳过 5 分钟档的「还不休眠」检查）");
+        }
+        tab0.last_active.set(
+            Instant::now()
+                .checked_sub(Duration::from_secs(6 * 60))
+                .unwrap(),
+        );
+        let slept = wait_until(&sh, 7.0, || tab0.suspended.get());
+        all_ok &= expect(slept, "5 分钟档：6 分钟没看就休眠");
 
         println!();
         if all_ok {

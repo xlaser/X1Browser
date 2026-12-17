@@ -9,7 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// 标签的纯状态（不含平台视图）。字段语义与 mac 壳 Tab 一致。
 pub struct TabState {
@@ -355,40 +355,37 @@ impl Engine {
         new_tab_links && !current_is_new_page
     }
 
-    /// 休眠挑选：每轮只挑一个最久没看的后台标签。
-    /// 阈值：30 分钟；超内存预算且 ≥60s；内存压力 ≥2 且 ≥10s。播放中顺延。
+    /// 休眠挑选：和两个壳的休眠检查同一份规则（见 [`crate::tab_sleep::plan`]）。
+    /// `minutes` 是休眠时长（0 = 永不休眠）。一轮只挑一个最久没看的后台标签；到点但正在
+    /// 播放音视频的顺延（把活跃时间改到现在）。
     pub fn suspend_pick(
         &self,
         win: &WindowSession,
         now: Instant,
+        minutes: i32,
         probe: &dyn MemoryProbe,
     ) -> Option<usize> {
         let budget = (probe.total_ram() / 4).clamp(512 * 1024 * 1024, 8 * 1024 * 1024 * 1024);
         let over_budget = probe.page_total() > budget;
-        let pressure = probe.pressure();
         let tabs = win.tabs.borrow();
         let cur = win.current.get();
-        let mut best: Option<(usize, Duration)> = None;
-        for (i, t) in tabs.iter().enumerate() {
-            if i == cur || t.suspended.get() || t.loading.get() {
-                continue;
-            }
-            let idle = now.saturating_duration_since(t.last_active.get());
-            let due = idle >= Duration::from_secs(30 * 60)
-                || (over_budget && idle >= Duration::from_secs(60))
-                || (pressure >= 2 && idle >= Duration::from_secs(10));
-            if !due {
-                continue;
-            }
-            if probe.playing(t.id) {
-                t.last_active.set(now); // 播放中顺延
-                continue;
-            }
-            if best.map(|(_, d)| idle > d).unwrap_or(true) {
-                best = Some((i, idle));
-            }
+        let status: Vec<crate::tab_sleep::TabStatus> = tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| crate::tab_sleep::TabStatus {
+                current: i == cur,
+                suspended: t.suspended.get(),
+                loading: t.loading.get(),
+                idle: now.saturating_duration_since(t.last_active.get()),
+            })
+            .collect();
+        let plan = crate::tab_sleep::plan(minutes, probe.pressure(), over_budget, &status, |i| {
+            probe.playing(tabs[i].id)
+        });
+        for i in plan.defer {
+            tabs[i].last_active.set(now); // 播放中顺延
         }
-        best.map(|(i, _)| i)
+        plan.suspend
     }
 }
 
@@ -401,6 +398,7 @@ impl Default for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     struct FakeProbe {
         pressure: i32,
@@ -617,30 +615,45 @@ mod tests {
         let old = now - Duration::from_secs(31 * 60);
         w.tab(1).unwrap().last_active.set(old);
         w.tab(2).unwrap().last_active.set(now - Duration::from_secs(60));
+        let minutes = crate::tab_sleep::DEFAULT_MINUTES;
         // 无压力：只有 30 分钟那条到期
-        assert_eq!(e.suspend_pick(&w, now, &probe()), Some(1));
+        assert_eq!(e.suspend_pick(&w, now, minutes, &probe()), Some(1));
         // 播放中顺延：1 被跳过，2 仍不到期 → None
         let p = FakeProbe {
             playing_ids: vec![w.tab(1).unwrap().id],
             ..probe()
         };
-        assert_eq!(e.suspend_pick(&w, now, &p), None);
+        assert_eq!(e.suspend_pick(&w, now, minutes, &p), None);
         // 内存压力 ≥2：≥10s 即到期，挑最久的 1（上一步顺延刷新过 1 的时间，先还原）
         w.tab(1).unwrap().last_active.set(old);
         let p = FakeProbe {
             pressure: 2,
             ..probe()
         };
-        assert_eq!(e.suspend_pick(&w, now, &p), Some(1));
+        assert_eq!(e.suspend_pick(&w, now, minutes, &p), Some(1));
         // 超预算：≥60s 到期 → 2
         let p = FakeProbe {
             total: 16 * 1024 * 1024 * 1024,
             ..probe()
         };
         w.tab(1).unwrap().last_active.set(now); // 1 刚活跃
-        assert_eq!(e.suspend_pick(&w, now, &p), Some(2));
+        assert_eq!(e.suspend_pick(&w, now, minutes, &p), Some(2));
         // 当前标签与 loading 不参与
         w.tab(2).unwrap().loading.set(true);
-        assert_eq!(e.suspend_pick(&w, now, &p), None);
+        assert_eq!(e.suspend_pick(&w, now, minutes, &p), None);
+    }
+
+    #[test]
+    fn suspend_pick_honours_the_configured_minutes_and_never() {
+        let (e, w) = engine_with(2);
+        e.switch_tab(&w, 0);
+        let now = Instant::now();
+        w.tab(1).unwrap().last_active.set(now - Duration::from_secs(6 * 60));
+        assert_eq!(e.suspend_pick(&w, now, 5, &probe()), Some(1), "5 分钟档：6 分钟没看就休眠");
+        w.tab(1).unwrap().last_active.set(now - Duration::from_secs(4 * 60));
+        assert_eq!(e.suspend_pick(&w, now, 5, &probe()), None, "5 分钟档：4 分钟还没到");
+        w.tab(1).unwrap().last_active.set(now - Duration::from_secs(25 * 3600));
+        assert_eq!(e.suspend_pick(&w, now, 1440, &probe()), Some(1), "24 小时档：25 小时没看才睡");
+        assert_eq!(e.suspend_pick(&w, now, 0, &probe()), None, "永不休眠：再久也不睡");
     }
 }

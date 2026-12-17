@@ -22,6 +22,7 @@ pub mod session;
 pub mod site_list;
 pub mod sqlite;
 pub mod tab_layout;
+pub mod tab_sleep;
 pub mod ua;
 pub mod whitelist;
 pub mod url;

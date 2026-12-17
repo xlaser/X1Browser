@@ -764,6 +764,17 @@ impl WebView {
                 .unwrap_or(false)
         }
     }
+
+    /// 把页面引擎静音（不影响「正在播放音频」的判断）。
+    /// 自检里试「正在出声的标签不休眠」时用它，免得测试真的发出声音
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    pub fn set_muted(&self, muted: bool) {
+        if let Ok(c) = self.core.cast::<ICoreWebView2_8>() {
+            unsafe {
+                let _ = c.SetIsMuted(muted);
+            }
+        }
+    }
 }
 
 /// 把 WebView 排进关闭队列（在它自己的事件回调里不能直接关）

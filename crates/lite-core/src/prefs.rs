@@ -40,8 +40,10 @@ pub struct Prefs {
     pub ua_custom_major: u32,
     /// 启用广告过滤
     pub adblock_enabled: bool,
-    /// 后台标签休眠（30 分钟没看的标签释放页面进程）
-    pub tab_sleep_enabled: bool,
+    /// 后台标签休眠的时长（分钟）：[`crate::tab_sleep::NEVER`]（0）= 永不休眠，其余是
+    /// [`crate::tab_sleep::CHOICES`] 里的档位（5 分钟～24 小时）。默认 30 分钟。
+    /// 旧版的 `tab_sleep_enabled=false` 读进来算「永不休眠」，存盘时两个键都写
+    pub tab_sleep_minutes: i32,
     /// 广告过滤规则订阅地址（空格分隔）
     pub adblock_subscriptions: String,
     /// 显示横向收藏栏（隐藏不删数据）
@@ -92,7 +94,7 @@ impl Default for Prefs {
             ua_preset: "chrome".into(),
             ua_custom_major: 0,
             adblock_enabled: true,
-            tab_sleep_enabled: true,
+            tab_sleep_minutes: crate::tab_sleep::DEFAULT_MINUTES,
             adblock_subscriptions: crate::adblock::DEFAULT_SUBSCRIPTIONS.to_string(),
             bookmark_bar_visible: true,
             persist_cookies: true,
@@ -145,6 +147,10 @@ impl Prefs {
             Some(body) => (crate::crypto::decrypt_ini(body).unwrap_or_default(), false),
             None => (raw, true),
         };
+        // 休眠时长：新键 tab_sleep_minutes 优先；只有旧键 tab_sleep_enabled 时按旧开关换算
+        // （关掉 = 永不休眠，开着 = 默认时长）。两个键写在文件里哪一行先不管，读完再定
+        let mut sleep_minutes: Option<i32> = None;
+        let mut sleep_enabled: Option<bool> = None;
         for line in plain.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 match k.trim() {
@@ -194,7 +200,14 @@ impl Prefs {
                         p.adblock_enabled = v.trim() != "false"
                     }
                     "tab_sleep_enabled" => {
-                        p.tab_sleep_enabled = v.trim() != "false"
+                        sleep_enabled = Some(v.trim() != "false")
+                    }
+                    "tab_sleep_minutes" => {
+                        if let Ok(n) = v.trim().parse::<i32>() {
+                            if crate::tab_sleep::is_choice(n) {
+                                sleep_minutes = Some(n);
+                            }
+                        }
                     }
                     "adblock_subscriptions" => {
                         let s = v.trim();
@@ -281,6 +294,11 @@ impl Prefs {
         if p.tab_min_width >= p.tab_max_width {
             p.tab_min_width = (p.tab_max_width * 7 / 10).max(60);
         }
+        p.tab_sleep_minutes = match (sleep_minutes, sleep_enabled) {
+            (Some(minutes), _) => minutes,
+            (None, Some(false)) => crate::tab_sleep::NEVER,
+            (None, _) => crate::tab_sleep::DEFAULT_MINUTES,
+        };
         // 旧明文文件含 homepage URL 明文，读完就换成加密的。要按读进来的值存：
         // 早先在读之前就存，写回盘的是默认值，用户自己的设置被盖掉
         if legacy_plain {
@@ -291,16 +309,16 @@ impl Prefs {
 
     pub fn save(&self) {
         let plain = format!(
-            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\npersist_cookies={}\npersist_localstorage={}\nhistory_enabled={}\nnew_tab_links={}\nua_system_sites={}\nclear_whitelist={}\nblacklist={}\nblacklist_keep_cookies={}\nbookmark_bar_auto_hide={}\ndrawer_downloads_w={}\ndrawer_bookmarks_w={}\ndrawer_history_w={}\ndrawer_settings_w={}\ndrawer_stats_w={}\ndrawer_scripts_w={}\nhistory_merge_sites={}\nengine_data_dir={}\n",
+            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\npersist_cookies={}\npersist_localstorage={}\nhistory_enabled={}\nnew_tab_links={}\nua_system_sites={}\nclear_whitelist={}\nblacklist={}\nblacklist_keep_cookies={}\nbookmark_bar_auto_hide={}\ndrawer_downloads_w={}\ndrawer_bookmarks_w={}\ndrawer_history_w={}\ndrawer_settings_w={}\ndrawer_stats_w={}\ndrawer_scripts_w={}\nhistory_merge_sites={}\nengine_data_dir={}\ntab_sleep_minutes={}\n",
             self.auto_switch_new_tab, self.search_engine, self.homepage,
             self.tab_min_width, self.tab_max_width, self.cache_backend, self.cache_quota_mb,
             self.ask_download_path, self.download_dir, self.ua_preset, self.ua_custom_major,
-            self.adblock_enabled, self.tab_sleep_enabled, self.adblock_subscriptions,
+            self.adblock_enabled, self.tab_sleep_minutes > crate::tab_sleep::NEVER, self.adblock_subscriptions,
             self.bookmark_bar_visible, self.persist_cookies, self.persist_localstorage, self.history_enabled,
             self.new_tab_links, self.ua_system_sites, self.clear_whitelist, self.blacklist, self.blacklist_keep_cookies, self.bookmark_bar_auto_hide,
             self.drawer_downloads_w, self.drawer_bookmarks_w, self.drawer_history_w,
             self.drawer_settings_w, self.drawer_stats_w, self.drawer_scripts_w, self.history_merge_sites,
-            self.engine_data_dir
+            self.engine_data_dir, self.tab_sleep_minutes
         );
         let enc = format!("LSET1:{}", crate::crypto::encrypt_ini(&plain));
         let _ = std::fs::write(Prefs::path(), enc);
@@ -394,6 +412,7 @@ mod tests {
         p.drawer_stats_w = 480;
         p.history_merge_sites = true;
         p.engine_data_dir = r"D:\X1Browser Data=1\页面".into();
+        p.tab_sleep_minutes = 720;
         p.save();
         let q = Prefs::load();
         assert_eq!(q.homepage, "https://example.org/");
@@ -409,6 +428,36 @@ mod tests {
         assert_eq!(q.drawer_settings_w, 440);
         assert_eq!(q.drawer_stats_w, 480);
         assert!(q.history_merge_sites);
+        assert_eq!(q.tab_sleep_minutes, 720);
+    }
+
+    /// 后台标签休眠时长：默认 30 分钟；旧版只有开关的 key 时按开关换算（关 = 永不休眠）；
+    /// 新键在就按新键；认不出的值忽略
+    #[test]
+    fn tab_sleep_minutes_defaults_and_migrates_the_old_switch() {
+        let _home = crate::paths::test_support::TempHome::new("prefs-tab-sleep");
+        let path = crate::paths::config_dir().join("settings.ini");
+        let write = |plain: &str| std::fs::write(&path, format!("LSET1:{}", crate::crypto::encrypt_ini(plain))).unwrap();
+        assert_eq!(Prefs::load().tab_sleep_minutes, 30, "没有设置文件：默认 30 分钟");
+
+        write("tab_sleep_enabled=false\n");
+        assert_eq!(Prefs::load().tab_sleep_minutes, crate::tab_sleep::NEVER, "旧版关掉开关 = 永不休眠");
+        write("tab_sleep_enabled=true\n");
+        assert_eq!(Prefs::load().tab_sleep_minutes, 30, "旧版开着开关 = 默认 30 分钟");
+        write("tab_sleep_enabled=false\ntab_sleep_minutes=15\n");
+        assert_eq!(Prefs::load().tab_sleep_minutes, 15, "新键优先于旧键");
+        write("tab_sleep_minutes=0\n");
+        assert_eq!(Prefs::load().tab_sleep_minutes, crate::tab_sleep::NEVER);
+        write("tab_sleep_minutes=7\n");
+        assert_eq!(Prefs::load().tab_sleep_minutes, 30, "不是档位：保持默认");
+
+        let mut p = Prefs::load();
+        p.tab_sleep_minutes = crate::tab_sleep::NEVER;
+        p.save();
+        assert_eq!(Prefs::load().tab_sleep_minutes, crate::tab_sleep::NEVER, "永不休眠能存下来");
+        p.tab_sleep_minutes = 1440;
+        p.save();
+        assert_eq!(Prefs::load().tab_sleep_minutes, 1440, "24 小时能存下来");
     }
 
     /// 「合并相同网站」：旧版 settings.ini 没有这一项 → 关；写了就以写着的为准

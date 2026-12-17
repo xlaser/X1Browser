@@ -7,17 +7,26 @@
 //! 1. 后台标签被休眠：页面引擎关掉、休眠标记置上，标题和地址留着；
 //! 2. 当前标签再老也不休眠；
 //! 3. 切回休眠的标签自动恢复：页面引擎重建、原地址重新加载，给一句提示；
-//! 4. 关掉「后台标签休眠」后，同样老的后台标签不再休眠；重新打开又生效；
-//! 5. 正在出声的标签不休眠。
+//! 4. 设成「永不休眠」后，同样老的后台标签不再休眠；改回 30 分钟又生效；
+//! 5. 正在出声的标签不休眠；
+//! 6. 设置里选 5 分钟：4 分钟没看还不休眠，6 分钟才休眠；
+//! 7. 设置里选 24 小时：23 小时不休眠，25 小时才休眠；
+//! 8. 设置里选「永不休眠」：48 小时也不休眠，而且能落盘；
+//! 9. 多窗口：两个窗口的后台标签都按时休眠（每个窗口各记各的检查时刻）。
 
 mod support;
 
+use shell_windows::drawer::Drawer;
+use shell_windows::settings_panel::{self, Ctl};
 use shell_windows::shell;
 use shell_windows::stats::{self, Kind};
-use shell_windows::window::testing as ui;
-use std::io::{Read, Write};use std::net::{Shutdown, TcpListener, TcpStream};
+use shell_windows::window::{self, testing as ui};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use support::check;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
 
 struct Site {
     port: u16,
@@ -115,6 +124,23 @@ fn loaded(url: &str, title: &str) -> bool {
     shell::testing::current().is_some_and(|c| c.url == url && c.title == title && !c.loading)
 }
 
+/// 某个窗口里每个标签的（是不是当前标签、已休眠、页面引擎在不在）
+fn window_tabs(hwnd: HWND) -> Vec<(bool, bool, bool)> {
+    shell::all_shells()
+        .into_iter()
+        .find(|sh| sh.hwnd == hwnd)
+        .map(|sh| {
+            let current = sh.current.get();
+            sh.tabs
+                .borrow()
+                .iter()
+                .enumerate()
+                .map(|(i, tab)| (i == current, tab.suspended.get(), tab.webview.borrow().is_some()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// 页面引擎的进程概览：各类几个、页面进程一共占多少
 fn describe(procs: &[stats::Proc]) -> String {
     let pages: Vec<&stats::Proc> = procs.iter().filter(|proc| proc.kind == Kind::Renderer).collect();
@@ -136,7 +162,10 @@ fn main() {
     shell_windows::webview::testing::autoplay(true);
     let site = serve();
     let (a, b) = (format!("http://localhost:{}/a", site.port), format!("http://127.0.0.1:{}/b", site.port));
-    check(shell::testing::prefs().tab_sleep_enabled, "默认开着「后台标签休眠」");
+    check(
+        shell::testing::prefs().tab_sleep_minutes == lite_core::tab_sleep::DEFAULT_MINUTES,
+        "默认 30 分钟「后台标签休眠」",
+    );
     check(ui::hidden_window(Some(a.clone())), "建窗口，第一个标签开在 localhost 上");
     support::wait(15_000, "页面 A 加载完", || loaded(&a, "Sleep A"));
     shell::open_url(&b, true);
@@ -153,6 +182,7 @@ fn main() {
     check(stats::memory_pressure_level() == 1, "这台机器此刻内存压力正常（下面的用例按 30 分钟那一档走）");
 
     // ---- 1. 后台老标签被休眠 ----
+    let pages_before = before.iter().filter(|proc| proc.kind == Kind::Renderer).count();
     shell::testing::age_tab(0, 31 * 60);
     let slept = support::wait(8_000, "后台老标签被休眠", || shell::testing::tab_state(0).is_some_and(|s| s.0));
     check(slept && shell::testing::tab_state(0).is_some_and(|s| !s.1 && !s.2), "休眠后页面引擎已释放，标签不再转圈");
@@ -160,6 +190,12 @@ fn main() {
         shell::testing::tab_state(0).is_some_and(|s| s.3 == a && s.4 == "Sleep A"),
         "休眠后标题和地址留着（切回时按原地址重新加载）",
     );
+    // 休眠是真的把内存放掉：这个标签的页面进程退出了，页面进程比休眠前少一个
+    let freed = support::wait(5_000, "休眠后页面进程退出、页面内存降下来", || {
+        let pages: Vec<stats::Proc> = stats::processes().into_iter().filter(|proc| proc.kind == Kind::Renderer).collect();
+        pages.len() < pages_before && pages.iter().all(|proc| proc.bytes > 0)
+    });
+    check(freed, "休眠真的释放了页面进程（不是只打了个标记）");
 
     // ---- 2. 当前标签再老也不休眠 ----
     shell::testing::age_tab(1, 31 * 60);
@@ -182,16 +218,18 @@ fn main() {
     check(shell::status().is_some_and(|s| s.contains("休眠中恢复")), "给了一句「标签已从休眠中恢复」的提示");
     eprintln!("  恢复之后：{}", describe(&stats::processes()));
 
-    // ---- 4. 开关 ----
-    shell::testing::set_pref(|p| p.tab_sleep_enabled = false);
+    // ---- 4. 永不休眠 ----
+    shell::testing::set_pref(|p| p.tab_sleep_minutes = lite_core::tab_sleep::NEVER);
     shell::testing::switch_tab(1);
     shell::testing::age_tab(0, 31 * 60);
     support::run_for(6_000);
-    check(shell::testing::tab_state(0).is_some_and(|s| !s.0), "关掉开关后，老的后台标签不再休眠");
-    shell::testing::set_pref(|p| p.tab_sleep_enabled = true);
-    support::wait(8_000, "重新打开开关后又休眠了", || shell::testing::tab_state(0).is_some_and(|s| s.0));
+    check(shell::testing::tab_state(0).is_some_and(|s| !s.0), "设成「永不休眠」后，老的后台标签不再休眠");
+    shell::testing::set_pref(|p| p.tab_sleep_minutes = lite_core::tab_sleep::DEFAULT_MINUTES);
+    support::wait(8_000, "改回 30 分钟后又休眠了", || shell::testing::tab_state(0).is_some_and(|s| s.0));
 
     // ---- 5. 正在出声的标签不休眠 ----
+    // 自检不能真的发出声音：把页面引擎静音。静音不改「正在播放音频」的判断
+    shell::testing::mute_all(true);
     shell::testing::switch_tab(0);
     support::wait(15_000, "标签 0 醒过来", || loaded(&a, "Sleep A"));
     let sound = format!("http://127.0.0.1:{}/sound", site.port);
@@ -207,5 +245,104 @@ fn main() {
         &format!("正在出声的后台标签不休眠，页面引擎还在（页面引擎{}报出声）", if audible { "能" } else { "不能" }),
     );
     eprintln!("  最后：{}", describe(&stats::processes()));
+
+    // ---- 6. 休眠时长可设：设置抽屉里选 5 分钟，4 分钟不休眠、过了 5 分钟就休眠 ----
+    // 先让两个标签都回到普通页面（标签 1 原来在出声）
+    shell::testing::switch_tab(1);
+    shell::open_url(&b, false);
+    support::wait(15_000, "标签 1 回到普通页面", || loaded(&b, "Sleep B"));
+    shell::testing::switch_tab(0);
+    shell::toggle_drawer(Drawer::Settings);
+    settings_panel::testing::select(Ctl::TabSleep, 0);
+    check(settings_panel::testing::form().tab_sleep_minutes == lite_core::tab_sleep::MIN_MINUTES, "设置抽屉里选「5 分钟」");
+    settings_panel::testing::save();
+    check(
+        shell::testing::prefs().tab_sleep_minutes == lite_core::tab_sleep::MIN_MINUTES
+            && lite_core::prefs::Prefs::load().tab_sleep_minutes == lite_core::tab_sleep::MIN_MINUTES,
+        "保存后 5 分钟写进了设置并落盘",
+    );
+    shell::testing::age_tab(1, 4 * 60);
+    support::run_for(6_000);
+    check(
+        shell::testing::tab_state(1).is_some_and(|s| !s.0 && s.1),
+        "5 分钟档：4 分钟没看的后台标签还不休眠",
+    );
+    shell::testing::age_tab(1, 6 * 60);
+    let slept = support::wait(8_000, "5 分钟档：6 分钟没看的后台标签被休眠", || shell::testing::tab_state(1).is_some_and(|s| s.0));
+    check(slept, "5 分钟档生效：过了设定时间就休眠");
+
+    // ---- 7. 设成 24 小时：23 小时不休眠，25 小时才休眠 ----
+    shell::testing::switch_tab(1);
+    support::wait(15_000, "标签 1 从休眠中恢复", || loaded(&b, "Sleep B"));
+    shell::toggle_drawer(Drawer::Settings);
+    settings_panel::testing::select(Ctl::TabSleep, lite_core::tab_sleep::choice_index(lite_core::tab_sleep::MAX_MINUTES));
+    settings_panel::testing::save();
+    check(shell::testing::prefs().tab_sleep_minutes == 1440, "设置抽屉里选「24 小时」");
+    shell::testing::age_tab(0, 23 * 3600);
+    support::run_for(6_000);
+    check(
+        shell::testing::tab_state(0).is_some_and(|s| !s.0 && s.1),
+        "24 小时档：23 小时没看的后台标签还不休眠",
+    );
+    shell::testing::age_tab(0, 25 * 3600);
+    let slept = support::wait(8_000, "24 小时档：25 小时没看的后台标签被休眠", || shell::testing::tab_state(0).is_some_and(|s| s.0));
+    check(slept, "24 小时档生效：过了设定时间才休眠");
+
+    // ---- 8. 设置抽屉里选「永不休眠」：再老也不休眠，而且能落盘 ----
+    shell::testing::switch_tab(0);
+    support::wait(15_000, "标签 0 从休眠中恢复", || loaded(&a, "Sleep A"));
+    shell::toggle_drawer(Drawer::Settings);
+    settings_panel::testing::select(
+        Ctl::TabSleep,
+        lite_core::tab_sleep::choice_index(lite_core::tab_sleep::NEVER),
+    );
+    settings_panel::testing::save();
+    check(
+        shell::testing::prefs().tab_sleep_minutes == lite_core::tab_sleep::NEVER
+            && lite_core::prefs::Prefs::load().tab_sleep_minutes == lite_core::tab_sleep::NEVER,
+        "设置抽屉里选「永不休眠」：写进设置并落盘",
+    );
+    shell::testing::age_tab(1, 48 * 3600);
+    support::run_for(6_000);
+    check(
+        shell::testing::tab_state(1).is_some_and(|s| !s.0 && s.1),
+        "永不休眠：后台标签 48 小时没看也不休眠",
+    );
+
+    // ---- 9. 多窗口：每个窗口的休眠检查各查各的，不会互相挡掉 ----
+    // 休眠检查每 5 秒才做一次；这个「上次检查的时刻」要是几个窗口共用一份，后到的窗口永远差一点、
+    // 永远轮不到（另一个窗口的定时器总先到）。这里两个窗口各有一个老的后台标签，都得休眠
+    shell::testing::set_pref(|p| p.tab_sleep_minutes = lite_core::tab_sleep::DEFAULT_MINUTES);
+    let first = ui::main_window();
+    window::set_context(first);
+    shell::testing::age_tab(1, 31 * 60);
+    check(ui::hidden_window(Some(b.clone())), "再开一个窗口，打开 B");
+    support::wait(20_000, "第二个窗口建好", || shell::testing::window_count() == 2);
+    let second = shell::all_shells().into_iter().find(|sh| sh.hwnd != first).map(|sh| sh.hwnd).expect("第二个窗口");
+    support::wait(20_000, "第二个窗口的 B 加载完", || window_tabs(second).first().is_some_and(|t| t.2));
+    window::set_context(second);
+    shell::open_url(&a, true);
+    support::wait(20_000, "第二个窗口的 A 加载完", || {
+        let tabs = window_tabs(second);
+        tabs.len() == 2 && tabs[1].2
+    });
+    // 第二个窗口：标签 0（B）在后台；第一个窗口：标签 1 在后台
+    shell::testing::age_tab(0, 31 * 60);
+    let both = support::wait(12_000, "两个窗口的后台标签各自休眠", || {
+        window_tabs(first).get(1).is_some_and(|t| t.1) && window_tabs(second).first().is_some_and(|t| t.1)
+    });
+    check(
+        both,
+        format!(
+            "多窗口：两个窗口的后台标签都休眠了（第一个窗口 {:?}，第二个窗口 {:?}）",
+            window_tabs(first),
+            window_tabs(second)
+        ),
+    );
+    // 收尾：关掉第二个窗口
+    window::set_context(second);
+    check(window::post_message(WM_CLOSE, 0, 0), "关掉第二个窗口");
+    support::wait(10_000, "第二个窗口关掉", || shell::testing::window_count() == 1);
+    window::set_context(first);
     support::finish();
 }

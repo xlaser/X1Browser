@@ -124,7 +124,7 @@ impl Platform for Native {
                         Some(data.to_vec())
                     }
                 };
-                deliver(ticket, outcome_url.clone(), bytes);
+                deliver(ticket.clone(), outcome_url.clone(), bytes);
             },
         );
         let task =
@@ -207,7 +207,7 @@ fn apply(events: Events<Retained<NSImage>>) {
                     TabEvent::Icon { tab, icon, url } => {
                         let Some(target) = sh.tabs.borrow().iter().find(|t| t.id == tab.id).cloned() else {
                             continue;
-                        }
+                        };
                         // 标签已经换过页面：这张是给上一页取的
                         if target.favicon_generation.get() != tab.generation {
                             continue;

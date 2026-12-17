@@ -172,6 +172,9 @@ pub struct Shell {
     pub data_store: Retained<WKWebsiteDataStore>,
     /// 状态轮询定时器（读 title/url/进度/前进后退）
     pub poll_timer: RefCell<Option<Retained<objc2_foundation::NSTimer>>>,
+    /// 上一次后台标签休眠检查的时刻：每个窗口各记各的，不然多窗口时一个窗口刚查过，
+    /// 别的窗口这一轮就被降频挡掉了
+    pub last_sleep_check: Cell<Option<Instant>>,
 }
 
 thread_local! {
@@ -1178,6 +1181,7 @@ impl Shell {
             prefs,
             data_store,
             poll_timer: RefCell::new(None),
+            last_sleep_check: Cell::new(None),
         });
         register_shell(&sh);
 
@@ -2253,56 +2257,53 @@ impl Shell {
         }
     }
 
-    /// 后台标签休眠检查（由 0.3 秒轮询调用）：
-    /// 非当前、超过 30 分钟没看、且不在播放音视频的标签释放 web view。
+    /// 后台标签休眠检查（由 0.3 秒轮询调用）：规则和 Windows 版共用（见 `lite_core::tab_sleep::plan`）。
+    /// 非当前、超过设定时间（设置里 5 分钟～24 小时，或永不休眠）没看、且不在播放音视频的标签释放 web view；
+    /// 内存紧张时不等到时间：系统内存有压力（10 秒），或者页面进程的占用超过预算（60 秒），先休眠最久没看的那个
     fn maybe_suspend_inactive(&self) {
-        if !self.prefs.borrow().tab_sleep_enabled {
+        let minutes = self.prefs.borrow().tab_sleep_minutes;
+        if minutes <= 0 {
             return;
         }
-        // 降频到 5s：休眠粒度是 10s/60s/30min，没必要每 0.3s 做一次
-        // sysctl(内存压力) + 每个标签一次 proc_pid_rusage(内存占用)
-        thread_local! { static LAST_CHECK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
+        // 降频到 5s：休眠粒度是 10s/60s/几分钟，没必要每 0.3s 做一次
+        // sysctl(内存压力) + 每个标签一次 proc_pid_rusage(内存占用)。
+        // 时刻记在这个窗口的壳上：多个窗口的定时器轮流进这里，共用一个时刻的话后到的窗口总被挡掉
         let now = Instant::now();
-        if let Some(last) = LAST_CHECK.with(|c| c.get()) {
-            if now.duration_since(last) < Duration::from_secs(5) {
+        if let Some(last) = self.last_sleep_check.get() {
+            if now.duration_since(last) < lite_core::tab_sleep::CHECK_INTERVAL {
                 return;
             }
         }
-        LAST_CHECK.with(|c| c.set(Some(now)));
+        self.last_sleep_check.set(Some(now));
         let current = self.current.get();
         // 系统内存压力（1 正常 / 2 警告 / 4 严重）与网页进程总占用：
-        // 压力大或总占用超过预算时，不等 30 分钟就休眠最久没看的后台标签
+        // 压力大或总占用超过预算时，不等设定时间就休眠最久没看的后台标签
         let pressure = crate::stats::memory_pressure_level();
         let budget = (total_mem_bytes() / 4).clamp(
             512 * 1024 * 1024,
             8 * 1024 * 1024 * 1024,
         );
         let over_budget = crate::stats::page_memory_total() > budget;
-        let mut best: Option<(usize, Duration)> = None;
-        for (i, tab) in self.tabs.borrow().iter().enumerate() {
-            if i == current || tab.suspended.get() || tab.loading.get() {
-                continue;
-            }
-            let idle = now.saturating_duration_since(tab.last_active.get());
-            let due = idle >= Duration::from_secs(30 * 60)
-                || (over_budget && idle >= Duration::from_secs(60))
-                || (pressure >= 2 && idle >= Duration::from_secs(10));
-            if !due {
-                continue;
-            }
-            if let Some(w) = tab.webview() {
-                if is_playing_audio(&w) {
-                    // 正在播放：顺延，等播放结束再考虑
-                    tab.last_active.set(now);
-                    continue;
-                }
-            }
-            // 循环里一次只休眠一个；优先最久没看的，下一轮轮询继续判断
-            if best.map_or(true, |(_, b)| idle > b) {
-                best = Some((i, idle));
-            }
+        let tabs = self.tabs.borrow();
+        let status: Vec<lite_core::tab_sleep::TabStatus> = tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| lite_core::tab_sleep::TabStatus {
+                current: i == current,
+                suspended: tab.suspended.get(),
+                loading: tab.loading.get(),
+                idle: now.saturating_duration_since(tab.last_active.get()),
+            })
+            .collect();
+        let plan = lite_core::tab_sleep::plan(minutes, pressure, over_budget, &status, |i| {
+            tabs[i].webview().is_some_and(|w| is_playing_audio(&w))
+        });
+        for i in plan.defer {
+            // 正在播放：顺延，等播放结束再考虑
+            tabs[i].last_active.set(now);
         }
-        if let Some((i, _)) = best {
+        if let Some(i) = plan.suspend {
+            drop(tabs);
             self.suspend_tab(i);
         }
     }
@@ -2467,7 +2468,7 @@ impl Shell {
                 }
             }
         }
-        // 后台标签休眠（30 分钟没看、且不在播放音视频）
+        // 后台标签休眠（超过设定时长没看、且不在播放音视频）
         self.maybe_suspend_inactive();
         // Cookie 变化（登录/退出）合并写盘
         crate::cookies::poll(&self.data_store);

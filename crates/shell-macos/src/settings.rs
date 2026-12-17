@@ -35,8 +35,8 @@ struct SettingsWindow {
     ask_dl: Retained<NSButton>,
     /// 广告过滤开关
     adblock_enabled: Retained<NSButton>,
-    /// 后台标签休眠
-    tab_sleep: Retained<NSButton>,
+    /// 后台标签休眠时长（5 分钟～24 小时，或永不休眠）
+    tab_sleep: Retained<NSPopUpButton>,
     /// Cookie 持久化开关（常规域；白名单一律存、黑名单一律不存）
     persist_cookies: Retained<NSButton>,
     /// localStorage 持久化开关（同上三档）
@@ -138,7 +138,9 @@ fn refresh_values_impl() {
         sw.download_dir.setStringValue(&NSString::from_str(&prefs.download_dir));
         sw.ask_dl.setState(if prefs.ask_download_path { 1 } else { 0 });
         sw.adblock_enabled.setState(if prefs.adblock_enabled { 1 } else { 0 });
-        sw.tab_sleep.setState(if prefs.tab_sleep_enabled { 1 } else { 0 });
+        sw.tab_sleep.selectItemAtIndex(
+            lite_core::tab_sleep::choice_index(prefs.tab_sleep_minutes) as isize,
+        );
         sw.persist_cookies.setState(if prefs.persist_cookies { 1 } else { 0 });
         sw.persist_localstorage.setState(if prefs.persist_localstorage { 1 } else { 0 });
         sw.history_enabled.setState(if prefs.history_enabled { 1 } else { 0 });
@@ -526,6 +528,7 @@ fn debug_layout_impl() -> (f64, Vec<f64>, Vec<(&'static str, f64, f64)>) {
         m("ua_custom", &sw.ua_custom);
         m("ua_sites", &sw.ua_sites);
         m("adblock_subs", &sw.adblock_subs);
+        m("tab_sleep", &sw.tab_sleep);
         m("whitelist", &sw.whitelist);
         m("download_dir", &sw.download_dir); // 伸缩控件，右缘给「浏览」按钮留位
         m("slider", &sw.slider);
@@ -1024,26 +1027,25 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         let g = SettingsGroup::new(mtm);
         card_header(mtm, &g, "隐私与性能");
         y = 36.0;
-        let tab_sleep = NSButton::checkboxWithTitle_target_action(
-            &NSString::from_str("后台标签休眠（切回时重新加载）"),
-            None,
-            None,
-            mtm,
-        );
-        tab_sleep.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 20.0)));
-        tab_sleep.setTag(TAG_WIDE);
+        card_label(mtm, &g, "后台标签休眠", y);
+        let tab_sleep = NSPopUpButton::new(mtm);
+        tab_sleep.setFrame(NSRect::new(NSPoint::new(CARD_CTRL_X, y), NSSize::new(CARD_CTRL_W, 26.0)));
+        for title in lite_core::tab_sleep::titles() {
+            tab_sleep.addItemWithTitle(&NSString::from_str(&title));
+        }
+        tab_sleep.setTag(TAG_FILL);
         g.addSubview(&tab_sleep);
-        y += 22.0;
+        y += 36.0;
         let sleep_note = label_wide(
             mtm,
-            "长时间没看或内存紧张时释放页面内存；播放音视频的标签不会休眠",
-            CARD_PAD + 20.0,
+            "超过设定时长没看或内存紧张时释放页面内存，切回时重新加载；播放音视频的标签不会休眠",
+            CARD_PAD,
             y,
-            352.0,
+            372.0,
         );
         sleep_note.setTextColor(Some(&gray(0.48)));
         if let Some(c) = sleep_note.cell() { c.setWraps(true); }
-        sleep_note.setFrame(NSRect::new(NSPoint::new(CARD_PAD + 20.0, y), NSSize::new(352.0, 34.0)));
+        sleep_note.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 34.0)));
         sleep_note.setTag(TAG_WIDE);
         g.addSubview(&sleep_note);
         y += 38.0;
@@ -1250,7 +1252,9 @@ fn save_and_close_impl() {
         let dd = sw.download_dir.stringValue().to_string();
         let ask_dl = sw.ask_dl.state() == 1;
         let adblock_enabled = sw.adblock_enabled.state() == 1;
-        let tab_sleep = sw.tab_sleep.state() == 1;
+        let tab_sleep = lite_core::tab_sleep::minutes_at(
+            sw.tab_sleep.indexOfSelectedItem().max(0) as usize,
+        );
         let persist_cookies = sw.persist_cookies.state() == 1;
         let persist_localstorage = sw.persist_localstorage.state() == 1;
         let history_enabled = sw.history_enabled.state() == 1;
@@ -1289,7 +1293,7 @@ fn save_and_close_impl() {
                 }
                 p.ask_download_path = ask_dl;
                 p.adblock_enabled = adblock_enabled;
-                p.tab_sleep_enabled = tab_sleep;
+                p.tab_sleep_minutes = tab_sleep;
                 p.persist_cookies = persist_cookies;
                 p.persist_localstorage = persist_localstorage;
                 p.history_enabled = history_enabled;

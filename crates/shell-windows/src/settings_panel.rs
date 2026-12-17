@@ -118,6 +118,14 @@ pub enum Ctl {
     AdblockSubs,
     AdblockRules,
     AdblockUpdate,
+    /// 过滤类型（图片 / 脚本 / 音视频 / 其它请求 / 隐藏页面元素）
+    AdblockTypeImage,
+    AdblockTypeScript,
+    AdblockTypeMedia,
+    AdblockTypeOther,
+    AdblockTypeHide,
+    /// 广告过滤白名单（站点列表）
+    AdblockWhitelist,
     TabSleep,
     PersistCookies,
     PersistLocalstorage,
@@ -151,6 +159,9 @@ pub struct Layout {
     /// 状态行折成了几行：更新出错时那一行是「地址：原因」，一行放不下
     pub status_lines: usize,
     pub note_ad: Rect,
+    pub label_types: Rect,
+    pub label_awl: Rect,
+    pub note_awl: Rect,
     pub note_sleep: Rect,
     pub label_wl: Rect,
     pub note_wl: Rect,
@@ -182,10 +193,10 @@ const BLACKLIST_SECTION_H: f32 = 122.0;
 const DATA_SECTION_H: f32 = 54.0;
 
 /// 每张卡片基准高度的前提（站点列表都只有 1 行、状态行只有 1 行、内存模式），以及它们各自长高之后各张卡片多出来的部分
-fn card_heights(ua_rows: usize, wl_rows: usize, bl_rows: usize, status_lines: usize, disk: bool) -> ([f32; 5], [f32; 5]) {
+fn card_heights(ua_rows: usize, wl_rows: usize, bl_rows: usize, awl_rows: usize, status_lines: usize, disk: bool) -> ([f32; 5], [f32; 5]) {
     let extra = |rows: usize| site_list::height(rows) - site_list::height(1);
     let status = STATUS_LINE_H * (status_lines.max(1) - 1) as f32;
-    ([214.0, 182.0, 176.0, 188.0, 302.0], [0.0, if disk { DATA_SECTION_H } else { 0.0 }, extra(ua_rows), status, extra(wl_rows) + BLACKLIST_SECTION_H + extra(bl_rows)])
+    ([214.0, 182.0, 176.0, 356.0, 302.0], [0.0, if disk { DATA_SECTION_H } else { 0.0 }, extra(ua_rows), status + extra(awl_rows), extra(wl_rows) + BLACKLIST_SECTION_H + extra(bl_rows)])
 }
 
 /// 滑块上的位置（0 最左、1 最右）和「磁盘缓存大小」（MB）互相换算：滑块只在档位之间跳（见 [`QUOTA_STEPS`]）
@@ -228,6 +239,8 @@ pub struct Form {
     /// 浏览器标识下拉的序号（见 [`Preset::index`]）
     pub ua: usize,
     pub adblock_enabled: bool,
+    /// 广告过滤的类型开关
+    pub adblock_types: lite_core::adblock::FilterTypes,
     pub tab_sleep_minutes: i32,
     pub persist_cookies: bool,
     pub persist_localstorage: bool,
@@ -254,10 +267,11 @@ pub struct SettingsPanel {
     data_placeholder: RefCell<String>,
     /// 设置里的数据目录这次启动没用上：数据目录下面的说明换成警告
     data_dir_broken: Cell<bool>,
-    /// 「兼容站点」「清理白名单」「历史黑名单」
+    /// 「兼容站点」「清理白名单」「历史黑名单」「广告过滤白名单」
     ua_sites: SiteList,
     whitelist: SiteList,
     blacklist: SiteList,
+    adblock_whitelist: SiteList,
     /// 内容区的矩形（浮层坐标）和缩放：摆输入控件、弹菜单用
     geom: Cell<Option<(Rect, Scale)>>,
     font_scale: Cell<f32>,
@@ -303,6 +317,7 @@ impl SettingsPanel {
                 ask_download: false,
                 ua: 0,
                 adblock_enabled: false,
+                adblock_types: lite_core::adblock::FilterTypes::all(),
                 tab_sleep_minutes: lite_core::tab_sleep::DEFAULT_MINUTES,
                 persist_cookies: false,
                 persist_localstorage: false,
@@ -322,7 +337,8 @@ impl SettingsPanel {
             data_dir_broken: Cell::new(false),
             ua_sites: SiteList::new(changed.clone(), escape.clone()),
             whitelist: SiteList::new(changed.clone(), escape.clone()),
-            blacklist: SiteList::new(changed, escape),
+            blacklist: SiteList::new(changed.clone(), escape.clone()),
+            adblock_whitelist: SiteList::new(changed, escape),
             geom: Cell::new(None),
             font_scale: Cell::new(0.0),
             status_seen: RefCell::new(String::new()),
@@ -345,6 +361,7 @@ impl SettingsPanel {
             ask_download: prefs.ask_download_path,
             ua: preset.index(),
             adblock_enabled: prefs.adblock_enabled,
+            adblock_types: prefs.adblock_types,
             tab_sleep_minutes: prefs.tab_sleep_minutes,
             persist_cookies: prefs.persist_cookies,
             persist_localstorage: prefs.persist_localstorage,
@@ -371,6 +388,7 @@ impl SettingsPanel {
         self.ua_sites.set_value(whitelist::parse(&prefs.ua_system_sites));
         self.whitelist.set_value(whitelist::parse(&prefs.clear_whitelist));
         self.blacklist.set_value(whitelist::parse(&prefs.blacklist));
+        self.adblock_whitelist.set_value(whitelist::parse(&prefs.adblock_whitelist));
     }
 }
 
@@ -384,11 +402,16 @@ impl SettingsPanel {
         let data_dir = data_dir.trim();
         let subs = self.adblock_subs.get().text().split_whitespace().collect::<Vec<_>>().join(" ");
         let custom: Option<u32> = self.ua_custom.get().text().trim().parse().ok().filter(|n| *n > 0);
-        // 写进设置的边界不依赖控件当时的状态：三份列表都重新规范化、去重
+        // 写进设置的边界不依赖控件当时的状态：四份列表都重新规范化、去重
         let ua_sites = parse_input(&self.ua_sites.value().join(" ")).join(" ");
         let clear_whitelist = parse_input(&self.whitelist.value().join(" ")).join(" ");
         let blacklist = parse_input(&self.blacklist.value().join(" ")).join(" ");
-        let was_enabled = shell::with_shell(|sh| sh.prefs.borrow().adblock_enabled).unwrap_or(false);
+        let adblock_whitelist = parse_input(&self.adblock_whitelist.value().join(" ")).join(" ");
+        let (was_enabled, was_types, was_adblock_wl) = shell::with_shell(|sh| {
+            let p = sh.prefs.borrow();
+            (p.adblock_enabled, p.adblock_types, p.adblock_whitelist.clone())
+        })
+        .unwrap_or((false, lite_core::adblock::FilterTypes::all(), String::new()));
         let was_persisting = shell::with_shell(|sh| sh.prefs.borrow().persist_cookies).unwrap_or(false);
         // 数据目录没存上时的原因（存不上就原样留着，状态提示里说一声）
         let mut dir_problem = None;
@@ -417,6 +440,8 @@ impl SettingsPanel {
                 }
                 p.ask_download_path = f.ask_download;
                 p.adblock_enabled = f.adblock_enabled;
+                p.adblock_types = f.adblock_types;
+                p.adblock_whitelist = adblock_whitelist.clone();
                 p.tab_sleep_minutes = f.tab_sleep_minutes;
                 p.persist_cookies = f.persist_cookies;
                 p.persist_localstorage = f.persist_localstorage;
@@ -452,9 +477,12 @@ impl SettingsPanel {
                 }
             }
         });
-        // 广告过滤的开关翻了：各标签按新设置重新挂上（规则没变也走一遍，省得分情况）
+        // 广告过滤的开关翻了：各标签按新设置重新挂上（规则没变也走一遍，省得分情况）。
+        // 只改了类型开关或白名单：规则本身不用重编译，让各标签按新设置重新挂上就行
         if was_enabled != f.adblock_enabled {
             crate::adblock::reload();
+        } else if was_types != f.adblock_types || was_adblock_wl != adblock_whitelist {
+            crate::adblock::refresh();
         }
         // Cookie 持久化的开关翻了：关掉就删除磁盘备份；打开就立即把当前的 Cookie 落盘
         if was_persisting != f.persist_cookies {
@@ -523,7 +551,7 @@ impl SettingsPanel {
         // 磁盘模式多出数据目录那一行和它下面的说明，这一张卡片再往下的各行跟着下移
         let disk = self.form.borrow().cache == 1;
         let below_data = if disk { DATA_SECTION_H } else { 0.0 };
-        let (base, delta) = card_heights(self.ua_sites.rows(), self.whitelist.rows(), self.blacklist.rows(), status_lines, disk);
+        let (base, delta) = card_heights(self.ua_sites.rows(), self.whitelist.rows(), self.blacklist.rows(), self.adblock_whitelist.rows(), status_lines, disk);
         let gaps = [CARD_GAP, CARD_GAP, CARD_GAP, CARD_GAP, FORM_BOTTOM];
         let (ys, content_h) = stack_cards(&base, &delta, &gaps);
         let scroll = self.scroll.borrow().offset();
@@ -541,6 +569,16 @@ impl SettingsPanel {
         let ua_h = site_list::height(self.ua_sites.rows());
         let wl_h = site_list::height(self.whitelist.rows());
         let bl_h = site_list::height(self.blacklist.rows());
+        let awl_h = site_list::height(self.adblock_whitelist.rows());
+        // 广告过滤卡：状态行 / 说明下面依次是过滤类型（两列复选框）、白名单站点列表和说明
+        let types_label_y = ROW0 + 146.0 + status_extra;
+        let type_row1_y = ROW0 + 170.0 + status_extra;
+        let type_row2_y = ROW0 + 196.0 + status_extra;
+        let type_row3_y = ROW0 + 222.0 + status_extra;
+        let awl_label_y = ROW0 + 252.0 + status_extra;
+        let awl_y = ROW0 + 278.0 + status_extra;
+        let note_awl_y = awl_y + awl_h + 8.0;
+        let type_col_w = (inner / 2.0).max(60.0);
         // 黑名单接在白名单说明下面：白名单长高时，这一块整体往下挪
         let bl_label_y = ROW0 + 258.0 + (wl_h - site_list::height(1));
         let bl_sites_y = bl_label_y + 26.0;
@@ -563,6 +601,12 @@ impl SettingsPanel {
             (Ctl::AdblockSubs, at(3, (SUBS_CTRL_X, ROW0 + 31.0, (card_w - SUBS_CTRL_X - CARD_PAD).max(40.0), 24.0))),
             (Ctl::AdblockRules, at(3, (CARD_PAD, ROW0 + 64.0, 150.0, 28.0))),
             (Ctl::AdblockUpdate, at(3, (CARD_PAD + 158.0, ROW0 + 64.0, 90.0, 28.0))),
+            (Ctl::AdblockTypeImage, at(3, (CARD_PAD, type_row1_y, type_col_w, 20.0))),
+            (Ctl::AdblockTypeScript, at(3, (CARD_PAD + type_col_w, type_row1_y, type_col_w, 20.0))),
+            (Ctl::AdblockTypeMedia, at(3, (CARD_PAD, type_row2_y, type_col_w, 20.0))),
+            (Ctl::AdblockTypeOther, at(3, (CARD_PAD + type_col_w, type_row2_y, type_col_w, 20.0))),
+            (Ctl::AdblockTypeHide, at(3, (CARD_PAD, type_row3_y, inner, 20.0))),
+            (Ctl::AdblockWhitelist, at(3, (CARD_PAD, awl_y, inner, awl_h))),
             (Ctl::TabSleep, at(4, (CARD_CTRL_X, ROW0, ctrl_w, 26.0))),
             (Ctl::PersistCookies, at(4, (CARD_PAD, ROW0 + 70.0, inner, 20.0))),
             (Ctl::PersistLocalstorage, at(4, (CARD_PAD, ROW0 + 100.0, inner, 20.0))),
@@ -596,6 +640,9 @@ impl SettingsPanel {
             status_ad: at(3, (CARD_PAD, ROW0 + 98.0, inner, 20.0 + status_extra)),
             status_lines,
             note_ad: at(3, (CARD_PAD, ROW0 + 120.0 + status_extra, inner, 20.0)),
+            label_types: at(3, (CARD_PAD, types_label_y, inner, 20.0)),
+            label_awl: at(3, (CARD_PAD, awl_label_y, inner, 20.0)),
+            note_awl: at(3, (CARD_PAD, note_awl_y, inner, 34.0)),
             note_sleep: at(4, (CARD_PAD, ROW0 + 32.0, inner, 34.0)),
             label_wl: at(4, (CARD_PAD, ROW0 + 160.0, inner, 20.0)),
             note_wl: at(4, (CARD_PAD, ROW0 + 186.0 + wl_h + 8.0, inner, 34.0)),
@@ -654,7 +701,7 @@ impl SettingsPanel {
         if self.font_scale.get() != s.0 {
             self.font_scale.set(s.0);
         }
-        for (list, ctl) in [(&self.ua_sites, Ctl::UaSites), (&self.whitelist, Ctl::Whitelist), (&self.blacklist, Ctl::Blacklist)] {
+        for (list, ctl) in [(&self.ua_sites, Ctl::UaSites), (&self.whitelist, Ctl::Whitelist), (&self.blacklist, Ctl::Blacklist), (&self.adblock_whitelist, Ctl::AdblockWhitelist)] {
             match lay.rect(ctl) {
                 Some(r) => list.move_to(
                     (body.0 + r.0, body.1 + r.1, r.2, r.3),
@@ -680,6 +727,11 @@ impl SettingsPanel {
                 Ctl::BookmarkAutoHide if f.bookmark_bar => f.bookmark_auto_hide = !f.bookmark_auto_hide,
                 Ctl::AskDownload => f.ask_download = !f.ask_download,
                 Ctl::AdblockEnabled => f.adblock_enabled = !f.adblock_enabled,
+                Ctl::AdblockTypeImage => f.adblock_types.image = !f.adblock_types.image,
+                Ctl::AdblockTypeScript => f.adblock_types.script = !f.adblock_types.script,
+                Ctl::AdblockTypeMedia => f.adblock_types.media = !f.adblock_types.media,
+                Ctl::AdblockTypeOther => f.adblock_types.other = !f.adblock_types.other,
+                Ctl::AdblockTypeHide => f.adblock_types.hide = !f.adblock_types.hide,
                 Ctl::PersistCookies => f.persist_cookies = !f.persist_cookies,
                 Ctl::PersistLocalstorage => f.persist_localstorage = !f.persist_localstorage,
                 Ctl::HistoryEnabled => f.history_enabled = !f.history_enabled,
@@ -780,6 +832,7 @@ impl SettingsPanel {
             (self.adblock_subs.get(), None),
             (self.ua_custom.get(), None),
             (self.ua_sites.input_field(), Some(&self.ua_sites)),
+            (self.adblock_whitelist.input_field(), Some(&self.adblock_whitelist)),
             (self.whitelist.input_field(), Some(&self.whitelist)),
             (self.blacklist.input_field(), Some(&self.blacklist)),
         ]
@@ -1151,6 +1204,15 @@ impl SettingsPanel {
             p.text_in(line, (lay.status_ad.0, lay.status_ad.1 + i as f32 * STATUS_LINE_H, lay.status_ad.2, 20.0), PX, false, NOTE, Canvas::LEFT);
         }
         draw_note(&p, lay.note_ad, "规则更新后对新打开的标签生效");
+        p.text_in("过滤类型（不勾选的不拦截）", lay.label_types, PX, false, TEXT, Canvas::LEFT);
+        draw_check_row(&p, r(Ctl::AdblockTypeImage), "图片", form.adblock_types.image, true);
+        draw_check_row(&p, r(Ctl::AdblockTypeScript), "脚本", form.adblock_types.script, true);
+        draw_check_row(&p, r(Ctl::AdblockTypeMedia), "音视频", form.adblock_types.media, true);
+        draw_check_row(&p, r(Ctl::AdblockTypeOther), "其它请求", form.adblock_types.other, true);
+        draw_check_row(&p, r(Ctl::AdblockTypeHide), "隐藏页面元素（广告位）", form.adblock_types.hide, true);
+        p.text_in("广告过滤白名单", lay.label_awl, PX, false, TEXT, Canvas::LEFT);
+        self.adblock_whitelist.draw(&p, r(Ctl::AdblockWhitelist));
+        draw_note(&p, lay.note_awl, "这些站点不启用广告过滤（拦截和隐藏都不生效）；写域名即含子域名（如 bilibili.com）");
 
         // 隐私与性能
         row_label(&p, lay.cards[4].0, r(Ctl::TabSleep), "后台标签休眠");
@@ -1204,17 +1266,23 @@ impl SettingsPanel {
         }
     }
 
-    /// (x, y) 落在哪个控件上（底栏上的也算）
+    /// (x, y) 落在哪个控件上（底栏上的也算）。
+    /// 底栏压在表单上面：落在底栏那一带只认「保存 / 取消」，滚到它们下面的表单控件点不着
     fn hit(&self, x: f32, y: f32, lay: &Layout) -> Option<Ctl> {
-        lay.ctl.iter().find(|(_, r)| contains(*r, x, y)).map(|(c, _)| *c)
+        let in_footer = y > lay.view.3;
+        lay.ctl
+            .iter()
+            .find(|(c, r)| contains(*r, x, y) && matches!(c, Ctl::Save | Ctl::Cancel) == in_footer)
+            .map(|(c, _)| *c)
     }
 
-    /// 此刻的两个站点列表和它们的矩形
-    fn editors(&self, lay: &Layout) -> [(&SiteList, Option<Rect>); 3] {
+    /// 此刻的四个站点列表和它们的矩形
+    fn editors(&self, lay: &Layout) -> [(&SiteList, Option<Rect>); 4] {
         [
             (&self.ua_sites, lay.rect(Ctl::UaSites)),
             (&self.whitelist, lay.rect(Ctl::Whitelist)),
             (&self.blacklist, lay.rect(Ctl::Blacklist)),
+            (&self.adblock_whitelist, lay.rect(Ctl::AdblockWhitelist)),
         ]
     }
 
@@ -1226,9 +1294,11 @@ impl SettingsPanel {
             self.drag_slider(x, lay);
             return true;
         }
-        // 站点列表里悬停的「×」
+        // 站点列表里悬停的「×」（底栏那一带不算，列表滚到别处去了也点不着）
         for (list, at) in self.editors(lay) {
-            let hot = at.filter(|r| contains(*r, x, y)).and_then(|r| list.close_at(x - r.0, y - r.1));
+            let hot = at
+                .filter(|r| y <= lay.view.3 && contains(*r, x, y))
+                .and_then(|r| list.close_at(x - r.0, y - r.1));
             changed |= list.set_hover(hot);
         }
         let hit = self.hit(x, y, lay);
@@ -1241,9 +1311,9 @@ impl SettingsPanel {
             self.capture();
             return true;
         }
-        // 站点列表：点在「×」上删那一个，点在别处焦点进输入处
+        // 站点列表：点在「×」上删那一个，点在别处焦点进输入处（底栏那一带不算）
         for (list, at) in self.editors(lay) {
-            if let Some(r) = at.filter(|r| contains(*r, x, y)) {
+            if let Some(r) = at.filter(|r| y <= lay.view.3 && contains(*r, x, y)) {
                 match list.close_at(x - r.0, y - r.1) {
                     Some(i) => list.remove(i),
                     None => list.focus_input(),
@@ -1259,9 +1329,15 @@ impl SettingsPanel {
             | Ctl::BookmarkAutoHide
             | Ctl::AskDownload
             | Ctl::AdblockEnabled
+            | Ctl::AdblockTypeImage
+            | Ctl::AdblockTypeScript
+            | Ctl::AdblockTypeMedia
+            | Ctl::AdblockTypeOther
+            | Ctl::AdblockTypeHide
             | Ctl::PersistCookies
             | Ctl::PersistLocalstorage
-            | Ctl::HistoryEnabled => self.toggle(ctl),
+            | Ctl::HistoryEnabled
+            | Ctl::BlacklistKeep => self.toggle(ctl),
             Ctl::Engine | Ctl::Cache | Ctl::Ua | Ctl::TabSleep => self.popup(ctl, lay.rect(ctl).unwrap_or_default()),
             Ctl::Slider => {
                 self.dragging.set(true);
@@ -1293,7 +1369,7 @@ impl SettingsPanel {
         if self.hit(x, y, lay).is_some() {
             return true;
         }
-        let over_list = self.editors(lay).iter().any(|(_, at)| at.is_some_and(|r| contains(r, x, y)));
+        let over_list = y <= lay.view.3 && self.editors(lay).iter().any(|(_, at)| at.is_some_and(|r| contains(r, x, y)));
         let over_bar = Scroll::thumb(lay.view, lay.content_h, self.scroll.borrow().offset()).is_some_and(|t| contains(t, x, y));
         over_list || over_bar
     }
@@ -1324,6 +1400,7 @@ impl Panel for SettingsPanel {
         self.ua_sites.hide();
         self.whitelist.hide();
         self.blacklist.hide();
+        self.adblock_whitelist.hide();
         self.hover.set(None);
         self.dragging.set(false);
     }
@@ -1355,6 +1432,7 @@ impl Panel for SettingsPanel {
         panel().ua_sites.create(parent);
         panel().whitelist.create(parent);
         panel().blacklist.create(parent);
+        panel().adblock_whitelist.create(parent);
     }
 
     fn resize(&self, body: Rect, s: Scale) {
@@ -1379,7 +1457,11 @@ impl Panel for SettingsPanel {
             Msg::Right => true,
             Msg::Leave => {
                 let left = self.hover.replace(None).is_some();
-                self.ua_sites.set_hover(None) | self.whitelist.set_hover(None) | left
+                self.ua_sites.set_hover(None)
+                    | self.whitelist.set_hover(None)
+                    | self.blacklist.set_hover(None)
+                    | self.adblock_whitelist.set_hover(None)
+                    | left
             }
             Msg::Wheel(notches) => {
                 // 鼠标下面是内容放不下的站点列表：先滚它
@@ -1404,7 +1486,11 @@ impl Panel for SettingsPanel {
         if self.fields().iter().any(|f| f.0 == control) {
             return fields::colors(hdc, control, WHITE);
         }
-        self.ua_sites.colors(hdc, control).or_else(|| self.whitelist.colors(hdc, control)).or_else(|| self.blacklist.colors(hdc, control))
+        self.ua_sites
+            .colors(hdc, control)
+            .or_else(|| self.whitelist.colors(hdc, control))
+            .or_else(|| self.blacklist.colors(hdc, control))
+            .or_else(|| self.adblock_whitelist.colors(hdc, control))
     }
 }
 
@@ -1576,6 +1662,15 @@ pub mod testing {
     /// 历史黑名单的输入控件是否显示着
     pub fn blacklist_input_shown() -> bool {
         panel().blacklist.input_field().is_shown()
+    }
+
+    /// 直接把广告过滤白名单设成这些条目（第四个站点列表）
+    pub fn set_adblock_whitelist(items: &[&str]) {
+        panel().adblock_whitelist.set_value(items.iter().map(|s| s.to_string()).collect());
+    }
+
+    pub fn adblock_whitelist() -> Vec<String> {
+        panel().adblock_whitelist.value()
     }
 
     /// 那个站点列表的输入控件显示着没有
@@ -1750,12 +1845,15 @@ mod tests {
 
     #[test]
     fn a_wrapped_status_line_makes_the_adblock_card_taller() {
-        assert_eq!(card_heights(1, 1, 1, 1, false).1, [0.0, 0.0, 0.0, 0.0, BLACKLIST_SECTION_H]);
+        assert_eq!(card_heights(1, 1, 1, 1, 1, false).1, [0.0, 0.0, 0.0, 0.0, BLACKLIST_SECTION_H]);
         // 没有行数（状态还不知道）也按一行算，卡片不会变矮
-        assert_eq!(card_heights(1, 1, 1, 0, false).1, [0.0, 0.0, 0.0, 0.0, BLACKLIST_SECTION_H]);
-        assert_eq!(card_heights(1, 1, 1, 3, false).1, [0.0, 0.0, 0.0, 2.0 * STATUS_LINE_H, BLACKLIST_SECTION_H]);
+        assert_eq!(card_heights(1, 1, 1, 1, 0, false).1, [0.0, 0.0, 0.0, 0.0, BLACKLIST_SECTION_H]);
+        assert_eq!(card_heights(1, 1, 1, 1, 3, false).1, [0.0, 0.0, 0.0, 2.0 * STATUS_LINE_H, BLACKLIST_SECTION_H]);
         // 磁盘模式：只有「缓存与下载」长高（数据目录那一块），别的卡片不受影响
-        assert_eq!(card_heights(1, 1, 1, 3, true).1, [0.0, DATA_SECTION_H, 0.0, 2.0 * STATUS_LINE_H, BLACKLIST_SECTION_H]);
+        assert_eq!(card_heights(1, 1, 1, 1, 3, true).1, [0.0, DATA_SECTION_H, 0.0, 2.0 * STATUS_LINE_H, BLACKLIST_SECTION_H]);
+        // 广告过滤白名单多一行，广告过滤卡跟着长高
+        let tall = card_heights(1, 1, 1, 2, 1, false).1;
+        assert_eq!(tall[3], site_list::height(2) - site_list::height(1));
     }
 
     #[test]
@@ -1870,13 +1968,13 @@ mod tests {
         assert!((subs.0 - lay.cards[3].0 - SUBS_CTRL_X).abs() < 0.5);
         assert!((subs.2 - 300.0).abs() < 0.5);
         assert!((lay.label_subs.0 + lay.label_subs.2 + 8.0 - subs.0).abs() < 0.5);
-        // 两个站点列表铺满卡片宽度（左右各 14），1 行时 24 高
-        for (ctl, card) in [(Ctl::UaSites, &lay.cards[2]), (Ctl::Whitelist, &lay.cards[4])] {
+        // 四个站点列表铺满卡片宽度（左右各 14），1 行时 24 高
+        for (ctl, card) in [(Ctl::UaSites, &lay.cards[2]), (Ctl::Blacklist, &lay.cards[4]), (Ctl::Whitelist, &lay.cards[4]), (Ctl::AdblockWhitelist, &lay.cards[3])] {
             let r = lay.rect(ctl).unwrap();
             assert!((r.0 - card.0 - CARD_PAD).abs() < 0.5 && (card.0 + card.2 - CARD_PAD - r.0 - r.2).abs() < 0.5);
             assert_eq!(r.3, 24.0);
         }
-        assert_eq!(lay.content_h, 1252.0);
+        assert_eq!(lay.content_h, 1420.0);
         // 拉宽到 700：卡片 660，站点列表 632
         let wide = p.compute(700.0, h);
         assert!(wide.cards.iter().all(|c| (c.2 - 660.0).abs() < 0.5));
@@ -1960,6 +2058,27 @@ mod tests {
         assert_eq!(p.form.borrow().engine, 1);
         p.select(Ctl::Ua, 99);
         assert_eq!(p.form.borrow().ua, Preset::Custom(0).index());
+    }
+
+    /// 表单卷上去了、有控件正好滚到底栏下面：点「保存 / 取消」不能被那个控件挡住
+    #[test]
+    fn footer_buttons_win_clicks_when_the_form_scrolls_behind_them() {
+        let p = SettingsPanel::new();
+        let mut overlapping = 0;
+        for offset in [0.0, 100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0] {
+            let lay0 = p.compute(440.0, 700.0);
+            p.scroll.borrow_mut().jump(offset, lay0.view.3, lay0.content_h);
+            let lay = p.compute(440.0, 700.0);
+            let save = lay.rect(Ctl::Save).unwrap();
+            let (sx, sy) = (save.0 + save.2 / 2.0, save.1 + save.3 / 2.0);
+            if lay.ctl.iter().any(|(c, r)| !matches!(c, Ctl::Save | Ctl::Cancel) && contains(*r, sx, sy)) {
+                overlapping += 1;
+            }
+            assert_eq!(p.hit(sx, sy, &lay), Some(Ctl::Save), "scroll offset {offset}");
+            // 底栏那一带里、底栏按钮以外的地方也点不到滚到下面的表单控件
+            assert_eq!(p.hit(lay.cards[4].0, sy, &lay), None, "scroll offset {offset}");
+        }
+        assert!(overlapping > 0, "用例要覆盖到「表单控件正好滚到保存按钮下面」的情况");
     }
 
     /// 把设置页离屏画成 PNG（人工核对排版）：

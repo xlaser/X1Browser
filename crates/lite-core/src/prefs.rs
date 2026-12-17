@@ -40,6 +40,10 @@ pub struct Prefs {
     pub ua_custom_major: u32,
     /// 启用广告过滤
     pub adblock_enabled: bool,
+    /// 广告过滤的类型开关：哪些请求类型参与过滤、元素隐藏开不开（见 [`crate::adblock::FilterTypes`]）
+    pub adblock_types: crate::adblock::FilterTypes,
+    /// 广告过滤白名单：这些站点整个不过滤（域名，空格分隔；`*.` 开头含子域名）
+    pub adblock_whitelist: String,
     /// 后台标签休眠的时长（分钟）：[`crate::tab_sleep::NEVER`]（0）= 永不休眠，其余是
     /// [`crate::tab_sleep::CHOICES`] 里的档位（5 分钟～24 小时）。默认 30 分钟。
     /// 旧版的 `tab_sleep_enabled=false` 读进来算「永不休眠」，存盘时两个键都写
@@ -94,6 +98,8 @@ impl Default for Prefs {
             ua_preset: "chrome".into(),
             ua_custom_major: 0,
             adblock_enabled: true,
+            adblock_types: crate::adblock::FilterTypes::all(),
+            adblock_whitelist: String::new(),
             tab_sleep_minutes: crate::tab_sleep::DEFAULT_MINUTES,
             adblock_subscriptions: crate::adblock::DEFAULT_SUBSCRIPTIONS.to_string(),
             bookmark_bar_visible: true,
@@ -198,6 +204,12 @@ impl Prefs {
                     }
                     "adblock_enabled" => {
                         p.adblock_enabled = v.trim() != "false"
+                    }
+                    "adblock_types" => {
+                        p.adblock_types = crate::adblock::FilterTypes::from_list(v.trim())
+                    }
+                    "adblock_whitelist" => {
+                        p.adblock_whitelist = v.trim().to_string()
                     }
                     "tab_sleep_enabled" => {
                         sleep_enabled = Some(v.trim() != "false")
@@ -309,7 +321,7 @@ impl Prefs {
 
     pub fn save(&self) {
         let plain = format!(
-            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\npersist_cookies={}\npersist_localstorage={}\nhistory_enabled={}\nnew_tab_links={}\nua_system_sites={}\nclear_whitelist={}\nblacklist={}\nblacklist_keep_cookies={}\nbookmark_bar_auto_hide={}\ndrawer_downloads_w={}\ndrawer_bookmarks_w={}\ndrawer_history_w={}\ndrawer_settings_w={}\ndrawer_stats_w={}\ndrawer_scripts_w={}\nhistory_merge_sites={}\nengine_data_dir={}\ntab_sleep_minutes={}\n",
+            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\npersist_cookies={}\npersist_localstorage={}\nhistory_enabled={}\nnew_tab_links={}\nua_system_sites={}\nclear_whitelist={}\nblacklist={}\nblacklist_keep_cookies={}\nbookmark_bar_auto_hide={}\ndrawer_downloads_w={}\ndrawer_bookmarks_w={}\ndrawer_history_w={}\ndrawer_settings_w={}\ndrawer_stats_w={}\ndrawer_scripts_w={}\nhistory_merge_sites={}\nengine_data_dir={}\ntab_sleep_minutes={}\nadblock_types={}\nadblock_whitelist={}\n",
             self.auto_switch_new_tab, self.search_engine, self.homepage,
             self.tab_min_width, self.tab_max_width, self.cache_backend, self.cache_quota_mb,
             self.ask_download_path, self.download_dir, self.ua_preset, self.ua_custom_major,
@@ -318,7 +330,7 @@ impl Prefs {
             self.new_tab_links, self.ua_system_sites, self.clear_whitelist, self.blacklist, self.blacklist_keep_cookies, self.bookmark_bar_auto_hide,
             self.drawer_downloads_w, self.drawer_bookmarks_w, self.drawer_history_w,
             self.drawer_settings_w, self.drawer_stats_w, self.drawer_scripts_w, self.history_merge_sites,
-            self.engine_data_dir, self.tab_sleep_minutes
+            self.engine_data_dir, self.tab_sleep_minutes, self.adblock_types.to_list(), self.adblock_whitelist
         );
         let enc = format!("LSET1:{}", crate::crypto::encrypt_ini(&plain));
         let _ = std::fs::write(Prefs::path(), enc);
@@ -458,6 +470,35 @@ mod tests {
         p.tab_sleep_minutes = 1440;
         p.save();
         assert_eq!(Prefs::load().tab_sleep_minutes, 1440, "24 小时能存下来");
+    }
+
+    /// 广告过滤的类型开关和白名单：默认全开、白名单为空；关掉的类型和站点列表都能存下来
+    #[test]
+    fn adblock_types_and_whitelist_round_trip() {
+        let _home = crate::paths::test_support::TempHome::new("prefs-adblock-controls");
+        let p = Prefs::load();
+        assert!(p.adblock_types.is_all(), "没有设置文件：所有类型都过滤");
+        assert!(p.adblock_whitelist.is_empty());
+
+        let mut p = Prefs::load();
+        p.adblock_types = crate::adblock::FilterTypes::from_list("script,media,hide");
+        p.adblock_whitelist = "bilibili.com *.example.org".into();
+        p.save();
+        let q = Prefs::load();
+        assert_eq!(q.adblock_types.to_list(), "script,media,hide");
+        assert_eq!(q.adblock_whitelist, "bilibili.com *.example.org");
+
+        p.adblock_types = crate::adblock::FilterTypes::none();
+        p.save();
+        assert_eq!(Prefs::load().adblock_types, crate::adblock::FilterTypes::none(), "全关也能存回来");
+
+        // 旧版设置文件没有这两个键：按默认（全开、无白名单）
+        let plain = "adblock_enabled=true\n";
+        let path = crate::paths::config_dir().join("settings.ini");
+        std::fs::write(path, format!("LSET1:{}", crate::crypto::encrypt_ini(plain))).unwrap();
+        let q = Prefs::load();
+        assert!(q.adblock_types.is_all());
+        assert!(q.adblock_whitelist.is_empty());
     }
 
     /// 「合并相同网站」：旧版 settings.ini 没有这一项 → 关；写了就以写着的为准

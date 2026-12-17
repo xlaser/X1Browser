@@ -404,5 +404,42 @@ fn main() {
     let instant = field(&json, "banner") == "none" && field(&json, "sponsor") == "none" && field(&json, "ad") == "error";
     check(instant, format!("刚挂上规则就导航的这一页：拦截和隐藏都生效（ad {}，banner {}，sponsor {}）", field(&json, "ad"), field(&json, "banner"), field(&json, "sponsor")));
 
+    // ---- 广告过滤白名单：站点列表里的域名不过滤（拦截、隐藏都不生效）----
+    let refresh = || {
+        ui::post_action(shell::Action::RulesChanged, 0);
+        support::run_for(80);
+    };
+    shell::testing::set_pref(|p| p.adblock_whitelist = "127.0.0.1".into());
+    refresh();
+    server.forget();
+    let json = probe(&on_same_site);
+    for (key, want) in [("ad", "load"), ("adScript", "true"), ("banner", "block"), ("sponsor", "block"), ("fetchBlocked", "200")] {
+        check(field(&json, key) == want, format!("白名单站点不过滤：{key} = {}（要 {want}）", field(&json, key)));
+    }
+    check(server.hit("/blocked/ad.png") == 1 && server.hit("/blocked/ad.js") == 1, "白名单站点：被拦的资源也到了服务器");
+    // 另一个站点（localhost）不在白名单里：照拦
+    server.forget();
+    let other = probe(&on_other_site);
+    check(field(&other, "ad") == "error" && field(&other, "banner") == "none" && field(&other, "adScript") == "false", format!("不在白名单里的站点照常过滤（ad {}，banner {}）", field(&other, "ad"), field(&other, "banner")));
+    shell::testing::set_pref(|p| p.adblock_whitelist.clear());
+    refresh();
+
+    // ---- 过滤类型：取消「图片」后图片不再拦，脚本等照拦；取消「隐藏页面元素」后不再藏广告位 ----
+    shell::testing::set_pref(|p| p.adblock_types.image = false);
+    refresh();
+    let json = probe(&on_same_site);
+    check(field(&json, "ad") == "load", format!("取消「图片」：图片广告放行（ad {}）", field(&json, "ad")));
+    check(field(&json, "adScript") == "false" && field(&json, "banner") == "none", format!("取消「图片」：脚本照拦、隐藏照旧（adScript {}，banner {}）", field(&json, "adScript"), field(&json, "banner")));
+    shell::testing::set_pref(|p| {
+        p.adblock_types.image = true;
+        p.adblock_types.hide = false;
+    });
+    refresh();
+    let json = probe(&on_same_site);
+    check(field(&json, "banner") == "block" && field(&json, "sponsor") == "block" && field(&json, "plain") == "block", format!("取消「隐藏页面元素」：广告位照常显示（banner {}，sponsor {}）", field(&json, "banner"), field(&json, "sponsor")));
+    check(field(&json, "ad") == "error" && field(&json, "adScript") == "false", format!("取消「隐藏页面元素」：请求拦截照旧（ad {}，adScript {}）", field(&json, "ad"), field(&json, "adScript")));
+    shell::testing::set_pref(|p| p.adblock_types = lite_core::adblock::FilterTypes::all());
+    refresh();
+
     support::finish();
 }

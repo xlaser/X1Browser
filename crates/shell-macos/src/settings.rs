@@ -35,6 +35,14 @@ struct SettingsWindow {
     ask_dl: Retained<NSButton>,
     /// 广告过滤开关
     adblock_enabled: Retained<NSButton>,
+    /// 广告过滤的类型开关
+    adblock_type_image: Retained<NSButton>,
+    adblock_type_script: Retained<NSButton>,
+    adblock_type_media: Retained<NSButton>,
+    adblock_type_other: Retained<NSButton>,
+    adblock_type_hide: Retained<NSButton>,
+    /// 广告过滤白名单（站点列表；保存成空格分隔）
+    adblock_whitelist: Retained<SiteListEditor>,
     /// 后台标签休眠时长（5 分钟～24 小时，或永不休眠）
     tab_sleep: Retained<NSPopUpButton>,
     /// Cookie 持久化开关（常规域；白名单一律存、黑名单一律不存）
@@ -138,6 +146,13 @@ fn refresh_values_impl() {
         sw.download_dir.setStringValue(&NSString::from_str(&prefs.download_dir));
         sw.ask_dl.setState(if prefs.ask_download_path { 1 } else { 0 });
         sw.adblock_enabled.setState(if prefs.adblock_enabled { 1 } else { 0 });
+        sw.adblock_type_image.setState(if prefs.adblock_types.image { 1 } else { 0 });
+        sw.adblock_type_script.setState(if prefs.adblock_types.script { 1 } else { 0 });
+        sw.adblock_type_media.setState(if prefs.adblock_types.media { 1 } else { 0 });
+        sw.adblock_type_other.setState(if prefs.adblock_types.other { 1 } else { 0 });
+        sw.adblock_type_hide.setState(if prefs.adblock_types.hide { 1 } else { 0 });
+        sw.adblock_whitelist
+            .set_value(&lite_core::whitelist::parse(&prefs.adblock_whitelist));
         sw.tab_sleep.selectItemAtIndex(
             lite_core::tab_sleep::choice_index(prefs.tab_sleep_minutes) as isize,
         );
@@ -528,6 +543,7 @@ fn debug_layout_impl() -> (f64, Vec<f64>, Vec<(&'static str, f64, f64)>) {
         m("ua_custom", &sw.ua_custom);
         m("ua_sites", &sw.ua_sites);
         m("adblock_subs", &sw.adblock_subs);
+        m("adblock_whitelist", &sw.adblock_whitelist);
         m("tab_sleep", &sw.tab_sleep);
         m("whitelist", &sw.whitelist);
         m("download_dir", &sw.download_dir); // 伸缩控件，右缘给「浏览」按钮留位
@@ -1017,7 +1033,60 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         adblock_note.setTextColor(Some(&gray(0.48)));
         adblock_note.setTag(TAG_WIDE);
         g.addSubview(&adblock_note);
-        y += 22.0;
+        y += 26.0;
+
+        // 过滤类型：不勾选的那一类不过滤；白名单站点整个不过滤
+        let types_label = label_wide(mtm, "过滤类型（不勾选的不拦截）", CARD_PAD, y, 372.0);
+        types_label.setTag(TAG_WIDE);
+        g.addSubview(&types_label);
+        y += 24.0;
+        let type_checkbox = |title: &str, y: f64| -> Retained<NSButton> {
+            let b = NSButton::checkboxWithTitle_target_action(
+                &NSString::from_str(title),
+                None,
+                None,
+                mtm,
+            );
+            b.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 20.0)));
+            b.setTag(TAG_WIDE);
+            g.addSubview(&b);
+            b
+        };
+        let adblock_type_image = type_checkbox("拦截图片", y);
+        y += 24.0;
+        let adblock_type_script = type_checkbox("拦截脚本", y);
+        y += 24.0;
+        let adblock_type_media = type_checkbox("拦截音视频", y);
+        y += 24.0;
+        let adblock_type_other = type_checkbox("拦截接口与其它请求（XHR、样式、字体等）", y);
+        y += 24.0;
+        let adblock_type_hide = type_checkbox("隐藏页面元素（广告位）", y);
+        y += 30.0;
+
+        let awl_label = label_wide(mtm, "广告过滤白名单", CARD_PAD, y, 372.0);
+        awl_label.setTag(TAG_WIDE);
+        g.addSubview(&awl_label);
+        y += 26.0;
+        let adblock_whitelist = SiteListEditor::new(mtm);
+        adblock_whitelist.setFrame(NSRect::new(
+            NSPoint::new(CARD_PAD, y),
+            NSSize::new(372.0, 24.0),
+        ));
+        g.addSubview(&adblock_whitelist);
+        y += 24.0 + 8.0;
+        let awl_note = label_wide(
+            mtm,
+            "这些站点不启用广告过滤（拦截和隐藏都不生效）；写域名即含子域名（如 bilibili.com）",
+            CARD_PAD,
+            y,
+            372.0,
+        );
+        awl_note.setTextColor(Some(&gray(0.48)));
+        if let Some(c) = awl_note.cell() { c.setWraps(true); }
+        awl_note.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 34.0)));
+        awl_note.setTag(TAG_WIDE);
+        g.addSubview(&awl_note);
+        y += 38.0;
         let h = y + 10.0;
         g.setFrame(NSRect::new(NSPoint::new(CARD_X, outer), NSSize::new(CARD_W, h)));
         form.addSubview(&g);
@@ -1223,6 +1292,12 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
             download_dir,
             ask_dl,
             adblock_enabled,
+            adblock_type_image,
+            adblock_type_script,
+            adblock_type_media,
+            adblock_type_other,
+            adblock_type_hide,
+            adblock_whitelist,
             tab_sleep,
             persist_cookies,
             persist_localstorage,
@@ -1245,6 +1320,7 @@ fn save_and_close_impl() {
         sw.ua_sites.commit_editing();
         sw.whitelist.commit_editing();
         sw.blacklist.commit_editing();
+        sw.adblock_whitelist.commit_editing();
         let auto = sw.auto_switch.state() == 1;
         let engine = if sw.engine.indexOfSelectedItem() == 1 { "baidu" } else { "bing" };
         let homepage = sw.homepage.stringValue().to_string();
@@ -1252,6 +1328,26 @@ fn save_and_close_impl() {
         let dd = sw.download_dir.stringValue().to_string();
         let ask_dl = sw.ask_dl.state() == 1;
         let adblock_enabled = sw.adblock_enabled.state() == 1;
+        let adblock_types = lite_core::adblock::FilterTypes {
+            image: sw.adblock_type_image.state() == 1,
+            script: sw.adblock_type_script.state() == 1,
+            media: sw.adblock_type_media.state() == 1,
+            other: sw.adblock_type_other.state() == 1,
+            hide: sw.adblock_type_hide.state() == 1,
+        };
+        let adblock_whitelist = lite_core::site_list::parse_input(
+            &sw.adblock_whitelist.value().join(" "),
+        )
+        .join(" ");
+        let (was_adblock_enabled, was_adblock_types, was_adblock_whitelist) = with_shell(|sh| {
+            let p = sh.prefs.borrow();
+            (
+                p.adblock_enabled,
+                p.adblock_types,
+                p.adblock_whitelist.clone(),
+            )
+        })
+        .unwrap_or((false, lite_core::adblock::FilterTypes::all(), String::new()));
         let tab_sleep = lite_core::tab_sleep::minutes_at(
             sw.tab_sleep.indexOfSelectedItem().max(0) as usize,
         );
@@ -1293,6 +1389,8 @@ fn save_and_close_impl() {
                 }
                 p.ask_download_path = ask_dl;
                 p.adblock_enabled = adblock_enabled;
+                p.adblock_types = adblock_types;
+                p.adblock_whitelist = adblock_whitelist.clone();
                 p.tab_sleep_minutes = tab_sleep;
                 p.persist_cookies = persist_cookies;
                 p.persist_localstorage = persist_localstorage;
@@ -1348,6 +1446,13 @@ fn save_and_close_impl() {
             // 磁盘模式：按新策略清除不允许持久化的域（启动/退出也会各清一次）
             crate::cookies::enforce_disk_policy(&sh.data_store);
         });
+        // 广告过滤的开关 / 类型 / 白名单变了：按新设置重新编译规则（新标签、刷新后生效）
+        if was_adblock_enabled != adblock_enabled
+            || was_adblock_types != adblock_types
+            || was_adblock_whitelist != adblock_whitelist
+        {
+            crate::adblock::reload();
+        }
     });
     crate::drawer::hide_settings();
 }

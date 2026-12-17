@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// 每个规则列表最多 2 万条（Safari 对单个列表有大小限制；实测全量约 15 万条
 /// 按此拆分后 8 块都能编译，总共约 3 秒）
 /// 规则转换/缓存格式版本：转换逻辑变化时递增，旧缓存自动失效重建
-const CACHE_VERSION: &str = "v2";
+const CACHE_VERSION: &str = "v3";
 const CHUNK: usize = 20_000;
 
 enum Outcome {
@@ -30,6 +30,8 @@ enum Outcome {
         chunks: Vec<String>,
         count: usize,
         updated: u64,
+        /// 类型开关 + 白名单的指纹（缓存按它失效）
+        sig: String,
     },
     Failed(String),
 }
@@ -80,6 +82,20 @@ fn enabled() -> bool {
     with_shell(|sh| sh.prefs.borrow().adblock_enabled).unwrap_or(true)
 }
 
+/// 主线程上取一份类型开关和白名单的快照（后台线程读不到设置）
+fn controls_snapshot() -> (adblock::FilterTypes, String) {
+    with_shell(|sh| {
+        let p = sh.prefs.borrow();
+        (p.adblock_types, p.adblock_whitelist.clone())
+    })
+    .unwrap_or((adblock::FilterTypes::all(), String::new()))
+}
+
+/// 类型开关和白名单的指纹：放进缓存头，设置变了旧缓存自动作废
+fn controls_key(types: adblock::FilterTypes, whitelist: &str) -> String {
+    format!("{}|{}", types.to_list(), lite_core::whitelist::parse(whitelist).join(","))
+}
+
 /// 启动规则仍在转换/编译，且没有旧规则可用：此时加载页面会漏过广告请求。
 /// 有旧规则时更新不阻塞新页面，继续使用旧规则，更新完成后刷新即可切换。
 fn load_pending() -> bool {
@@ -93,13 +109,21 @@ fn load_pending() -> bool {
 }
 
 /// 只有网络页面需要等广告规则；about:blank、起始页和 data: 不应被无故延迟。
+/// 白名单站点、或者所有过滤类型都关掉了也不用等。
 pub fn should_defer(url: &str) -> bool {
     let network = url
         .split_once(':')
         .is_some_and(|(scheme, _)| {
             scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
         });
-    network && load_pending()
+    if !network {
+        return false;
+    }
+    let (types, whitelist) = controls_snapshot();
+    if (!types.any_network() && !types.hide) || adblock::whitelisted(url, &whitelist) {
+        return false;
+    }
+    load_pending()
 }
 
 fn now_secs() -> u64 {
@@ -147,6 +171,42 @@ fn bundled_texts() -> Option<Vec<String>> {
     None
 }
 
+/// 当前设置下的规则（编译结果再套上类型开关和白名单）；一并带上内置补充规则
+fn build_rules(
+    texts: &[String],
+    types: adblock::FilterTypes,
+    whitelist: &str,
+) -> (Vec<String>, usize) {
+    let mut refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
+    refs.push(adblock::QUICK_FIXES);
+    let compiled = adblock::compile(&refs);
+    let rules = adblock::apply_controls(&compiled.rules, types, whitelist);
+    let chunks: Vec<String> = rules.chunks(CHUNK).map(adblock::rules_to_json).collect();
+    (chunks, rules.len())
+}
+
+/// 磁盘上上次下载的订阅 + 自定义规则；一份都没有就用随包分发的完整规则
+fn source_texts() -> Option<Vec<String>> {
+    let dir = config_dir();
+    let mut texts = Vec::new();
+    for i in 0.. {
+        match std::fs::read_to_string(dir.join(format!("sub-{i}.txt"))) {
+            Ok(t) => texts.push(t),
+            Err(_) => break,
+        }
+    }
+    let custom = std::fs::read_to_string(dir.join("custom.txt")).unwrap_or_default();
+    if !texts.iter().all(|t| t.trim().is_empty()) || !custom.trim().is_empty() {
+        if !custom.trim().is_empty() {
+            texts.push(custom);
+        }
+        if !texts.is_empty() {
+            return Some(texts);
+        }
+    }
+    bundled_texts()
+}
+
 /// 启动：有 JSON 缓存先查系统编译列表，缺失才编译；没有缓存就用内置规则后台转换
 pub fn init() {
     if !enabled() {
@@ -166,13 +226,17 @@ pub fn init() {
     }
 }
 
-/// 读分块缓存（meta.txt：version / count / updated / chunks，规则在 rules-<i>.json）
+/// 读分块缓存（meta.txt：version / 开关指纹 / count / updated / chunks，规则在 rules-<i>.json）
 fn read_cache() -> Option<(Vec<String>, usize, u64)> {
     let dir = config_dir();
     let meta = std::fs::read_to_string(dir.join("meta.txt")).ok()?;
     let mut lines = meta.lines();
     if lines.next()?.trim() != CACHE_VERSION {
         return None; // 旧版本转换结果，丢弃重建
+    }
+    let (types, whitelist) = controls_snapshot();
+    if lines.next()?.trim() != controls_key(types, &whitelist) {
+        return None; // 类型开关 / 白名单改过：按新设置重建
     }
     let count: usize = lines.next()?.trim().parse().ok()?;
     let updated: u64 = lines.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
@@ -187,7 +251,7 @@ fn read_cache() -> Option<(Vec<String>, usize, u64)> {
     Some((chunks, count, updated))
 }
 
-fn write_cache(chunks: &[String], count: usize, updated: u64) {
+fn write_cache(chunks: &[String], count: usize, updated: u64, sig: &str) {
     let dir = config_dir();
     let _ = std::fs::create_dir_all(&dir);
     if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -203,7 +267,7 @@ fn write_cache(chunks: &[String], count: usize, updated: u64) {
     }
     let _ = std::fs::write(
         dir.join("meta.txt"),
-        format!("{CACHE_VERSION}\n{count}\n{updated}\n{}\n", chunks.len()),
+        format!("{CACHE_VERSION}\n{sig}\n{count}\n{updated}\n{}\n", chunks.len()),
     );
 }
 
@@ -368,29 +432,26 @@ fn compile_chunks(chunks: Vec<String>, count: usize, updated: u64) {
     }
 }
 
-/// 后台转换随包分发的完整规则（首次启动、没有用户缓存时）
+/// 后台转换规则（磁盘上的订阅，没有就用随包分发的完整规则）→ 主线程编译
 fn spawn_conversion() {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
     let pending = PENDING.with(|p| p.clone());
+    let (types, whitelist) = controls_snapshot();
+    let sig = controls_key(types, &whitelist);
     std::thread::spawn(move || {
-        let outcome = match bundled_texts() {
+        let outcome = match source_texts() {
             Some(texts) => {
-                let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
-                let compiled = adblock::compile(&refs);
-                if compiled.rules.is_empty() {
-                    Outcome::Failed("内置规则转换结果为空".into())
+                let (chunks, count) = build_rules(&texts, types, &whitelist);
+                if count == 0 {
+                    Outcome::Failed("规则转换结果为空".into())
                 } else {
-                    let chunks: Vec<String> = compiled
-                        .rules
-                        .chunks(CHUNK)
-                        .map(adblock::rules_to_json)
-                        .collect();
                     Outcome::Rules {
                         chunks,
-                        count: compiled.rules.len(),
+                        count,
                         updated: now_secs(),
+                        sig,
                     }
                 }
             }
@@ -399,6 +460,24 @@ fn spawn_conversion() {
         *pending.lock().unwrap() = Some(outcome);
         RUNNING.store(false, Ordering::SeqCst);
     });
+}
+
+/// 设置里的过滤开关 / 类型 / 白名单变了：丢掉当前规则，按新设置重新编译（新标签 / 刷新后生效）
+pub fn reload() {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.lists.clear();
+        s.count = 0;
+        s.error = None;
+    });
+    LOOKUP.with(|j| *j.borrow_mut() = None);
+    JOB.with(|j| *j.borrow_mut() = None);
+    PENDING.with(|p| *p.lock().unwrap_or_else(|e| e.into_inner()) = None);
+    RUNNING.store(false, Ordering::SeqCst);
+    let _ = std::fs::remove_file(config_dir().join("meta.txt"));
+    if enabled() {
+        spawn_conversion();
+    }
 }
 
 /// 主线程轮询（`litePoll:` 里调用）：处理后台任务结果 → 写缓存 → 编译
@@ -411,8 +490,9 @@ pub fn poll() {
             chunks,
             count,
             updated,
+            sig,
         } => {
-            write_cache(&chunks, count, updated);
+            write_cache(&chunks, count, updated, &sig);
             lookup_or_compile_chunks(chunks, count, updated);
         }
         Outcome::Failed(msg) => {
@@ -463,6 +543,8 @@ pub fn update(subscriptions: &str, custom: &str) {
         .map(|s| s.to_string())
         .collect();
     let custom = custom.to_string();
+    let (types, whitelist) = controls_snapshot();
+    let sig = controls_key(types, &whitelist);
     std::thread::spawn(move || {
         let dir = config_dir();
         let _ = std::fs::create_dir_all(&dir);
@@ -494,16 +576,16 @@ pub fn update(subscriptions: &str, custom: &str) {
                 errors.join("; ")
             })
         } else {
-            let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
-            let compiled = adblock::compile(&refs);
-            Outcome::Rules {
-                chunks: compiled
-                    .rules
-                    .chunks(CHUNK)
-                    .map(adblock::rules_to_json)
-                    .collect(),
-                count: compiled.rules.len(),
-                updated: now_secs(),
+            let (chunks, count) = build_rules(&texts, types, &whitelist);
+            if count == 0 {
+                Outcome::Failed("规则转换结果为空".to_string())
+            } else {
+                Outcome::Rules {
+                    chunks,
+                    count,
+                    updated: now_secs(),
+                    sig,
+                }
             }
         };
         *pending.lock().unwrap() = Some(outcome);

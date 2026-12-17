@@ -90,6 +90,35 @@ fn click_at(spot: Option<(f32, f32)>, what: &str) -> bool {
     }
 }
 
+/// 把表单滚回顶部
+fn scroll_to_top() {
+    let (bx, by, bw, bh) = body();
+    let spot = (bx + bw - 10.0, by + bh / 2.0);
+    for _ in 0..40 {
+        if sp::scroll_offset() == 0.0 {
+            return;
+        }
+        ov::wheel(spot.0, spot.1, 120);
+        support::run_for(30);
+    }
+}
+
+/// 滚动表单，直到某个控件整个落在滚动区里（底栏会挡住滚到它下面的控件，得先滚进来）
+fn scroll_into_view(ctl: Ctl) {
+    let (bx, by, bw, bh) = body();
+    let spot = (bx + bw - 10.0, by + bh / 2.0);
+    for _ in 0..40 {
+        let lay = layout();
+        let Some(r) = lay.rect(ctl) else { return };
+        if r.1 >= 0.0 && r.1 + r.3 <= lay.view.3 {
+            return;
+        }
+        let down = r.1 + r.3 > lay.view.3;
+        ov::wheel(spot.0, spot.1, if down { -120 } else { 120 });
+        support::run_for(30);
+    }
+}
+
 /// 控件在控件列里：左缘离卡片 170，右缘到卡片右缘 14
 fn in_column(ctl: Ctl, card: usize) -> bool {
     let (lay, c) = (layout(), layout().cards[card]);
@@ -336,7 +365,8 @@ fn main() {
     sp::type_raw(WL, "x");
     check(!sp::backspace_sites(WL) && sp::sites(WL).len() == 2, "输入处有字：退格不归这里管，留给编辑控件删字符");
     sp::set_sites(WL, &["a.com", "b.com", "c.com", "d.com"]);
-    // 「×」：悬停、点一下删掉
+    // 「×」：悬停、点一下删掉（先把列表滚进可视区）
+    scroll_into_view(Ctl::Whitelist);
     let spot = sp::close_spot(WL, 1);
     if let Some((x, y)) = spot {
         ov::move_to(x, y);
@@ -344,6 +374,7 @@ fn main() {
     check(sp::hover_sites(WL) == Some(1), "移到第二个标签的「×」上：悬停");
     click_at(spot, "×");
     check(sp::sites(WL) == ["a.com", "c.com", "d.com"] && sp::hover_sites(WL).is_none(), "点「×」：那一个删掉，悬停清了");
+    scroll_to_top();
     // 删到只剩 3 个短标签：缩回 1 行，下方内容回到原位
     sp::set_sites(UA, &["a.com", "b.com", "c.com"]);
     let lay = layout();
@@ -383,8 +414,14 @@ fn main() {
     support::run_for(80);
     let lay = layout();
     check((sp::scroll_offset() - (lay.content_h - lay.view.3)).abs() < 0.5, format!("滚轮一路向下：滚到底（{}）", sp::scroll_offset() as i32));
-    let shown = !sp::field_shown(Ctl::Homepage) && !sp::field_shown(Ctl::DownloadDir) && sp::field_shown(Ctl::AdblockSubs);
-    check(shown, "卷出滚动区顶部的输入控件藏起来，滚进来的照常显示");
+    let shown = !sp::field_shown(Ctl::Homepage) && !sp::field_shown(Ctl::DownloadDir) && !sp::field_shown(Ctl::AdblockSubs);
+    check(shown, "滚到底：卷出滚动区上方的输入控件都藏起来");
+    // 往回滚一点：「规则订阅」的输入框滚进可视区，子窗口重新显示
+    for _ in 0..6 {
+        ov::wheel(spot.0, spot.1, 120);
+    }
+    support::run_for(60);
+    check(sp::field_shown(Ctl::AdblockSubs), "往回滚：「规则订阅」的输入控件重新显示");
     for _ in 0..12 {
         ov::wheel(spot.0, spot.1, 120);
     }
@@ -530,6 +567,7 @@ fn main() {
     // ---- 12. 更新规则：从回环地址上的服务器下载 ----
     open();
     check(sp::adblock_status() == "未加载", "还没更新过：状态是「未加载」");
+    scroll_into_view(Ctl::AdblockUpdate);
     click(Ctl::AdblockUpdate, "更新规则");
     support::wait(20_000, "规则下载完", || sp::adblock_status() != "正在更新规则…");
     let status = sp::adblock_status();
@@ -546,6 +584,7 @@ fn main() {
     let dead = format!("http://127.0.0.1:{closed}/a-deliberately-long-subscription-address.example.com/rules.txt");
     let (plain, below, content_h0, input_y0) = (card_h(3), layout().cards[4].1, layout().content_h, sp::site_input_rect(WL).map(|r| r.1));
     sp::set_field(Ctl::AdblockSubs, &dead);
+    scroll_into_view(Ctl::AdblockUpdate);
     click(Ctl::AdblockUpdate, "更新规则");
     support::wait(20_000, "出错的结果回来", || sp::adblock_status().starts_with('⚠'));
     let lay = layout();
@@ -598,6 +637,7 @@ fn main() {
     support::run_for(80);
     // 换回能下载的地址再更新一次：状态回到一行，卡片缩回原高
     sp::set_field(Ctl::AdblockSubs, &rules_url);
+    scroll_into_view(Ctl::AdblockUpdate);
     click(Ctl::AdblockUpdate, "更新规则");
     support::wait(20_000, "规则重新下载完", || sp::adblock_status().starts_with("已加载 3 条"));
     let lay = layout();
@@ -681,6 +721,25 @@ fn main() {
     support::wait(10_000, "页面报来结果", || shell::testing::current().is_some_and(|c| c.title != "adp"));
     let title = shell::testing::current().map(|c| c.title).unwrap_or_default();
     check(title == "none", format!("第一次启动打开的页面：.ad-banner-300x250 的 display 是 {title}（要 none）"));
+
+    // ---- 13b. 广告过滤的类型开关和白名单走界面：滚到广告过滤卡底部，点复选框、填白名单、保存 ----
+    open();
+    scroll_into_view(Ctl::AdblockTypeImage);
+    check(sp::form().adblock_types.is_all(), "默认所有过滤类型都勾着");
+    check(click(Ctl::AdblockTypeImage, "取消「图片」"), "点得到「图片」复选框");
+    check(!sp::form().adblock_types.image, "点「图片」：取消了");
+    sp::set_adblock_whitelist(&["bilibili.com"]);
+    click(Ctl::Save, "保存广告过滤类型和白名单");
+    let prefs = shell::testing::prefs();
+    check(!prefs.adblock_types.image && prefs.adblock_whitelist == "bilibili.com", "过滤类型和白名单写进了设置");
+    check(adblock::testing::active() && shell::testing::adblock_on(), "只改类型 / 白名单：规则还在、过滤器还挂着");
+    // 恢复默认
+    shell::testing::set_pref(|p| {
+        p.adblock_types = lite_core::adblock::FilterTypes::all();
+        p.adblock_whitelist.clear();
+    });
+    shell_windows::adblock::refresh();
+    support::run_for(80);
 
     // ---- 14. 「内存模式加密保存 Cookie」的开关走界面：关掉并保存 → 备份删掉；打开并保存 → 马上写一份 ----
     let file = shell_windows::cookies::testing::path();
@@ -783,7 +842,15 @@ fn main() {
     shell::testing::execute("document.cookie = 'bl_probe=2; path=/'");
     open();
     check(sp::blacklist() == ["127.0.0.1"], "再打开设置：黑名单列表是刚保存的值");
-    sp::toggle(Ctl::BlacklistKeep);
+    // 「保留黑名单域名的 Cookie」在隐私卡最下面：滚到底，用真实鼠标点击勾上（不是直接改表单）
+    let (bx, by, bw, bh) = body;
+    for _ in 0..30 {
+        ov::wheel(bx + bw - 10.0, by + bh / 2.0, -120);
+    }
+    support::run_for(80);
+    check(!sp::form().blacklist_keep, "「保留黑名单域名的 Cookie」默认没勾");
+    click(Ctl::BlacklistKeep, "点「保留黑名单域名的 Cookie」");
+    check(sp::form().blacklist_keep, "点「保留黑名单域名的 Cookie」：勾上了");
     click(Ctl::Save, "保存黑名单（保留 Cookie）");
     check(shell::testing::prefs().blacklist_keep_cookies, "「保留黑名单域名的 Cookie」写进了设置");
     support::run_for(300);

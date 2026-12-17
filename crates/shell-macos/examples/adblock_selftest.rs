@@ -195,7 +195,12 @@ fn main() {
         std::env::set_var("HOME", &root);
         let cfg = root.join("Library/Application Support/X1Browser");
         std::fs::write(cfg.join("adblock/rules-0.json"), RULES_JSON).unwrap();
-        std::fs::write(cfg.join("adblock/meta.txt"), "v2\n2\n0\n1\n").unwrap();
+        // 缓存头：版本 / 类型开关与白名单指纹（默认全开、白名单空）/ 条数 / 更新时间 / 块数
+        std::fs::write(
+            cfg.join("adblock/meta.txt"),
+            "v3\nimage,script,media,other,hide|\n2\n0\n1\n",
+        )
+        .unwrap();
         // 可选：用本机已有缓存做诊断，复制规则 JSON/meta 到临时 HOME，不触碰真实配置
         if let Some(source) = std::env::var_os("LITE_ADBLOCK_REAL_CACHE") {
             let source = std::path::PathBuf::from(source).join("adblock");
@@ -355,10 +360,11 @@ fn main() {
         );
 
         // 更新为一条与本站无关的规则：不关闭标签，刷新后旧拦截必须失效
+        // （编译结果里还有一条内置补充隐藏规则，所以是 2 条）
         adblock::update("", "||example.com^\n");
         let update_ready = wait_until(&sh, 15.0, || {
             let (count, updated, _error, _running) = adblock::status();
-            count == 1 && updated != Some(0)
+            count == 2 && updated != Some(0)
         });
         all_ok &= expect(update_ready, "更新后的规则编译完成");
         let hits_before_update = ad_hits.load(Ordering::SeqCst);

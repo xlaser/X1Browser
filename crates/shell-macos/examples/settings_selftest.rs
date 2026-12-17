@@ -151,7 +151,7 @@ fn main() {
         for (name, x, right) in &margins {
             println!("  {name}: x={x} 右缘边距={right}");
         }
-        for name in ["engine", "homepage", "cache", "ua", "ua_sites", "adblock_subs", "tab_sleep", "slider_label", "whitelist"] {
+        for name in ["engine", "homepage", "cache", "ua", "ua_sites", "adblock_subs", "adblock_whitelist", "tab_sleep", "slider_label", "whitelist"] {
             let r = margins.iter().find(|m| m.0 == name).map(|m| m.2).unwrap_or(-1.0);
             if (r - 14.0).abs() >= 0.5 { println!("❌ {name} 右缘未对齐: {r}"); }
             ok &= (r - 14.0).abs() < 0.5;
@@ -180,7 +180,7 @@ fn main() {
         let (form_w2, cards2, m4) = settings::debug_layout();
         println!("缩回后 form_w={form_w2} 卡片宽={cards2:?}");
         ok &= (form_w2 - 440.0).abs() < 0.5 && cards2.iter().all(|w| (*w - 400.0).abs() < 0.5);
-        for name in ["engine", "homepage", "ua", "adblock_subs", "tab_sleep"] {
+        for name in ["engine", "homepage", "ua", "adblock_subs", "adblock_whitelist", "tab_sleep"] {
             let r = m4.iter().find(|m| m.0 == name).map(|m| m.2).unwrap_or(-1.0);
             ok &= (r - 14.0).abs() < 0.5;
         }

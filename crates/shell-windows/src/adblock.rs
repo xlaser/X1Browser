@@ -386,6 +386,16 @@ impl Kind {
             _ => return None,
         })
     }
+
+    /// 对应设置里「过滤类型」的哪一类（和 macOS 壳的映射一致：除图片 / 脚本 / 音视频外都算「其它」）
+    pub fn request_type(self) -> lite_core::adblock::RequestType {
+        match self {
+            Kind::Image => lite_core::adblock::RequestType::Image,
+            Kind::Script => lite_core::adblock::RequestType::Script,
+            Kind::Media => lite_core::adblock::RequestType::Media,
+            _ => lite_core::adblock::RequestType::Other,
+        }
+    }
 }
 
 /// `host` 是不是 `domain` 自己或者它的子域名
@@ -688,11 +698,24 @@ impl Engine {
 
     /// 每个文档开始时跑的那段脚本：按所在域名挑出适用的隐藏规则，塞进一个 `<style>`。没有隐藏规则是 None
     pub fn cosmetic_script(&self) -> Option<String> {
+        self.cosmetic_script_with("")
+    }
+
+    /// 同 [`Self::cosmetic_script`]，但白名单里的站点整个不注入（`whitelist` 是空格分隔的域名列表）
+    pub fn cosmetic_script_with(&self, whitelist: &str) -> Option<String> {
         if self.generic_css.is_empty() && self.specific.is_empty() {
             return None;
         }
+        // 白名单里 `example.com` 和 `*.example.com` 都按「域名 + 子域名」处理（脚本里的 m() 就是这么比的）
+        let white: Vec<String> = lite_core::whitelist::parse(whitelist)
+            .iter()
+            .map(|rule| rule.strip_prefix("*.").unwrap_or(rule).to_string())
+            .filter(|d| !d.is_empty())
+            .collect();
         let mut out = String::from("(function(){var g=");
         out.push_str(&js_string(&self.generic_css));
+        out.push_str(",w=");
+        out.push_str(&js_string(&white.join("|")));
         out.push_str(",s=[");
         for (n, (domains, css)) in self.specific.iter().enumerate() {
             out.push_str(if n == 0 { "[" } else { ",[" });
@@ -708,10 +731,11 @@ impl Engine {
     }
 }
 
-/// 脚本的后半段。`g` 是通用样式，`s` 是 [限定域名, 排除域名, 样式]；域名对得上就留下那段样式。
-/// 通用的放在后面：同样优先级时 CSS 里后出现的赢，和各浏览器扩展的顺序一样
+/// 脚本的后半段。`g` 是通用样式，`w` 是过滤白名单站点，`s` 是 [限定域名, 排除域名, 样式]；
+/// 域名对得上就留下那段样式。通用的放在后面：同样优先级时 CSS 里后出现的赢，和各浏览器扩展的顺序一样
 const COSMETIC_TAIL: &str = "],h=location.hostname.toLowerCase();\
 function m(l){var a=l?l.split('|'):[],d,i;for(i=0;i<a.length;i++){d=a[i];if(h===d||h.slice(-d.length-1)==='.'+d)return true}return false}\
+if(m(w))return;\
 var c='',i;for(i=0;i<s.length;i++){if((s[i][0]===''||m(s[i][0]))&&!m(s[i][1]))c+=s[i][2]}\
 c+=g;if(!c)return;\
 function a(){var e=document.createElement('style');e.textContent=c;(document.head||document.documentElement).appendChild(e)}\
@@ -757,16 +781,38 @@ static COMPILING: AtomicBool = AtomicBool::new(false);
 
 /// 这个地址现在要不要先放一放：过滤开着、规则还在下载或编译、手头又没有旧规则——
 /// 这会儿加载网络页面会漏掉广告。等规则就绪，壳把暂缓的加载补上（见 [`crate::shell::Shell::adblock_changed`]）。
-/// 内部页、about:blank、data: 不用等
+/// 内部页、about:blank、data: 不用等；白名单站点、或者所有类型都关掉了也不用等
 pub fn should_defer(url: &str) -> bool {
     let network = url.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"));
+    if !network {
+        return false;
+    }
+    let Some((enabled, types, whitelist)) = crate::shell::with_shell(|sh| {
+        let p = sh.prefs.borrow();
+        (p.adblock_enabled, p.adblock_types, p.adblock_whitelist.clone())
+    }) else {
+        return false;
+    };
+    if !enabled || (!types.any_network() && !types.hide) {
+        return false;
+    }
+    if lite_core::adblock::whitelisted(url, &whitelist) {
+        return false;
+    }
     let busy = COMPILING.load(Ordering::Relaxed) || RUNNING.load(Ordering::Relaxed);
-    network && busy && enabled() && !active()
+    busy && !active()
 }
 
-/// 给所有文档注入的隐藏脚本。没开、或者没有隐藏规则是 None
+/// 给所有文档注入的隐藏脚本。没开、类型里关了「隐藏页面元素」、或者没有隐藏规则是 None
 pub fn cosmetic_script() -> Option<String> {
-    engine().and_then(|engine| engine.cosmetic_script())
+    let (hide, whitelist) = crate::shell::with_shell(|sh| {
+        let p = sh.prefs.borrow();
+        (p.adblock_types.hide, p.adblock_whitelist.clone())
+    })?;
+    if !hide {
+        return None;
+    }
+    engine().and_then(|engine| engine.cosmetic_script_with(&whitelist))
 }
 
 /// 此刻有没有规则在管事（开着过滤、也编译好了）
@@ -780,12 +826,28 @@ fn install(engine: Option<Arc<Engine>>) {
     }
 }
 
-/// WebView2 每发一个请求先问这个：拦不拦。开了记录的话（自检）把请求抄一份
+/// WebView2 每发一个请求先问这个：拦不拦。开了记录的话（自检）把请求抄一份。
+/// 白名单站点整个不拦；设置里关掉的请求类型也不拦
 pub fn should_block(url: &str, page: Option<&str>, kind: Kind) -> bool {
     if LOGGING.load(Ordering::Relaxed) {
         if let Ok(mut log) = LOG.lock() {
             log.push((url.to_string(), kind, page.unwrap_or("").to_string()));
         }
+    }
+    let Some((types, whitelist)) = crate::shell::with_shell(|sh| {
+        let p = sh.prefs.borrow();
+        (p.adblock_types, p.adblock_whitelist.clone())
+    }) else {
+        return false;
+    };
+    if !types.allows(kind.request_type()) {
+        return false;
+    }
+    match page {
+        Some(page) if lite_core::adblock::whitelisted(page, &whitelist) => return false,
+        // 不知道页面是哪个站点、又有白名单：拿不准就不拦
+        None if !whitelist.trim().is_empty() => return false,
+        _ => {}
     }
     ENGINE.read().ok().is_some_and(|engine| engine.as_ref().is_some_and(|e| e.blocked(url, page, kind)))
 }
@@ -805,7 +867,13 @@ fn load_rules() -> Option<Engine> {
             Err(_) => break,
         }
     }
-    texts.push(std::fs::read_to_string(dir.join("custom.txt")).unwrap_or_default());
+    let custom = std::fs::read_to_string(dir.join("custom.txt")).unwrap_or_default();
+    // 一条订阅、一条自定义规则都没有：不算有规则（内置补充规则自己不算一套）
+    if texts.iter().all(|t| t.trim().is_empty()) && custom.trim().is_empty() {
+        return None;
+    }
+    texts.push(custom);
+    texts.push(lite_core::adblock::QUICK_FIXES.to_string());
     let lines: Vec<&str> = texts.iter().map(String::as_str).collect();
     let compiled = lite_core::adblock::compile(&lines);
     (!compiled.rules.is_empty()).then(|| Engine::build(&compiled))
@@ -867,6 +935,11 @@ fn rebuild(enabled: bool) {
 pub fn reload() {
     let enabled = enabled();
     std::thread::spawn(move || rebuild(enabled));
+}
+
+/// 设置里的类型开关、白名单变了（规则本身没变）：不用重新编译，让各标签按新设置重新挂上
+pub fn refresh() {
+    crate::shell::post(crate::shell::Action::RulesChanged);
 }
 
 // ---- 给自检程序用的入口（examples/*_selftest.rs）。正常运行的代码不碰这里 ----
@@ -1100,7 +1173,7 @@ mod tests {
         assert!(none.cosmetic_script().is_none());
         let e = engine(&["##.ad-banner", "##.ad-banner", "example.com,foo.com##.side-ad", "example.com,foo.com###sponsor", "example.com##.x", "~bar.example.com##.oops", r#"tricky.com##a[href="https://x/"title='q']"#]);
         let script = e.cosmetic_script().unwrap();
-        assert!(script.starts_with(r#"(function(){var g=".ad-banner{display:none !important}\n",s=[["example.com|foo.com","",".side-ad{display:none !important}\n#sponsor{display:none !important}\n"]"#), "{script}");
+        assert!(script.starts_with(r#"(function(){var g=".ad-banner{display:none !important}\n",w="",s=[["example.com|foo.com","",".side-ad{display:none !important}\n#sponsor{display:none !important}\n"]"#), "{script}");
         assert!(script.contains(r#"["example.com","",".x{display:none !important}\n"]"#));
         assert!(script.contains(r#"["","bar.example.com",".oops{display:none !important}\n"]"#));
         // 同时限定和不限定的规则（`a.com,~sub.a.com##x`）lite-core 不收，这里也就不会出现
@@ -1108,6 +1181,10 @@ mod tests {
         assert!(script.contains(r#""a[href=\"https://x/\"title='q']{display:none !important}\n""#));
         assert!(script.trim_end().ends_with("})();"));
         assert_eq!(js_string("a\"b\\c\nd\u{2028}"), "\"a\\\"b\\\\c\\nd\\u2028\"");
+        // 白名单：域名写进 w，脚本里先检查再注入
+        let white = e.cosmetic_script_with("*.Bilibili.com example.org").unwrap();
+        assert!(white.contains(r#",w="bilibili.com|example.org",s=["#), "{white}");
+        assert!(white.contains("if(m(w))return;"));
     }
 
     #[test]

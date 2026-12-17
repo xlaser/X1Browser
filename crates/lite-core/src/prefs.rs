@@ -26,6 +26,10 @@ pub struct Prefs {
     /// 磁盘缓存的上限（MB），只对 disk 模式有意义：Windows 壳把它交给页面引擎（见 [`crate::cache`]）。
     /// 内存模式的缓存在内存里，由页面引擎自适应。Linux 壳的内存模式另拿它当内存盘的上限
     pub cache_quota_mb: u32,
+    /// 页面引擎的数据目录（Windows 上是 WebView2 的用户数据目录：磁盘模式下的缓存和站点数据都在里面，
+    /// 不想放系统盘就换到别的盘）。空 = 默认位置（[`crate::paths::cache_dir`]），怎么解析、用不了怎么办见
+    /// [`crate::paths::engine_data_dir`]。只有 Windows 壳用它
+    pub engine_data_dir: String,
     /// 每次下载前询问保存位置（false = 直接存默认目录）
     pub ask_download_path: bool,
     /// 默认下载目录（未开启询问时使用）
@@ -82,6 +86,7 @@ impl Default for Prefs {
             tab_max_width: 450,
             cache_backend: "memory".into(),
             cache_quota_mb: 1024,
+            engine_data_dir: String::new(),
             ask_download_path: true,
             download_dir: crate::paths::downloads_dir().to_string_lossy().to_string(),
             ua_preset: "chrome".into(),
@@ -164,6 +169,10 @@ impl Prefs {
                             // 64 MB – 2 TB
                             if (64..=2097152).contains(&n) { p.cache_quota_mb = n; }
                         }
+                    }
+                    "engine_data_dir" => {
+                        // 路径里可以带等号：上面按第一个等号切开，这里拿到的已经是完整的路径
+                        p.engine_data_dir = v.trim().to_string();
                     }
                     "ask_download_path" => {
                         p.ask_download_path = v.trim() != "false"
@@ -282,7 +291,7 @@ impl Prefs {
 
     pub fn save(&self) {
         let plain = format!(
-            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\npersist_cookies={}\npersist_localstorage={}\nhistory_enabled={}\nnew_tab_links={}\nua_system_sites={}\nclear_whitelist={}\nblacklist={}\nblacklist_keep_cookies={}\nbookmark_bar_auto_hide={}\ndrawer_downloads_w={}\ndrawer_bookmarks_w={}\ndrawer_history_w={}\ndrawer_settings_w={}\ndrawer_stats_w={}\ndrawer_scripts_w={}\nhistory_merge_sites={}\n",
+            "auto_switch_new_tab={}\nsearch_engine={}\nhomepage={}\ntab_min_width={}\ntab_max_width={}\ncache_backend={}\ncache_quota_mb={}\nask_download_path={}\ndownload_dir={}\nua_preset={}\nua_custom_major={}\nadblock_enabled={}\ntab_sleep_enabled={}\nadblock_subscriptions={}\nbookmark_bar_visible={}\npersist_cookies={}\npersist_localstorage={}\nhistory_enabled={}\nnew_tab_links={}\nua_system_sites={}\nclear_whitelist={}\nblacklist={}\nblacklist_keep_cookies={}\nbookmark_bar_auto_hide={}\ndrawer_downloads_w={}\ndrawer_bookmarks_w={}\ndrawer_history_w={}\ndrawer_settings_w={}\ndrawer_stats_w={}\ndrawer_scripts_w={}\nhistory_merge_sites={}\nengine_data_dir={}\n",
             self.auto_switch_new_tab, self.search_engine, self.homepage,
             self.tab_min_width, self.tab_max_width, self.cache_backend, self.cache_quota_mb,
             self.ask_download_path, self.download_dir, self.ua_preset, self.ua_custom_major,
@@ -290,7 +299,8 @@ impl Prefs {
             self.bookmark_bar_visible, self.persist_cookies, self.persist_localstorage, self.history_enabled,
             self.new_tab_links, self.ua_system_sites, self.clear_whitelist, self.blacklist, self.blacklist_keep_cookies, self.bookmark_bar_auto_hide,
             self.drawer_downloads_w, self.drawer_bookmarks_w, self.drawer_history_w,
-            self.drawer_settings_w, self.drawer_stats_w, self.drawer_scripts_w, self.history_merge_sites
+            self.drawer_settings_w, self.drawer_stats_w, self.drawer_scripts_w, self.history_merge_sites,
+            self.engine_data_dir
         );
         let enc = format!("LSET1:{}", crate::crypto::encrypt_ini(&plain));
         let _ = std::fs::write(Prefs::path(), enc);
@@ -383,10 +393,12 @@ mod tests {
         p.drawer_settings_w = 440;
         p.drawer_stats_w = 480;
         p.history_merge_sites = true;
+        p.engine_data_dir = r"D:\X1Browser Data=1\页面".into();
         p.save();
         let q = Prefs::load();
         assert_eq!(q.homepage, "https://example.org/");
         assert_eq!(q.cache_backend, "disk");
+        assert_eq!(q.engine_data_dir, r"D:\X1Browser Data=1\页面", "路径原样存取：空格、等号、中文都在");
         assert!(!q.bookmark_bar_visible);
         assert!(q.new_tab_links);
         assert_eq!(q.ua_system_sites, "atcoder.jp example.com");

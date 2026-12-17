@@ -18,6 +18,7 @@ use lite_core::url::{normalize_input, start_page_html, START_URL};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -168,6 +169,11 @@ thread_local! {
     static NEXT_TAB_ID: Cell<u64> = const { Cell::new(1) };
     /// 最近一次主框架导航结束时的结果（自检用来看下载那次导航报的是什么）
     static LAST_NAVIGATION: Cell<(bool, i32)> = const { Cell::new((true, 0)) };
+    /// 页面引擎的启动参数（数据目录、缓存上限）。一个进程只起一次引擎：第一次建它的时候按设置解析一回，
+    /// 记在这里；之后开新窗口沿用（环境已经在的话，那次调用只是把排队的标签接上）
+    static ENGINE_LAUNCH: RefCell<Option<(PathBuf, Option<String>)>> = const { RefCell::new(None) };
+    /// 设置里写的数据目录这次没用上（建不出、写不进…，退回了默认目录）：(设置里写的目录, 原因)
+    static DATA_DIR_FALLBACK: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
 }
 
 /// 取用壳。引用先克隆出来再调用 f：f 里可以再次进入（关标签时又要切标签）
@@ -248,16 +254,41 @@ pub fn create(hwnd: HWND, address: HWND) {
 
 /// 打开第一个标签，开始建页面引擎（WebView2 环境，异步）
 pub fn start(initial: Option<String>) {
-    // 磁盘模式：HTTP 缓存落在用户数据目录里，上限是设置里的「磁盘缓存大小」。页面引擎一个进程只起一次，
-    // 所以改了上限要重启才生效。内存模式的缓存在内存里，由页面引擎自适应，不设上限
-    let cache_arg = with_shell(|sh| {
-        let p = sh.prefs.borrow();
-        (p.cache_backend == "disk").then(|| lite_core::cache::disk_cache_arg(p.cache_quota_mb))
-    })
-    .flatten();
-    webview::create_environment(&lite_core::paths::cache_dir(), cache_arg, on_environment_ready);
+    let (data_dir, cache_arg) = engine_launch();
+    webview::create_environment(&data_dir, cache_arg, on_environment_ready);
     let url = initial.filter(|u| u == START_URL || lite_core::url::looks_like_url(u)).unwrap_or_else(|| START_URL.to_string());
     with_shell(|sh| sh.new_tab(&url, true));
+}
+
+/// 页面引擎的启动参数：数据目录，和磁盘模式下的缓存上限。引擎一个进程只起一次，所以改了这两样都要重启
+/// 才生效。数据目录按设置走；用不了（那块盘没插着、路径是个文件、写不进去…）就退回默认目录：右下角
+/// 说一声，设置里「数据目录」那一行也写明（见 [`data_dir_fallback`]）
+fn engine_launch() -> (PathBuf, Option<String>) {
+    if let Some(launch) = ENGINE_LAUNCH.with_borrow(|launch| launch.clone()) {
+        return launch;
+    }
+    // 磁盘模式：HTTP 缓存落在数据目录里，上限是设置里的「磁盘缓存大小」。内存模式的缓存在内存里，
+    // 由页面引擎自适应，不设上限
+    let (cache_arg, custom) = with_shell(|sh| {
+        let p = sh.prefs.borrow();
+        ((p.cache_backend == "disk").then(|| lite_core::cache::disk_cache_arg(p.cache_quota_mb)), p.engine_data_dir.clone())
+    })
+    .unwrap_or_default();
+    let (data_dir, why) = lite_core::paths::engine_data_dir(&custom);
+    DATA_DIR_FALLBACK.with_borrow_mut(|slot| *slot = why.clone().map(|why| (custom, why)));
+    if let Some(why) = &why {
+        eprintln!("[shell] 设置的数据目录 {why}，这次用默认目录：{}", data_dir.display());
+        set_status(format!("⚠ 数据目录 {why}，这次用默认目录"));
+    }
+    let launch = (data_dir, cache_arg);
+    ENGINE_LAUNCH.with_borrow_mut(|slot| *slot = Some(launch.clone()));
+    launch
+}
+
+/// 设置里写的数据目录这次启动没用上：Some((设置里写的目录, 原因))，这次用的是默认目录。
+/// 页面引擎关掉之前不会再变（比如盘后来又插上了，也要重启才换过去）
+pub fn data_dir_fallback() -> Option<(String, String)> {
+    DATA_DIR_FALLBACK.with_borrow(|fallback| fallback.clone())
 }
 
 /// 窗口要没了：把该留的 Cookie、localStorage 写进加密备份，再把页面都关掉、放掉引擎
@@ -2172,6 +2203,11 @@ pub mod testing {
     /// 改一项设置（测试用）
     pub fn set_pref(f: impl FnOnce(&mut Prefs)) {
         with_shell(|sh| f(&mut sh.prefs.borrow_mut()));
+    }
+
+    /// 这次启动交给页面引擎的数据目录（还没起引擎是空的）
+    pub fn engine_data_dir() -> PathBuf {
+        ENGINE_LAUNCH.with_borrow(|launch| launch.as_ref().map(|(dir, _)| dir.clone())).unwrap_or_default()
     }
 
     /// 直接往历史库里写一条（测试用）

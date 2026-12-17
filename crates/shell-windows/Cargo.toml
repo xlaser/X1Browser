@@ -62,6 +62,10 @@ path = "examples/persist_selftest.rs"
 name = "disk_cache_selftest"
 path = "examples/disk_cache.rs"
 
+[[example]]
+name = "data_dir_selftest"
+path = "examples/data_dir.rs"
+
 [dependencies]
 lite-core = { path = "../lite-core" }
 

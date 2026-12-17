@@ -2,7 +2,7 @@
 //! 底下一条固定的底栏（保存 / 取消）。表单里改的是草稿，点了「保存」才写进设置、关抽屉；
 //! 关抽屉、Esc、「取消」都是丢掉改动。
 //! 保存后马上生效的：主页、搜索引擎、浏览器标识（已开的标签不重载页面，之后的请求就用新的）、
-//! 记不记历史、收藏栏的显示方式。缓存模式、磁盘缓存大小、后台标签休眠要重启才生效。
+//! 记不记历史、收藏栏的显示方式。缓存模式、磁盘缓存大小、数据目录、后台标签休眠要重启才生效。
 //!
 //! 和 macOS 版的差别只在控件：下拉是系统弹出菜单，输入框是系统的编辑控件，其余（复选框、滑块、
 //! 按钮、分组卡片、站点列表）由壳自绘。纵向重排是每次按状态从头再算一遍（见 [`SettingsPanel::compute`]），
@@ -68,6 +68,8 @@ const TEXT: gfx::Color = gfx::rgb(0x20, 0x21, 0x24);
 /// 卡片标题、说明文字、关着的控件
 const HEADER: gfx::Color = gfx::rgb(0x6B, 0x6B, 0x6B);
 const NOTE: gfx::Color = gfx::rgb(0x7A, 0x7A, 0x7A);
+/// 说明里的警告（设置的数据目录这次没用上）
+const WARN: gfx::Color = gfx::rgb(0xB4, 0x52, 0x00);
 const OFF: gfx::Color = gfx::rgb(0x9A, 0x9A, 0x9A);
 const CARD_BG: gfx::Color = gfx::rgb(0xF7, 0xF8, 0xFA);
 const CARD_BORDER: gfx::Color = gfx::rgb(0xEA, 0xED, 0xF0);
@@ -103,6 +105,9 @@ pub enum Ctl {
     Homepage,
     Cache,
     Slider,
+    /// 数据目录（页面引擎放磁盘缓存和站点数据的目录）和它的「浏览…」。只有磁盘模式才有
+    DataDir,
+    DataBrowse,
     DownloadDir,
     Browse,
     AskDownload,
@@ -138,6 +143,7 @@ pub struct Layout {
     // 只是文字的地方：磁盘模式下滑块右边的「1 GB」、内存模式下「缓存大小」那一行的说明、几个小标题、几段说明、广告过滤的状态行
     pub slider_label: Rect,
     pub note_cache: Rect,
+    pub note_data: Rect,
     pub label_ua: Rect,
     pub note_ua: Rect,
     pub label_subs: Rect,
@@ -172,12 +178,14 @@ pub fn stack_cards(base_heights: &[f32], deltas: &[f32], gaps: &[f32]) -> (Vec<f
 
 /// 历史黑名单这一块（标签、站点列表、「保留 Cookie」、说明）比原来的隐私卡多出的高度
 const BLACKLIST_SECTION_H: f32 = 122.0;
+/// 磁盘模式下「缓存与下载」卡多出的高度：数据目录那一行和它下面的一句说明，下面的各行跟着下移
+const DATA_SECTION_H: f32 = 54.0;
 
-/// 每张卡片基准高度的前提（站点列表都只有 1 行、状态行只有 1 行），以及它们各自长高之后各张卡片多出来的部分
-fn card_heights(ua_rows: usize, wl_rows: usize, bl_rows: usize, status_lines: usize) -> ([f32; 5], [f32; 5]) {
+/// 每张卡片基准高度的前提（站点列表都只有 1 行、状态行只有 1 行、内存模式），以及它们各自长高之后各张卡片多出来的部分
+fn card_heights(ua_rows: usize, wl_rows: usize, bl_rows: usize, status_lines: usize, disk: bool) -> ([f32; 5], [f32; 5]) {
     let extra = |rows: usize| site_list::height(rows) - site_list::height(1);
     let status = STATUS_LINE_H * (status_lines.max(1) - 1) as f32;
-    ([214.0, 182.0, 176.0, 188.0, 292.0], [0.0, 0.0, extra(ua_rows), status, extra(wl_rows) + BLACKLIST_SECTION_H + extra(bl_rows)])
+    ([214.0, 182.0, 176.0, 188.0, 292.0], [0.0, if disk { DATA_SECTION_H } else { 0.0 }, extra(ua_rows), status, extra(wl_rows) + BLACKLIST_SECTION_H + extra(bl_rows)])
 }
 
 /// 滑块上的位置（0 最左、1 最右）和「磁盘缓存大小」（MB）互相换算：滑块只在档位之间跳（见 [`QUOTA_STEPS`]）
@@ -188,6 +196,12 @@ fn slider_pos(mb: u32) -> f32 {
 /// 内存模式下「缓存大小」这一行的说明：缓存在内存里，由页面引擎自适应，没有可设的上限。
 /// 默认抽屉宽度下控件列 216 宽，这句话放得下；抽屉拉到最窄时和同一列的其它控件一样被截成「由页面引擎自…」
 const CACHE_NOTE: &str = "由页面引擎自适应";
+
+/// 磁盘模式下「数据目录」下面的一句说明。页面引擎不能只把缓存挪走：磁盘缓存和站点数据（登录态）在同一个
+/// 目录里，这一行换的是整个目录。默认抽屉宽度下卡片里放得下；窄了截成「…」，不折行
+const DATA_NOTE: &str = "缓存和登录态都存在这里，重启后生效；原目录的登录态不搬过来";
+/// 设置里的目录这次启动用不了（见 [`shell::data_dir_fallback`]）：这次用的是默认目录，说明换成这句
+const DATA_WARN: &str = "⚠ 这个目录用不了（盘没插上？没有写权限？），这次用的是默认目录";
 
 /// `r` 落在 `clip` 里的那一截；太矮（露不出字）就是 None
 fn inside(r: Rect, clip: Rect) -> Option<Rect> {
@@ -233,8 +247,13 @@ pub struct SettingsPanel {
     scroll: RefCell<Scroll>,
     homepage: Cell<Field>,
     download_dir: Cell<Field>,
+    data_dir: Cell<Field>,
     adblock_subs: Cell<Field>,
     ua_custom: Cell<Field>,
+    /// 「数据目录」留空时的提示：默认目录在哪儿（打开抽屉时按设置填，见 [`SettingsPanel::load`]）
+    data_placeholder: RefCell<String>,
+    /// 设置里的数据目录这次启动没用上：数据目录下面的说明换成警告
+    data_dir_broken: Cell<bool>,
     /// 「兼容站点」「清理白名单」「历史黑名单」
     ua_sites: SiteList,
     whitelist: SiteList,
@@ -296,8 +315,11 @@ impl SettingsPanel {
             scroll: RefCell::new(Scroll::default()),
             homepage: none(),
             download_dir: none(),
+            data_dir: none(),
             adblock_subs: none(),
             ua_custom: none(),
+            data_placeholder: RefCell::new(String::new()),
+            data_dir_broken: Cell::new(false),
             ua_sites: SiteList::new(changed.clone(), escape.clone()),
             whitelist: SiteList::new(changed.clone(), escape.clone()),
             blacklist: SiteList::new(changed, escape),
@@ -331,6 +353,7 @@ impl SettingsPanel {
         };
         self.homepage.get().set_text(&prefs.homepage);
         self.download_dir.get().set_text(&prefs.download_dir);
+        self.data_dir.get().set_text(&prefs.engine_data_dir);
         self.adblock_subs.get().set_text(&prefs.adblock_subscriptions);
         let custom = if prefs.ua_custom_major == 0 { String::new() } else { prefs.ua_custom_major.to_string() };
         self.ua_custom.get().set_text(&custom);
@@ -338,7 +361,13 @@ impl SettingsPanel {
         for field in [self.homepage.get(), self.adblock_subs.get(), self.ua_custom.get()] {
             fields::rewind(field);
         }
-        fields::to_end(self.download_dir.get());
+        for field in [self.download_dir.get(), self.data_dir.get()] {
+            fields::to_end(field);
+        }
+        // 数据目录留空就是默认目录：提示里写明默认目录在哪儿。设置里的目录这次启动没用上（见
+        // shell::data_dir_fallback）的话，它下面那句说明换成警告
+        self.data_placeholder.replace(format!("默认：{}", lite_core::paths::cache_dir().display()));
+        self.data_dir_broken.set(shell::data_dir_fallback().is_some_and(|(dir, _)| dir == prefs.engine_data_dir));
         self.ua_sites.set_value(whitelist::parse(&prefs.ua_system_sites));
         self.whitelist.set_value(whitelist::parse(&prefs.clear_whitelist));
         self.blacklist.set_value(whitelist::parse(&prefs.blacklist));
@@ -351,6 +380,8 @@ impl SettingsPanel {
         let f = *self.form.borrow();
         let homepage = self.homepage.get().text();
         let download_dir = self.download_dir.get().text();
+        let data_dir = self.data_dir.get().text();
+        let data_dir = data_dir.trim();
         let subs = self.adblock_subs.get().text().split_whitespace().collect::<Vec<_>>().join(" ");
         let custom: Option<u32> = self.ua_custom.get().text().trim().parse().ok().filter(|n| *n > 0);
         // 写进设置的边界不依赖控件当时的状态：三份列表都重新规范化、去重
@@ -359,6 +390,8 @@ impl SettingsPanel {
         let blacklist = parse_input(&self.blacklist.value().join(" ")).join(" ");
         let was_enabled = shell::with_shell(|sh| sh.prefs.borrow().adblock_enabled).unwrap_or(false);
         let was_persisting = shell::with_shell(|sh| sh.prefs.borrow().persist_cookies).unwrap_or(false);
+        // 数据目录没存上时的原因（存不上就原样留着，状态提示里说一声）
+        let mut dir_problem = None;
         shell::with_shell(|sh| {
             {
                 let mut p = sh.prefs.borrow_mut();
@@ -371,6 +404,16 @@ impl SettingsPanel {
                 p.cache_quota_mb = f.quota_mb;
                 if !download_dir.trim().is_empty() && std::path::Path::new(download_dir.trim()).is_dir() {
                     p.download_dir = download_dir.trim().to_string();
+                }
+                // 数据目录：留空 = 回到默认目录；换成别的目录，要建得出来、写得了才存。没改的不验：
+                // 那块盘这会儿没插着，也不能把用户存的目录弄丢
+                if data_dir.is_empty() {
+                    p.engine_data_dir.clear();
+                } else if p.engine_data_dir != data_dir {
+                    match lite_core::paths::engine_data_dir(data_dir) {
+                        (dir, None) => p.engine_data_dir = dir.to_string_lossy().into_owned(),
+                        (_, Some(why)) => dir_problem = Some(why),
+                    }
                 }
                 p.ask_download_path = f.ask_download;
                 p.adblock_enabled = f.adblock_enabled;
@@ -430,6 +473,9 @@ impl SettingsPanel {
         crate::window::content_changed();
         // 别的窗口里要主动去应用的那几样也换过来（这个窗口的已经在上面应用过了）
         shell::prefs_saved();
+        if let Some(why) = dir_problem {
+            shell::set_status(format!("⚠ 数据目录 {why}，没有改"));
+        }
         shell::hide_drawer();
     }
 
@@ -467,14 +513,17 @@ impl SettingsPanel {
         let card_w = (w - CARD_X * 2.0).max(200.0);
         let inner = card_w - CARD_PAD * 2.0;
         let ctrl_w = (card_w - CARD_CTRL_X - CARD_PAD).max(40.0);
-        // 下载目录这一行的右边要给「浏览…」留位置
+        // 下载目录、数据目录这两行的右边要给「浏览…」留位置
         let flex_w = (ctrl_w - SIDE_ROOM).max(40.0);
         // 滑块平时 130 宽；卡片窄到放不下时跟着缩，不和右边的文字挤在一起
         let slider_w = (ctrl_w - SIDE_ROOM).clamp(40.0, 130.0);
         // 状态行放不下就在卡片的宽度里折行，卡片跟着长高
         let status_lines = self.status_lines(inner).len().max(1);
         let status_extra = STATUS_LINE_H * (status_lines - 1) as f32;
-        let (base, delta) = card_heights(self.ua_sites.rows(), self.whitelist.rows(), self.blacklist.rows(), status_lines);
+        // 磁盘模式多出数据目录那一行和它下面的说明，这一张卡片再往下的各行跟着下移
+        let disk = self.form.borrow().cache == 1;
+        let below_data = if disk { DATA_SECTION_H } else { 0.0 };
+        let (base, delta) = card_heights(self.ua_sites.rows(), self.whitelist.rows(), self.blacklist.rows(), status_lines, disk);
         let gaps = [CARD_GAP, CARD_GAP, CARD_GAP, CARD_GAP, FORM_BOTTOM];
         let (ys, content_h) = stack_cards(&base, &delta, &gaps);
         let scroll = self.scroll.borrow().offset();
@@ -485,8 +534,8 @@ impl SettingsPanel {
             *card = at(i, (0.0, 0.0, card_w, base[i] + delta[i]));
         }
         let custom = self.ua_is_custom();
-        // 磁盘缓存大小的滑块只在磁盘模式下出现：内存模式的缓存在内存里，由页面引擎自适应，那一行改成一句说明
-        let disk = self.form.borrow().cache == 1;
+        // 磁盘缓存大小的滑块、数据目录只在磁盘模式下出现：内存模式的缓存在内存里，由页面引擎自适应，
+        // 那一行改成一句说明
         // 选了「自定义版本」：下拉给版本号输入框让位，右缘 = 输入框左缘 − 8
         let ua_w = if custom { (ctrl_w - UA_CUSTOM_W - 8.0).max(80.0) } else { ctrl_w };
         let ua_h = site_list::height(self.ua_sites.rows());
@@ -505,9 +554,9 @@ impl SettingsPanel {
             (Ctl::Engine, at(0, (CARD_CTRL_X, ROW0 + 96.0, ctrl_w, 26.0))),
             (Ctl::Homepage, at(0, (CARD_CTRL_X, ROW0 + 133.0, ctrl_w, 24.0))),
             (Ctl::Cache, at(1, (CARD_CTRL_X, ROW0, ctrl_w, 26.0))),
-            (Ctl::DownloadDir, at(1, (CARD_CTRL_X, ROW0 + 71.0, flex_w, 24.0))),
-            (Ctl::Browse, at(1, (card_w - CARD_PAD - SIDE_W, ROW0 + 70.0, SIDE_W, 26.0))),
-            (Ctl::AskDownload, at(1, (CARD_PAD, ROW0 + 106.0, inner, 20.0))),
+            (Ctl::DownloadDir, at(1, (CARD_CTRL_X, ROW0 + 71.0 + below_data, flex_w, 24.0))),
+            (Ctl::Browse, at(1, (card_w - CARD_PAD - SIDE_W, ROW0 + 70.0 + below_data, SIDE_W, 26.0))),
+            (Ctl::AskDownload, at(1, (CARD_PAD, ROW0 + 106.0 + below_data, inner, 20.0))),
             (Ctl::Ua, at(2, (CARD_CTRL_X, ROW0, ua_w, 26.0))),
             (Ctl::UaSites, at(2, (CARD_PAD, ROW0 + 60.0, inner, ua_h))),
             (Ctl::AdblockEnabled, at(3, (CARD_PAD, ROW0, inner, 20.0))),
@@ -529,6 +578,9 @@ impl SettingsPanel {
         }
         if disk {
             ctl.push((Ctl::Slider, at(1, (CARD_CTRL_X, ROW0 + 38.0, slider_w, 24.0))));
+            // 数据目录：输入框 + 「浏览…」，摆在滑块和下载目录之间，和下载目录那一行同样的摆法
+            ctl.push((Ctl::DataDir, at(1, (CARD_CTRL_X, ROW0 + 71.0, flex_w, 24.0))));
+            ctl.push((Ctl::DataBrowse, at(1, (card_w - CARD_PAD - SIDE_W, ROW0 + 70.0, SIDE_W, 26.0))));
         }
         Layout {
             view: (0.0, 0.0, w, (h - FOOTER_H).max(0.0)),
@@ -537,6 +589,7 @@ impl SettingsPanel {
             ctl,
             slider_label: at(1, (card_w - CARD_PAD - SIDE_W, ROW0 + 40.0, SIDE_W, 20.0)),
             note_cache: at(1, (CARD_CTRL_X, ROW0 + 41.0, ctrl_w, 20.0)),
+            note_data: at(1, (CARD_PAD, ROW0 + 100.0, inner, 20.0)),
             label_ua: at(2, (CARD_PAD, ROW0 + 34.0, inner, 20.0)),
             note_ua: at(2, (CARD_PAD, ROW0 + 60.0 + ua_h + 8.0, inner, 34.0)),
             label_subs: at(3, (CARD_PAD, ROW0 + 34.0, SUBS_CTRL_X - CARD_PAD - 8.0, 20.0)),
@@ -579,6 +632,7 @@ impl SettingsPanel {
         let fields = [
             (self.homepage.get(), Ctl::Homepage),
             (self.download_dir.get(), Ctl::DownloadDir),
+            (self.data_dir.get(), Ctl::DataDir),
             (self.adblock_subs.get(), Ctl::AdblockSubs),
             (self.ua_custom.get(), Ctl::UaCustom),
         ];
@@ -692,15 +746,15 @@ impl SettingsPanel {
         }
     }
 
-    /// 「浏览…」：选下载目录
-    fn browse(&self) {
-        let current = self.download_dir.get().text();
+    /// 「浏览…」：给一个填目录的输入框选目录（下载目录、数据目录各有一个「浏览…」）
+    fn browse(&self, field: Field) {
+        let current = field.text();
         let picked = match AUTO_PICK.with(|a| a.take()) {
             Some(path) => Some(path),
             None => pick_folder(crate::overlay::hwnd(), &current),
         };
         if let Some(path) = picked {
-            self.download_dir.get().set_text(&path);
+            field.set_text(&path);
         }
     }
 
@@ -717,9 +771,10 @@ impl SettingsPanel {
 impl SettingsPanel {
     /// 焦点走到上一个 / 下一个输入框（Tab / Shift+Tab），走到头绕回来
     fn focus_field(&self, back: bool) {
-        // 每一站：(输入控件, 它所在的站点列表)。没显示的输入控件不算站
+        // 每一站：(输入控件, 它所在的站点列表)。没显示的输入控件不算站。数据目录在下载目录的上面
         let stops: Vec<(fields::Field, Option<&SiteList>)> = [
             (self.homepage.get(), None),
+            (self.data_dir.get(), None),
             (self.download_dir.get(), None),
             (self.adblock_subs.get(), None),
             (self.ua_custom.get(), None),
@@ -1056,6 +1111,13 @@ impl SettingsPanel {
             row_label(&p, x1, r(Ctl::Slider), "磁盘缓存大小");
             draw_slider(&p, r(Ctl::Slider), slider_pos(form.quota_mb));
             p.text_in(&quota_label(form.quota_mb), lay.slider_label, PX, false, TEXT, Canvas::RIGHT);
+            // 数据目录：页面引擎把磁盘缓存和站点数据（登录态）都放在里面，不想放系统盘就换到别的盘。
+            // 设置里的目录这次启动没用上的话，下面那句说明换成警告
+            row_label(&p, x1, r(Ctl::DataDir), "数据目录");
+            self.draw_field(&p, self.data_dir.get(), r(Ctl::DataDir), &self.data_placeholder.borrow());
+            draw_button(&p, r(Ctl::DataBrowse), "浏览…", hover == Some(Ctl::DataBrowse), false);
+            let (note, color) = if self.data_dir_broken.get() { (DATA_WARN, WARN) } else { (DATA_NOTE, NOTE) };
+            p.text_in(&p.ellipsis(note, lay.note_data.2, NOTE_PX), lay.note_data, NOTE_PX, false, color, Canvas::LEFT);
         } else {
             // 内存模式没有可设的上限：这一行不放滑块，写明缓存在内存里、由页面引擎自适应
             row_label(&p, x1, lay.note_cache, "缓存大小");
@@ -1205,7 +1267,8 @@ impl SettingsPanel {
                 self.capture();
                 self.drag_slider(x, lay);
             }
-            Ctl::Browse => self.browse(),
+            Ctl::Browse => self.browse(self.download_dir.get()),
+            Ctl::DataBrowse => self.browse(self.data_dir.get()),
             Ctl::AdblockRules => edit_custom_rules(),
             Ctl::AdblockUpdate => self.update_rules(),
             Ctl::Save => self.save(),
@@ -1284,6 +1347,7 @@ impl Panel for SettingsPanel {
         };
         self.homepage.set(Field::create(parent, Scale(1.0), (0.0, 0.0, 0.0, 0.0), PX, false, hooks.clone()));
         self.download_dir.set(Field::create(parent, Scale(1.0), (0.0, 0.0, 0.0, 0.0), PX, false, hooks.clone()));
+        self.data_dir.set(Field::create(parent, Scale(1.0), (0.0, 0.0, 0.0, 0.0), PX, false, hooks.clone()));
         self.adblock_subs.set(Field::create(parent, Scale(1.0), (0.0, 0.0, 0.0, 0.0), PX, false, hooks.clone()));
         self.ua_custom.set(Field::create(parent, Scale(1.0), (0.0, 0.0, 0.0, 0.0), PX, false, hooks));
         // 站点列表的输入控件带着回调，回调要能一直用到它们：从当前主窗口的静态面板实例上取
@@ -1344,9 +1408,9 @@ impl Panel for SettingsPanel {
 }
 
 impl SettingsPanel {
-    /// 四个普通的输入框
-    fn fields(&self) -> [Field; 4] {
-        [self.homepage.get(), self.download_dir.get(), self.adblock_subs.get(), self.ua_custom.get()]
+    /// 五个普通的输入框
+    fn fields(&self) -> [Field; 5] {
+        [self.homepage.get(), self.download_dir.get(), self.data_dir.get(), self.adblock_subs.get(), self.ua_custom.get()]
     }
 }
 
@@ -1405,6 +1469,7 @@ pub mod testing {
         let _ = match ctl {
             Ctl::Homepage => panel().homepage.get().set_text(text),
             Ctl::DownloadDir => panel().download_dir.get().set_text(text),
+            Ctl::DataDir => panel().data_dir.get().set_text(text),
             Ctl::AdblockSubs => panel().adblock_subs.get().set_text(text),
             Ctl::UaCustom => panel().ua_custom.get().set_text(text),
             _ => {}
@@ -1414,6 +1479,7 @@ pub mod testing {
     pub fn field_text(ctl: Ctl) -> String {
         match ctl {
             Ctl::DownloadDir => panel().download_dir.get().text(),
+            Ctl::DataDir => panel().data_dir.get().text(),
             Ctl::AdblockSubs => panel().adblock_subs.get().text(),
             Ctl::UaCustom => panel().ua_custom.get().text(),
             _ => panel().homepage.get().text(),
@@ -1424,6 +1490,7 @@ pub mod testing {
     pub fn field_shown(ctl: Ctl) -> bool {
         match ctl {
             Ctl::DownloadDir => panel().download_dir.get().is_shown(),
+            Ctl::DataDir => panel().data_dir.get().is_shown(),
             Ctl::AdblockSubs => panel().adblock_subs.get().is_shown(),
             Ctl::UaCustom => panel().ua_custom.get().is_shown(),
             _ => panel().homepage.get().is_shown(),
@@ -1435,9 +1502,25 @@ pub mod testing {
         AUTO_PICK.with(|a| a.set(path.map(str::to_string)));
     }
 
-    /// 相当于点了一下「浏览…」
+    /// 相当于点了一下下载目录的「浏览…」
     pub fn browse() {
-        panel().browse();
+        panel().browse(panel().download_dir.get());
+    }
+
+    /// 相当于点了一下数据目录的「浏览…」
+    pub fn browse_data() {
+        panel().browse(panel().data_dir.get());
+    }
+
+    /// 「数据目录」下面那一句说明此刻的文字（不是磁盘模式、抽屉没开：None）
+    pub fn data_note() -> Option<&'static str> {
+        layout()?;
+        (panel().form.borrow().cache == 1).then(|| if panel().data_dir_broken.get() { DATA_WARN } else { DATA_NOTE })
+    }
+
+    /// 「数据目录」留空时输入框里的提示（默认目录在哪儿）
+    pub fn data_placeholder() -> String {
+        panel().data_placeholder.borrow().clone()
     }
 
     /// 相当于点了一下「更新规则」
@@ -1666,10 +1749,12 @@ mod tests {
 
     #[test]
     fn a_wrapped_status_line_makes_the_adblock_card_taller() {
-        assert_eq!(card_heights(1, 1, 1, 1).1, [0.0, 0.0, 0.0, 0.0, BLACKLIST_SECTION_H]);
+        assert_eq!(card_heights(1, 1, 1, 1, false).1, [0.0, 0.0, 0.0, 0.0, BLACKLIST_SECTION_H]);
         // 没有行数（状态还不知道）也按一行算，卡片不会变矮
-        assert_eq!(card_heights(1, 1, 1, 0).1, [0.0, 0.0, 0.0, 0.0, BLACKLIST_SECTION_H]);
-        assert_eq!(card_heights(1, 1, 1, 3).1, [0.0, 0.0, 0.0, 2.0 * STATUS_LINE_H, BLACKLIST_SECTION_H]);
+        assert_eq!(card_heights(1, 1, 1, 0, false).1, [0.0, 0.0, 0.0, 0.0, BLACKLIST_SECTION_H]);
+        assert_eq!(card_heights(1, 1, 1, 3, false).1, [0.0, 0.0, 0.0, 2.0 * STATUS_LINE_H, BLACKLIST_SECTION_H]);
+        // 磁盘模式：只有「缓存与下载」长高（数据目录那一块），别的卡片不受影响
+        assert_eq!(card_heights(1, 1, 1, 3, true).1, [0.0, DATA_SECTION_H, 0.0, 2.0 * STATUS_LINE_H, BLACKLIST_SECTION_H]);
     }
 
     #[test]
@@ -1702,24 +1787,58 @@ mod tests {
         let note = lay.note_cache;
         assert!((note.0 - lay.cards[1].0 - CARD_CTRL_X).abs() < 0.5 && (note.2 - 216.0).abs() < 0.5);
         assert!((lay.cards[1].0 + lay.cards[1].2 - CARD_PAD - note.0 - note.2).abs() < 0.5);
-        // 卡片高度不随缓存模式变：下面的「下载目录」在同一个位置
+        // 内存模式下「下载目录」的位置，等下和磁盘模式比
         let dir_before = lay.rect(Ctl::DownloadDir);
-        // 切到磁盘模式：滑块出现在「缓存模式」的下一行，不和「下载目录」重叠，右边的文字在它右边
+        // 切到磁盘模式：滑块出现在「缓存模式」的下一行，不和「数据目录」重叠，右边的文字在它右边
         p.select(Ctl::Cache, 1);
         let lay = p.compute(440.0, 700.0);
         let (slider, mode) = (lay.rect(Ctl::Slider).unwrap(), lay.rect(Ctl::Cache).unwrap());
         assert!(slider.1 >= mode.1 + mode.3);
-        assert!(slider.1 + slider.3 <= lay.rect(Ctl::DownloadDir).unwrap().1 + 0.5);
-        assert_eq!(lay.rect(Ctl::DownloadDir), dir_before);
+        assert!(slider.1 + slider.3 <= lay.rect(Ctl::DataDir).unwrap().1 + 0.5);
         assert!(lay.slider_label.0 >= slider.0 + slider.2);
         assert!((slider.0 - lay.cards[1].0 - CARD_CTRL_X).abs() < 0.5);
         // 拖到中间：落在正中的那一档
         p.drag_slider(slider.0 + THUMB + (slider.2 - THUMB * 2.0) * 0.5, &lay);
         assert_eq!(p.form.borrow().quota_mb, QUOTA_STEPS[(QUOTA_STEPS.len() - 1) / 2]);
-        // 切回内存：滑块收起，数留着（设置里还是它）
+        // 切回内存：滑块收起，数留着（设置里还是它），「下载目录」回到原位
         p.select(Ctl::Cache, 0);
-        assert!(p.compute(440.0, 700.0).rect(Ctl::Slider).is_none());
+        let lay = p.compute(440.0, 700.0);
+        assert!(lay.rect(Ctl::Slider).is_none());
+        assert_eq!(lay.rect(Ctl::DownloadDir), dir_before);
         assert_eq!(p.form.borrow().quota_mb, QUOTA_STEPS[(QUOTA_STEPS.len() - 1) / 2]);
+    }
+
+    /// 数据目录那一行（输入框 + 「浏览…」+ 一句说明）只在磁盘模式下有，夹在滑块和下载目录之间
+    #[test]
+    fn the_data_dir_row_sits_between_the_slider_and_the_download_dir() {
+        let p = SettingsPanel::new();
+        let memory = p.compute(440.0, 700.0);
+        assert!(memory.rect(Ctl::DataDir).is_none() && memory.rect(Ctl::DataBrowse).is_none(), "内存模式没有磁盘缓存，不出数据目录");
+        p.select(Ctl::Cache, 1);
+        let lay = p.compute(440.0, 700.0);
+        let (data, browse, download) = (lay.rect(Ctl::DataDir).unwrap(), lay.rect(Ctl::DataBrowse).unwrap(), lay.rect(Ctl::DownloadDir).unwrap());
+        let (slider, note) = (lay.rect(Ctl::Slider).unwrap(), lay.note_data);
+        // 自上而下：滑块、数据目录、说明、下载目录，谁也不压谁
+        assert!(data.1 >= slider.1 + slider.3);
+        assert!(note.1 >= data.1 + data.3 && note.1 >= browse.1 + browse.3);
+        assert!(download.1 >= note.1 + note.3);
+        // 和下载目录那一行同样的摆法：输入框在控件列里，「浏览…」贴卡片的右缘、压不着输入框
+        let dl_browse = lay.rect(Ctl::Browse).unwrap();
+        assert_eq!((data.0, data.2), (download.0, download.2));
+        assert_eq!((browse.0, browse.2, browse.3), (dl_browse.0, dl_browse.2, dl_browse.3));
+        assert!(browse.0 >= data.0 + data.2);
+        assert!((lay.cards[1].0 + lay.cards[1].2 - CARD_PAD - browse.0 - browse.2).abs() < 0.5);
+        // 说明从卡片的左边距起，和别的说明对齐
+        assert!((note.0 - lay.cards[1].0 - CARD_PAD).abs() < 0.5);
+        // 这一行底下的各行整体下移一块，卡片跟着长高，再往下的卡片也跟着下移
+        assert!((download.1 - memory.rect(Ctl::DownloadDir).unwrap().1 - DATA_SECTION_H).abs() < 0.5);
+        assert!((lay.rect(Ctl::AskDownload).unwrap().1 - memory.rect(Ctl::AskDownload).unwrap().1 - DATA_SECTION_H).abs() < 0.5);
+        assert!((lay.cards[1].3 - memory.cards[1].3 - DATA_SECTION_H).abs() < 0.5);
+        assert!((lay.cards[2].1 - memory.cards[2].1 - DATA_SECTION_H).abs() < 0.5);
+        assert!((lay.content_h - memory.content_h - DATA_SECTION_H).abs() < 0.5);
+        // 「每次下载前询问保存位置」还在卡片里
+        let ask = lay.rect(Ctl::AskDownload).unwrap();
+        assert!(ask.1 + ask.3 <= lay.cards[1].1 + lay.cards[1].3);
     }
 
     #[test]
@@ -1852,6 +1971,8 @@ mod tests {
         p.whitelist.set_value((0..14).map(|i| format!("site{i}.example.com")).collect());
         p.blacklist.set_value(["ads.example.com", "*.tracker.example"].iter().map(|s| s.to_string()).collect());
         p.form.borrow_mut().blacklist_keep = true;
+        // 数据目录留空：输入框里是默认目录的提示
+        p.data_placeholder.replace(r"默认：C:\Users\me\AppData\Local\X1Browser\webview2".into());
         site_list::testing::set_focus(&p.ua_sites, Some(true));
 
         let (w, h) = (1240, 1620);

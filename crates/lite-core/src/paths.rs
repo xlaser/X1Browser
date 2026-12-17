@@ -1,6 +1,6 @@
 //! 各平台数据目录抽象。Linux 用 ~/.config/X1Browser，macOS 用 ~/Library/Application Support/X1Browser，
 //! Windows 的设置/收藏/历史放 %APPDATA%\X1Browser，缓存放 %LOCALAPPDATA%\X1Browser，
-//! 下载目录取系统「下载」文件夹。
+//! 下载目录取系统「下载」文件夹。页面引擎的数据目录默认就是缓存目录，设置里可以换到别处（见 engine_data_dir）。
 //! 更早版本的数据目录名不同，首次访问时自动改名过来，见 migrate_dir。
 
 use std::path::PathBuf;
@@ -82,6 +82,33 @@ pub fn cache_dir() -> PathBuf {
     } else {
         PathBuf::from(format!("{}/.cache/X1Browser-cef", home()))
     }
+}
+
+/// 页面引擎的数据目录：设置里指定了就用它（Windows 上是 WebView2 的用户数据目录，磁盘模式下的缓存和
+/// 站点数据都在里面——不想放在系统盘上就换到别的盘）。空的就是默认的 [`cache_dir`]。
+/// 指定的目录要建得出来、写得了（那块盘没插着、路径是个文件、只读目录都算用不了）：用不了就退回
+/// 默认目录，第二个返回值说明原因，由壳告诉用户
+pub fn engine_data_dir(custom: &str) -> (PathBuf, Option<String>) {
+    // 资源管理器的「复制为路径」带着一对引号：粘贴进设置里的路径也认
+    let custom = custom.trim().trim_matches('"');
+    if custom.is_empty() {
+        return (cache_dir(), None);
+    }
+    let unusable = |why: &str| (cache_dir(), Some(format!("{custom} {why}")));
+    let dir = PathBuf::from(custom);
+    if !dir.is_absolute() {
+        return unusable("不是绝对路径");
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return unusable("建不出这个目录");
+    }
+    // 目录在了还得写得进去：建一个临时文件再删掉
+    let probe = dir.join(".lite-write-probe");
+    if std::fs::File::create(&probe).is_err() {
+        return unusable("写不进去");
+    }
+    let _ = std::fs::remove_file(&probe);
+    (dir, None)
 }
 
 /// 默认下载目录
@@ -271,5 +298,54 @@ mod tests {
         assert_eq!(config_dir(), PathBuf::from(format!("{base}\\X1Browser")));
         assert_eq!(cache_dir(), PathBuf::from(format!("{base}\\X1Browser\\webview2")));
         assert!(config_dir().is_dir());
+    }
+
+    /// 设置里写了数据目录、目录能用：就用它（还没有就建出来）；没写就是默认目录
+    #[test]
+    fn the_engine_data_dir_follows_the_setting_when_it_is_usable() {
+        let _home = crate::paths::test_support::TempHome::new("paths-engine");
+        let base = std::env::temp_dir().join(format!("lite-core-paths-engine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // 没设、或者只有空格：默认目录，没有意见
+        assert_eq!(engine_data_dir(""), (cache_dir(), None));
+        assert_eq!(engine_data_dir("   "), (cache_dir(), None));
+        assert_eq!(engine_data_dir("  \"\" "), (cache_dir(), None));
+        // 设了：目录还没有就建出来，路径原样用（空格、中文都在）
+        let custom = base.join("D 盘").join("X1Browser");
+        let (dir, note) = engine_data_dir(&custom.to_string_lossy());
+        assert_eq!(dir, custom);
+        assert!(note.is_none());
+        assert!(custom.is_dir(), "目录还没有：建出来");
+        // 试写用的文件删掉了
+        assert_eq!(std::fs::read_dir(&custom).unwrap().count(), 0);
+        // 从「复制为路径」粘贴来的、带引号的：也认
+        assert_eq!(engine_data_dir(&format!(" \"{}\" ", custom.display())), (custom.clone(), None));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 设置里的数据目录用不了：退回默认目录，并说明原因
+    #[test]
+    fn an_unusable_engine_data_dir_falls_back_to_the_default() {
+        let _home = crate::paths::test_support::TempHome::new("paths-engine-bad");
+        let base = std::env::temp_dir().join(format!("lite-core-paths-engine-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        // 相对路径
+        let (dir, note) = engine_data_dir("data/dir");
+        assert_eq!(dir, cache_dir());
+        assert!(note.unwrap().contains("绝对路径"), "相对路径");
+        // 上级是个文件：建不出目录
+        let (dir, note) = engine_data_dir(&file.join("data").to_string_lossy());
+        assert_eq!(dir, cache_dir());
+        assert!(note.unwrap().contains("建不出"), "上级是个文件");
+        // 路径本身就是个文件：也建不出
+        let (dir, note) = engine_data_dir(&file.to_string_lossy());
+        assert_eq!(dir, cache_dir());
+        assert!(note.unwrap().contains("建不出"), "路径是个文件");
+        assert!(!base.join("data").exists(), "相对路径不会被当成当前目录下的目录建出来");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

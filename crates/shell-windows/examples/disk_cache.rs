@@ -2,12 +2,12 @@
 //!
 //!   cargo run -p shell-windows --example disk_cache_selftest
 //!
-//! 设置成磁盘模式、磁盘缓存大小 64 MB，让页面下载 400 个各 1 MiB、可缓存的文件（共 400 MiB），
-//! 再量页面引擎用户数据目录里 HTTP 缓存的大小：
+//! 设置成磁盘模式、磁盘缓存大小 64 MB，数据目录换成设置里指定的一个（带空格和中文，不在默认位置），
+//! 让页面下载 400 个各 1 MiB、可缓存的文件（共 400 MiB），再量那个目录里 HTTP 缓存的大小：
 //!   · 上限生效：缓存停在设定值附近，不跟着下载量涨。WebView2 的这个上限是软的——开发这个自检时
 //!     量过，停在设定值的 1.3 到 2 倍之间，所以按「不超过上限的 2.5 倍」判，不按严格不超过判；
 //!   · 再下载一遍同样的文件，缓存还停在那里，不会越用越大。
-//! 页面引擎一个进程只起一次，上限在它的启动参数里：设置要在建窗口之前写进盘。
+//! 页面引擎一个进程只起一次，上限和目录在它的启动参数里：设置要在建窗口之前写进盘。
 //! 退出码 0 = 全部通过
 
 mod support;
@@ -106,19 +106,25 @@ fn download(base: &str, what: &str) -> String {
     shell::testing::current().map(|c| c.title).unwrap_or_default()
 }
 
+/// 设置里指定的数据目录：带空格和中文，放在自检的数据目录下面（收尾时一起删）
+fn data_dir() -> std::path::PathBuf {
+    support::data_dir().join("D 盘").join("页面数据")
+}
+
 /// 等一等让缓存写完、整理完，再量 HTTP 缓存目录有多大（MiB）
 fn cache_mib() -> u64 {
     // 缓存是边收边写的，整理也在后台：给它几秒
     support::run_for(5_000);
-    dir_size(&lite_core::paths::cache_dir().join("EBWebView").join("Default").join("Cache").join("Cache_Data")) / MIB
+    dir_size(&data_dir().join("EBWebView").join("Default").join("Cache").join("Cache_Data")) / MIB
 }
 
 fn main() {
     support::init();
-    // 页面引擎的启动参数在建窗口的时候就定了：先把设置写进盘
+    // 页面引擎的启动参数（缓存上限、数据目录）在建窗口的时候就定了：先把设置写进盘
     let mut prefs = lite_core::prefs::Prefs::default();
     prefs.cache_backend = "disk".into();
     prefs.cache_quota_mb = QUOTA_MB;
+    prefs.engine_data_dir = data_dir().to_string_lossy().to_string();
     prefs.save();
 
     let port = serve();
@@ -126,6 +132,7 @@ fn main() {
     check(ui::hidden_window(Some(format!("{base}/?t=1"))), "建窗口");
     let prefs = shell::testing::prefs();
     check(prefs.cache_backend == "disk" && prefs.cache_quota_mb == QUOTA_MB, "磁盘模式，磁盘缓存大小 64 MB");
+    check(shell::testing::engine_data_dir() == data_dir() && shell::data_dir_fallback().is_none(), "页面引擎拿的是设置里的数据目录，没有退回默认目录");
 
     let total = FILES as u64 * FILE_BYTES as u64 / MIB;
     let title = download(&base, "第一遍：下载 400 MiB");
@@ -137,5 +144,6 @@ fn main() {
     download(&base, "第二遍：同样的文件再下一遍");
     let second = cache_mib();
     check(second >= FLOOR_MB && second <= CEILING_MB, format!("再下一遍，缓存没有越用越大：{second} MiB"));
+    check(!lite_core::paths::cache_dir().join("EBWebView").exists(), "默认的数据目录下没留东西");
     support::finish();
 }

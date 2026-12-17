@@ -121,7 +121,7 @@ fn card_h(card: usize) -> f32 {
 fn card_of(ctl: Ctl) -> usize {
     match ctl {
         Ctl::Engine | Ctl::Homepage => 0,
-        Ctl::Cache | Ctl::Slider | Ctl::DownloadDir | Ctl::Browse => 1,
+        Ctl::Cache | Ctl::Slider | Ctl::DataDir | Ctl::DataBrowse | Ctl::DownloadDir | Ctl::Browse => 1,
         Ctl::Ua | Ctl::UaCustom | Ctl::UaSites => 2,
         Ctl::AdblockEnabled | Ctl::AdblockSubs | Ctl::AdblockRules | Ctl::AdblockUpdate => 3,
         _ => 4,
@@ -284,6 +284,24 @@ fn main() {
     sp::auto_pick(Some(&download_text));
     click(Ctl::Browse, "浏览");
     check(sp::field_text(Ctl::DownloadDir) == download_text, "点「浏览…」：选中的目录写进输入框");
+
+    // 数据目录那一行也只在磁盘模式下有：夹在滑块和下载目录之间，下面的各行跟着下移（存、取消见 11b）
+    let (memory_card, memory_download, memory_next) = (card_h(1), layout().rect(Ctl::DownloadDir).unwrap().1, layout().cards[2].1);
+    check(layout().rect(Ctl::DataDir).is_none() && !sp::field_shown(Ctl::DataDir), "内存模式：没有数据目录这一行");
+    sp::select(Ctl::Cache, 1);
+    support::run_for(40);
+    let lay = layout();
+    let data = lay.rect(Ctl::DataDir);
+    check(
+        data.is_some_and(|d| d.1 >= lay.rect(Ctl::Slider).unwrap().1 + lay.rect(Ctl::Slider).unwrap().3 && lay.rect(Ctl::DownloadDir).unwrap().1 >= lay.note_data.1 + lay.note_data.3),
+        "切到磁盘模式：数据目录在滑块下面，一句说明，再下面才是下载目录",
+    );
+    check(
+        (card_h(1) - memory_card - 54.0).abs() < 0.5 && (lay.rect(Ctl::DownloadDir).unwrap().1 - memory_download - 54.0).abs() < 0.5 && (lay.cards[2].1 - memory_next - 54.0).abs() < 0.5,
+        "卡片长高 54，下面的各行下移 54，再往下的卡片跟着下移",
+    );
+    sp::select(Ctl::Cache, 0);
+    support::run_for(40);
 
     // ---- 7. 站点列表：录入到超过 5 行 ----
     // 基准：兼容站点 1 行时，它所在卡片的高度、下面那张卡片和下方说明的位置
@@ -470,6 +488,44 @@ fn main() {
     ov::key(VK_ESCAPE);
     support::run_for(80);
     check(shell::testing::drawer().is_none() && !shell::testing::prefs().new_tab_links, "Esc：关抽屉，不保存");
+
+    // ---- 11b. 数据目录：留空是默认目录；填了的要建得出来、写得了才存，存不上的在状态提示里说 ----
+    // 启动时目录用不了的退回、设置里那一行的警告，见 examples/data_dir.rs
+    let (data_dir, bad_path) = (root.join("新数据目录").join("页面数据"), root.join("是个文件"));
+    std::fs::write(&bad_path, b"x").expect("建一个文件");
+    let (data_text, bad_text) = (data_dir.to_string_lossy().to_string(), bad_path.to_string_lossy().to_string());
+    open();
+    check(layout().rect(Ctl::DataDir).is_some() && sp::field_shown(Ctl::DataDir), "磁盘模式（9 里存的）：有「数据目录」一行");
+    check(sp::field_text(Ctl::DataDir) == "" && sp::data_placeholder() == format!("默认：{}", lite_core::paths::cache_dir().display()), "没设过：输入框空着，提示里是默认目录");
+    check(sp::data_note().is_some_and(|n| n.contains("不搬过来")), format!("下面一句说明（{:?}）", sp::data_note()));
+    sp::auto_pick(Some(&download_text));
+    click(Ctl::DataBrowse, "数据目录的浏览");
+    check(sp::field_text(Ctl::DataDir) == download_text, "点「浏览…」：选中的目录写进输入框");
+    // 直接填一个还没有的目录：存的时候建出来
+    sp::set_field(Ctl::DataDir, &format!(" \"{}\" ", data_text));
+    click(Ctl::Save, "保存");
+    check(shell::testing::prefs().engine_data_dir == data_text && data_dir.is_dir(), "填的目录还没有（还带着粘贴来的一对引号）：建出来，去掉引号存进设置");
+    check(lite_core::prefs::Prefs::load().engine_data_dir == data_text, "写进了盘");
+    // 填的是个文件：不存，原来是啥还是啥，状态提示里说原因
+    open();
+    sp::set_field(Ctl::DataDir, &bad_text);
+    click(Ctl::Save, "保存");
+    let status = shell::status().unwrap_or_default();
+    check(shell::testing::prefs().engine_data_dir == data_text, "数据目录是个文件：设置里的没变");
+    check(status.contains("数据目录") && status.contains("没有改"), format!("状态提示说了没存上：{status}"));
+    // 设着的目录这会儿用不了、又没改它：照旧留着，不提（那块盘只是没插着，不能把存的目录弄丢）
+    shell::set_status("上一条提示换掉");
+    shell::testing::set_pref(|p| p.engine_data_dir = bad_text.clone());
+    open();
+    check(sp::field_text(Ctl::DataDir) == bad_text, "输入框里是设置里写的目录（哪怕它现在用不了）");
+    click(Ctl::Save, "保存");
+    check(shell::testing::prefs().engine_data_dir == bad_text && !shell::status().unwrap_or_default().contains("数据目录"), "没改动的不再验：原样留着，不提");
+    // 留空：回到默认目录
+    open();
+    sp::set_field(Ctl::DataDir, "   ");
+    click(Ctl::Save, "保存");
+    check(shell::testing::prefs().engine_data_dir.is_empty() && lite_core::prefs::Prefs::load().engine_data_dir.is_empty(), "留空：回到默认目录，写进了盘");
+    let _ = std::fs::remove_dir_all(&data_dir);
 
     // ---- 12. 更新规则：从回环地址上的服务器下载 ----
     open();

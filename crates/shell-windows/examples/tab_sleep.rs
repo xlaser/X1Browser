@@ -326,7 +326,9 @@ fn main() {
         let tabs = window_tabs(second);
         tabs.len() == 2 && tabs[1].2
     });
-    // 第二个窗口：标签 0（B）在后台；第一个窗口：标签 1 在后台
+    // 第二个窗口：标签 0（B）在后台；第一个窗口：标签 1 在后台。
+    // 刚才等消息循环的时候当前窗口换过（两个窗口的定时器都在跑）：拨旧之前先切回第二个窗口，不然拨的可能不是它的标签
+    window::set_context(second);
     shell::testing::age_tab(0, 31 * 60);
     let both = support::wait(12_000, "两个窗口的后台标签各自休眠", || {
         window_tabs(first).get(1).is_some_and(|t| t.1) && window_tabs(second).first().is_some_and(|t| t.1)

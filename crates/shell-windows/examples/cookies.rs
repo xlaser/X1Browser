@@ -193,7 +193,7 @@ fn phase_write() {
         title.contains(&format!("other={OTHER}")) && !title.contains("sid="),
         format!("localhost 的 Cookie 和 127.0.0.1 的分开存：{title}"),
     );
-    let now = jar::snapshot().unwrap_or_default();
+    let now = support::cookies().unwrap_or_default();
     check(
         now.iter().any(|c| c.starts_with(&format!("other={OTHER} "))),
         format!("localhost 的 Cookie 也在内存里（等退出时写进备份）：{now:?}"),
@@ -227,7 +227,7 @@ fn phase_relaunch() {
         }),
         format!("第一个请求就带着上次的 Cookie（先灌回、再加载第一个页面）：{first:?}"),
     );
-    let now = jar::snapshot().unwrap_or_default();
+    let now = support::cookies().unwrap_or_default();
     check(
         now.iter().any(|c| c.starts_with(&format!("httponly={SECRET_HTTP} "))),
         format!("只走 HTTP 的也灌了回来（页面脚本看不到，请求会带）：{now:?}"),
@@ -249,7 +249,7 @@ fn phase_relaunch() {
     support::wait(5_000, "白名单外的 Cookie 删掉了", || {
         jar::snapshot().is_some_and(|now| now.iter().all(|c| !c.ends_with("@127.0.0.1")))
     });
-    let now = jar::snapshot().unwrap_or_default();
+    let now = support::cookies().unwrap_or_default();
     check(
         now.iter().any(|c| c.starts_with(&format!("other={OTHER} "))),
         format!("白名单里的站点（localhost）的 Cookie 留着：{now:?}"),

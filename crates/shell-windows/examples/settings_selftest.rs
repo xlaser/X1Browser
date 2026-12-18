@@ -875,7 +875,7 @@ fn main() {
     support::wait(5_000, "黑名单域名的 Cookie 清掉", || {
         shell_windows::cookies::testing::snapshot().is_some_and(|cookies| !cookies.iter().any(|c| c.starts_with("bl_probe=")))
     });
-    let cookies = shell_windows::cookies::testing::snapshot().unwrap_or_default();
+    let cookies = support::cookies().unwrap_or_default();
     check(
         !cookies.iter().any(|c| c.starts_with("bl_probe=")) && cookies.iter().any(|c| c.starts_with("keep_probe=")),
         "不保留 Cookie：只清黑名单域名，localhost 的还在",
@@ -899,8 +899,7 @@ fn main() {
     check(sp::form().blacklist_keep, "点「保留黑名单域名的 Cookie」：勾上了");
     click(Ctl::Save, "保存黑名单（保留 Cookie）");
     check(shell::testing::prefs().blacklist_keep_cookies, "「保留黑名单域名的 Cookie」写进了设置");
-    support::run_for(300);
-    let cookies = shell_windows::cookies::testing::snapshot().unwrap_or_default();
+    let cookies = support::cookies().unwrap_or_default();
     check(cookies.iter().any(|c| c.starts_with("bl_probe=2")), "保留 Cookie：黑名单域名的 Cookie 没删");
     check(
         !shell::history_entries("").expect("历史库开着").iter().any(|e| e.url.contains("127.0.0.1")),

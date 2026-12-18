@@ -90,6 +90,17 @@ pub fn run_for(ms: u64) {
     let _ = window::testing::pump_until(|| false, ms);
 }
 
+/// 读出此刻内存里的 Cookie（每条「名=值 @域」）。引擎正忙着取上一次的列表时读不到，等它能读为止（最多 5 秒）。
+/// 还是读不到是 None——别把它当成「没有 Cookie」，那样会报出假的「Cookie 被删了」
+pub fn cookies() -> Option<Vec<String>> {
+    let mut read = None;
+    wait(5_000, "读到 Cookie 列表", || {
+        read = shell_windows::cookies::testing::snapshot();
+        read.is_some()
+    });
+    read
+}
+
 /// 报结果并退出。退出码 0 = 全部通过
 fn report() -> ! {
     let (failed, checks) = (FAILED.with(Cell::get), CHECKS.with(Cell::get));

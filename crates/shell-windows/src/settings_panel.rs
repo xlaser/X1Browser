@@ -250,7 +250,7 @@ const NOTE_LINE_H: f32 = 15.0;
 /// 折行的几段说明。位置在 [`Layout`] 里，字在这里：画的时候和检查排版的时候用的都是这一份
 const NOTE_UA: &str = "兼容站点自动使用系统标识（解决 Cloudflare 验证）；其余站点按上方标识";
 const NOTE_AD: &str = "规则更新后对新打开的标签生效";
-const NOTE_AWL: &str = "这些站点不启用广告过滤（拦截和隐藏都不生效）；写域名即含子域名（如 bilibili.com）";
+const NOTE_AWL: &str = "对白名单站点不启用广告过滤（自动包含子域名）";
 const NOTE_SLEEP: &str = "超过设定时长没看或内存紧张时释放页面内存，切回时重新加载；播放音视频的标签不会休眠";
 const NOTE_WL: &str = "清空历史 / 清除 Cookie 与缓存时保留这些域名；*. 开头包含所有子域名";
 const NOTE_BL: &str = "黑名单域名永远不记录 / 不保留历史；保存时清除其已有历史。勾选则保留其 Cookie";
@@ -670,7 +670,8 @@ impl SettingsPanel {
         let note_ad = cards[3].text((CARD_PAD, ROW0 + 120.0 + status_extra, inner, 20.0));
         let label_types = cards[3].text((CARD_PAD, types_label_y, inner, 20.0));
         let label_awl = cards[3].text((CARD_PAD, awl_label_y, inner, 20.0));
-        let note_awl = cards[3].text((CARD_PAD, note_awl_y, inner, 34.0));
+        // 一句放得下的说明：矩形只要一行高（折行的说明给 34）
+        let note_awl = cards[3].text((CARD_PAD, note_awl_y, inner, 20.0));
         // 隐私与性能
         cards[4].add(Ctl::TabSleep, (CARD_CTRL_X, ROW0, ctrl_w, 26.0));
         cards[4].add(Ctl::PersistCookies, (CARD_PAD, ROW0 + 70.0, inner, 20.0));
@@ -2330,7 +2331,7 @@ mod tests {
             assert!((r.0 - card.0 - CARD_PAD).abs() < 0.5 && (card.0 + card.2 - CARD_PAD - r.0 - r.2).abs() < 0.5);
             assert_eq!(r.3, 24.0);
         }
-        assert_eq!(lay.content_h, 1457.0);
+        assert_eq!(lay.content_h, 1443.0);
         // 拉宽到 700：卡片 660，站点列表 632
         let wide = p.compute(700.0, h);
         assert!(wide.cards.iter().all(|c| (c.2 - 660.0).abs() < 0.5));

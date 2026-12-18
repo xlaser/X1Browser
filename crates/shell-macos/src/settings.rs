@@ -1074,19 +1074,11 @@ fn build(mtm: MainThreadMarker) -> SettingsWindow {
         ));
         g.addSubview(&adblock_whitelist);
         y += 24.0 + 8.0;
-        let awl_note = label_wide(
-            mtm,
-            "这些站点不启用广告过滤（拦截和隐藏都不生效）；写域名即含子域名（如 bilibili.com）",
-            CARD_PAD,
-            y,
-            372.0,
-        );
+        let awl_note = label_wide(mtm, "对白名单站点不启用广告过滤（自动包含子域名）", CARD_PAD, y, 372.0);
         awl_note.setTextColor(Some(&gray(0.48)));
-        if let Some(c) = awl_note.cell() { c.setWraps(true); }
-        awl_note.setFrame(NSRect::new(NSPoint::new(CARD_PAD, y), NSSize::new(372.0, 34.0)));
         awl_note.setTag(TAG_WIDE);
         g.addSubview(&awl_note);
-        y += 38.0;
+        y += 26.0;
         let h = y + 10.0;
         g.setFrame(NSRect::new(NSPoint::new(CARD_X, outer), NSSize::new(CARD_W, h)));
         form.addSubview(&g);

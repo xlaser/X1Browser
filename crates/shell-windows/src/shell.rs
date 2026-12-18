@@ -912,7 +912,7 @@ impl Shell {
     pub fn set_history_enabled(&self, on: bool) {
         let mut slot = self.history.borrow_mut();
         if on && slot.is_none() {
-            *slot = History::open().ok();
+            *slot = Self::open_history();
         } else if !on {
             *slot = None;
             drop(slot);
@@ -925,10 +925,15 @@ impl Shell {
     fn sync_history_enabled(&self, on: bool) {
         let mut slot = self.history.borrow_mut();
         if on && slot.is_none() {
-            *slot = History::open().ok();
+            *slot = Self::open_history();
         } else if !on {
             *slot = None;
         }
+    }
+
+    /// 接上历史库。接不上（库文件被占着、密钥读不出来…）就说一声：这时设置里是「记历史」，实际没记上
+    fn open_history() -> Option<History> {
+        History::open().inspect_err(|e| eprintln!("[shell] 历史库没接上：{e}")).ok()
     }
 
     /// 这个站点是否在收藏夹里（图标库在关闭历史记录时只保留收藏的站点）

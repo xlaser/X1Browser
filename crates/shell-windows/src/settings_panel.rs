@@ -7,6 +7,13 @@
 //! 和 macOS 版的差别只在控件：下拉是系统弹出菜单，输入框是系统的编辑控件，其余（复选框、滑块、
 //! 按钮、分组卡片、站点列表）由壳自绘。纵向重排是每次按状态从头再算一遍（见 [`SettingsPanel::compute`]），
 //! 不是挪视图，所以拉宽再拉窄不会漂移。
+//!
+//! 排版守两条规矩，往卡片里加东西时不用操心放不放得下：
+//! · 卡片多高由卡片里的内容算出来（见 [`CardContent::height`]）：最低的一样东西到哪儿，卡片就到哪儿，
+//!   不另写卡片的高度；
+//! · 文字只画在自己的矩形里：折行的说明只画矩形里放得下的行数（见 [`draw_note`]），一行的文字放不下
+//!   就截成「…」（见 [`draw_text`]）。矩形都在卡片里，文字就在卡片里。
+//! 两条规矩各有单元测试把各种状态都扫一遍（`every_card_holds_its_own_content…` 一组），改了排版跑一下。
 
 use crate::drawer::{contains, Msg, Panel, Rect};
 use crate::fields::{self, Field, Hooks, Key};
@@ -175,29 +182,53 @@ impl Layout {
     }
 }
 
-/// 纵向重排的纯计算：各卡片自上而下的位置，以及表单总高。
-/// `deltas[i]` 是第 i 张卡片比基准高多少，`gaps[i]` 是第 i 张卡片下方留的空隙
-pub fn stack_cards(base_heights: &[f32], deltas: &[f32], gaps: &[f32]) -> (Vec<f32>, f32) {
+/// 纵向重排的纯计算：各张卡片（已经知道各自多高）自上而下的位置，以及表单总高。`gaps[i]` 是第 i 张卡片下方留的空隙
+pub fn stack_cards(heights: &[f32], gaps: &[f32]) -> (Vec<f32>, f32) {
     let mut y = FORM_TOP;
-    let mut ys = Vec::with_capacity(base_heights.len());
-    for ((h, d), gap) in base_heights.iter().zip(deltas).zip(gaps) {
+    let mut ys = Vec::with_capacity(heights.len());
+    for (h, gap) in heights.iter().zip(gaps) {
         ys.push(y);
-        y += h + d + gap;
+        y += h + gap;
     }
     (ys, y)
 }
 
-/// 历史黑名单这一块（标签、站点列表、「保留 Cookie」、说明）比原来的隐私卡多出的高度
-const BLACKLIST_SECTION_H: f32 = 122.0;
-/// 磁盘模式下「缓存与下载」卡多出的高度：数据目录那一行和它下面的一句说明，下面的各行跟着下移
-const DATA_SECTION_H: f32 = 54.0;
-
-/// 每张卡片基准高度的前提（站点列表都只有 1 行、状态行只有 1 行、内存模式），以及它们各自长高之后各张卡片多出来的部分
-fn card_heights(ua_rows: usize, wl_rows: usize, bl_rows: usize, awl_rows: usize, status_lines: usize, disk: bool) -> ([f32; 5], [f32; 5]) {
-    let extra = |rows: usize| site_list::height(rows) - site_list::height(1);
-    let status = STATUS_LINE_H * (status_lines.max(1) - 1) as f32;
-    ([214.0, 182.0, 176.0, 356.0, 302.0], [0.0, if disk { DATA_SECTION_H } else { 0.0 }, extra(ua_rows), status + extra(awl_rows), extra(wl_rows) + BLACKLIST_SECTION_H + extra(bl_rows)])
+/// 一张卡片里的内容，坐标以卡片自己的左上角为原点
+#[derive(Default)]
+struct CardContent {
+    /// 点得着的控件：输入框、下拉、复选框、站点列表
+    ctl: Vec<(Ctl, Rect)>,
+    /// 只是文字的地方：小标题、说明、状态行。不是控件，但一样要收在卡片里
+    text: Vec<Rect>,
 }
+
+/// 卡片下边的留白：最后一样是控件时留这么多；是说明时少留一点（说明的矩形本来就比两行文字宽裕）
+const CARD_BOTTOM: f32 = 20.0;
+const NOTE_BOTTOM: f32 = 14.0;
+
+impl CardContent {
+    fn add(&mut self, ctl: Ctl, r: Rect) {
+        self.ctl.push((ctl, r));
+    }
+
+    /// 记下一段文字的位置；原样返回，调用方留着画
+    fn text(&mut self, r: Rect) -> Rect {
+        self.text.push(r);
+        r
+    }
+
+    /// 卡片该有多高：最低的一样东西的下沿，加上下边的留白。
+    /// 卡片的高度只从这里来，不另写一个数——加一行、加一句说明，卡片自己跟着长高
+    fn height(&self) -> f32 {
+        let ctl = self.ctl.iter().map(|(_, r)| r.1 + r.3).fold(0.0, f32::max);
+        let text = self.text.iter().map(|r| r.1 + r.3).fold(0.0, f32::max);
+        if text > ctl { text + NOTE_BOTTOM } else { ctl + CARD_BOTTOM }
+    }
+}
+
+/// 磁盘模式下「缓存与下载」卡里数据目录那一块（一行 + 一句说明）占的高度：这一张卡片再往下的各行跟着下移。
+/// 卡片自己的高度不用它，由内容算（见 [`CardContent::height`]）
+const DATA_SECTION_H: f32 = 54.0;
 
 /// 滑块上的位置（0 最左、1 最右）和「磁盘缓存大小」（MB）互相换算：滑块只在档位之间跳（见 [`QUOTA_STEPS`]）
 fn slider_pos(mb: u32) -> f32 {
@@ -213,6 +244,16 @@ const CACHE_NOTE: &str = "由页面引擎自适应";
 const DATA_NOTE: &str = "缓存和登录态都存在这里，重启后生效；原目录的登录态不搬过来";
 /// 设置里的目录这次启动用不了（见 [`shell::data_dir_fallback`]）：这次用的是默认目录，说明换成这句
 const DATA_WARN: &str = "⚠ 这个目录用不了（盘没插上？没有写权限？），这次用的是默认目录";
+
+/// 折行的说明文字一行多高
+const NOTE_LINE_H: f32 = 15.0;
+/// 折行的几段说明。位置在 [`Layout`] 里，字在这里：画的时候和检查排版的时候用的都是这一份
+const NOTE_UA: &str = "兼容站点自动使用系统标识（解决 Cloudflare 验证）；其余站点按上方标识";
+const NOTE_AD: &str = "规则更新后对新打开的标签生效";
+const NOTE_AWL: &str = "这些站点不启用广告过滤（拦截和隐藏都不生效）；写域名即含子域名（如 bilibili.com）";
+const NOTE_SLEEP: &str = "超过设定时长没看或内存紧张时释放页面内存，切回时重新加载；播放音视频的标签不会休眠";
+const NOTE_WL: &str = "清空历史 / 清除 Cookie 与缓存时保留这些域名；*. 开头包含所有子域名";
+const NOTE_BL: &str = "黑名单域名永远不记录 / 不保留历史；保存时清除其已有历史。勾选则保留其 Cookie";
 
 /// `r` 落在 `clip` 里的那一截；太矮（露不出字）就是 None
 fn inside(r: Rect, clip: Rect) -> Option<Rect> {
@@ -279,6 +320,8 @@ pub struct SettingsPanel {
     status_seen: RefCell<String>,
     /// 状态行折行缓存：宽度、缩放和文字都属于各自窗口的排版
     status_wrap: RefCell<StatusWrap>,
+    /// 自检用：顶掉真状态行的文字，试「地址：原因」折成好几行时卡片够不够高
+    forced_status: RefCell<Option<String>>,
 }
 
 thread_local! {
@@ -343,6 +386,7 @@ impl SettingsPanel {
             font_scale: Cell::new(0.0),
             status_seen: RefCell::new(String::new()),
             status_wrap: RefCell::new(StatusWrap::default()),
+            forced_status: RefCell::new(None),
         }
     }
 
@@ -536,7 +580,8 @@ impl SettingsPanel {
     }
 
     /// 按此刻的状态和内容区大小把整张表单从头算一遍。
-    /// 每次都是绝对重算，拉宽再拉窄、站点列表长高再缩短都不会漂移
+    /// 每次都是绝对重算，拉宽再拉窄、站点列表长高再缩短都不会漂移。
+    /// 分三步：各张卡片里的内容先按卡片自己的坐标摆好 → 卡片多高由内容算出来 → 叠起来、换算成内容区的坐标
     fn compute(&self, w: f32, h: f32) -> Layout {
         let card_w = (w - CARD_X * 2.0).max(200.0);
         let inner = card_w - CARD_PAD * 2.0;
@@ -545,25 +590,13 @@ impl SettingsPanel {
         let flex_w = (ctrl_w - SIDE_ROOM).max(40.0);
         // 滑块平时 130 宽；卡片窄到放不下时跟着缩，不和右边的文字挤在一起
         let slider_w = (ctrl_w - SIDE_ROOM).clamp(40.0, 130.0);
-        // 状态行放不下就在卡片的宽度里折行，卡片跟着长高
+        // 状态行放不下就在卡片的宽度里折行，它下面的内容跟着下移
         let status_lines = self.status_lines(inner).len().max(1);
         let status_extra = STATUS_LINE_H * (status_lines - 1) as f32;
-        // 磁盘模式多出数据目录那一行和它下面的说明，这一张卡片再往下的各行跟着下移
         let disk = self.form.borrow().cache == 1;
+        // 磁盘模式多出数据目录那一块，这一张卡片再往下的各行跟着下移
         let below_data = if disk { DATA_SECTION_H } else { 0.0 };
-        let (base, delta) = card_heights(self.ua_sites.rows(), self.whitelist.rows(), self.blacklist.rows(), self.adblock_whitelist.rows(), status_lines, disk);
-        let gaps = [CARD_GAP, CARD_GAP, CARD_GAP, CARD_GAP, FORM_BOTTOM];
-        let (ys, content_h) = stack_cards(&base, &delta, &gaps);
-        let scroll = self.scroll.borrow().offset();
-        // 卡片里的位置 → 内容区坐标（算上滚动）。`i` 是第几张卡片
-        let at = |i: usize, r: Rect| (CARD_X + r.0, ys[i] - scroll + r.1, r.2, r.3);
-        let mut cards = [Rect::default(); 5];
-        for (i, card) in cards.iter_mut().enumerate() {
-            *card = at(i, (0.0, 0.0, card_w, base[i] + delta[i]));
-        }
         let custom = self.ua_is_custom();
-        // 磁盘缓存大小的滑块、数据目录只在磁盘模式下出现：内存模式的缓存在内存里，由页面引擎自适应，
-        // 那一行改成一句说明
         // 选了「自定义版本」：下拉给版本号输入框让位，右缘 = 输入框左缘 − 8
         let ua_w = if custom { (ctrl_w - UA_CUSTOM_W - 8.0).max(80.0) } else { ctrl_w };
         let ua_h = site_list::height(self.ua_sites.rows());
@@ -584,70 +617,108 @@ impl SettingsPanel {
         let bl_sites_y = bl_label_y + 26.0;
         let bl_keep_y = bl_sites_y + bl_h + 8.0;
         let note_bl_y = bl_keep_y + 24.0;
-        let mut ctl = vec![
-            (Ctl::AutoSwitch, at(0, (CARD_CTRL_X, ROW0 + 2.0, CHECK, CHECK))),
-            (Ctl::NewTabLinks, at(0, (CARD_CTRL_X, ROW0 + 34.0, CHECK, CHECK))),
-            (Ctl::BookmarkBar, at(0, (CARD_CTRL_X, ROW0 + 64.0, 112.0, 20.0))),
-            (Ctl::BookmarkAutoHide, at(0, (CARD_CTRL_X + 122.0, ROW0 + 64.0, 86.0, 20.0))),
-            (Ctl::Engine, at(0, (CARD_CTRL_X, ROW0 + 96.0, ctrl_w, 26.0))),
-            (Ctl::Homepage, at(0, (CARD_CTRL_X, ROW0 + 133.0, ctrl_w, 24.0))),
-            (Ctl::Cache, at(1, (CARD_CTRL_X, ROW0, ctrl_w, 26.0))),
-            (Ctl::DownloadDir, at(1, (CARD_CTRL_X, ROW0 + 71.0 + below_data, flex_w, 24.0))),
-            (Ctl::Browse, at(1, (card_w - CARD_PAD - SIDE_W, ROW0 + 70.0 + below_data, SIDE_W, 26.0))),
-            (Ctl::AskDownload, at(1, (CARD_PAD, ROW0 + 106.0 + below_data, inner, 20.0))),
-            (Ctl::Ua, at(2, (CARD_CTRL_X, ROW0, ua_w, 26.0))),
-            (Ctl::UaSites, at(2, (CARD_PAD, ROW0 + 60.0, inner, ua_h))),
-            (Ctl::AdblockEnabled, at(3, (CARD_PAD, ROW0, inner, 20.0))),
-            (Ctl::AdblockSubs, at(3, (SUBS_CTRL_X, ROW0 + 31.0, (card_w - SUBS_CTRL_X - CARD_PAD).max(40.0), 24.0))),
-            (Ctl::AdblockRules, at(3, (CARD_PAD, ROW0 + 64.0, 150.0, 28.0))),
-            (Ctl::AdblockUpdate, at(3, (CARD_PAD + 158.0, ROW0 + 64.0, 90.0, 28.0))),
-            (Ctl::AdblockTypeImage, at(3, (CARD_PAD, type_row1_y, type_col_w, 20.0))),
-            (Ctl::AdblockTypeScript, at(3, (CARD_PAD + type_col_w, type_row1_y, type_col_w, 20.0))),
-            (Ctl::AdblockTypeMedia, at(3, (CARD_PAD, type_row2_y, type_col_w, 20.0))),
-            (Ctl::AdblockTypeOther, at(3, (CARD_PAD + type_col_w, type_row2_y, type_col_w, 20.0))),
-            (Ctl::AdblockTypeHide, at(3, (CARD_PAD, type_row3_y, inner, 20.0))),
-            (Ctl::AdblockWhitelist, at(3, (CARD_PAD, awl_y, inner, awl_h))),
-            (Ctl::TabSleep, at(4, (CARD_CTRL_X, ROW0, ctrl_w, 26.0))),
-            (Ctl::PersistCookies, at(4, (CARD_PAD, ROW0 + 70.0, inner, 20.0))),
-            (Ctl::PersistLocalstorage, at(4, (CARD_PAD, ROW0 + 100.0, inner, 20.0))),
-            (Ctl::HistoryEnabled, at(4, (CARD_PAD, ROW0 + 130.0, inner, 20.0))),
-            (Ctl::Whitelist, at(4, (CARD_PAD, ROW0 + 186.0, inner, wl_h))),
-            (Ctl::Blacklist, at(4, (CARD_PAD, bl_sites_y, inner, bl_h))),
-            (Ctl::BlacklistKeep, at(4, (CARD_PAD, bl_keep_y, inner, 20.0))),
-            (Ctl::Save, (w - FOOTER_EDGE - BTN_W, h - FOOTER_H + 11.0, BTN_W, BTN_H)),
-            (Ctl::Cancel, (w - FOOTER_EDGE - BTN_W - 8.0 - BTN_W, h - FOOTER_H + 11.0, BTN_W, BTN_H)),
-        ];
-        if custom {
-            ctl.push((Ctl::UaCustom, at(2, (card_w - CARD_PAD - UA_CUSTOM_W, ROW0 + 2.0, UA_CUSTOM_W, 22.0))));
-        }
+
+        // ---- 各张卡片里的内容，坐标以卡片自己的左上角为原点 ----
+        let mut cards: [CardContent; 5] = Default::default();
+        // 常规
+        cards[0].add(Ctl::AutoSwitch, (CARD_CTRL_X, ROW0 + 2.0, CHECK, CHECK));
+        cards[0].add(Ctl::NewTabLinks, (CARD_CTRL_X, ROW0 + 34.0, CHECK, CHECK));
+        cards[0].add(Ctl::BookmarkBar, (CARD_CTRL_X, ROW0 + 64.0, 112.0, 20.0));
+        cards[0].add(Ctl::BookmarkAutoHide, (CARD_CTRL_X + 122.0, ROW0 + 64.0, 86.0, 20.0));
+        cards[0].add(Ctl::Engine, (CARD_CTRL_X, ROW0 + 96.0, ctrl_w, 26.0));
+        cards[0].add(Ctl::Homepage, (CARD_CTRL_X, ROW0 + 133.0, ctrl_w, 24.0));
+        // 缓存与下载。磁盘缓存大小的滑块、数据目录只在磁盘模式下出现：内存模式的缓存在内存里，
+        // 由页面引擎自适应，那一行改成一句说明
+        cards[1].add(Ctl::Cache, (CARD_CTRL_X, ROW0, ctrl_w, 26.0));
         if disk {
-            ctl.push((Ctl::Slider, at(1, (CARD_CTRL_X, ROW0 + 38.0, slider_w, 24.0))));
+            cards[1].add(Ctl::Slider, (CARD_CTRL_X, ROW0 + 38.0, slider_w, 24.0));
             // 数据目录：输入框 + 「浏览…」，摆在滑块和下载目录之间，和下载目录那一行同样的摆法
-            ctl.push((Ctl::DataDir, at(1, (CARD_CTRL_X, ROW0 + 71.0, flex_w, 24.0))));
-            ctl.push((Ctl::DataBrowse, at(1, (card_w - CARD_PAD - SIDE_W, ROW0 + 70.0, SIDE_W, 26.0))));
+            cards[1].add(Ctl::DataDir, (CARD_CTRL_X, ROW0 + 71.0, flex_w, 24.0));
+            cards[1].add(Ctl::DataBrowse, (card_w - CARD_PAD - SIDE_W, ROW0 + 70.0, SIDE_W, 26.0));
         }
+        cards[1].add(Ctl::DownloadDir, (CARD_CTRL_X, ROW0 + 71.0 + below_data, flex_w, 24.0));
+        cards[1].add(Ctl::Browse, (card_w - CARD_PAD - SIDE_W, ROW0 + 70.0 + below_data, SIDE_W, 26.0));
+        cards[1].add(Ctl::AskDownload, (CARD_PAD, ROW0 + 106.0 + below_data, inner, 20.0));
+        // 滑块右边的「1 GB」；内存模式下「缓存大小」那一行的说明；数据目录下面的一句说明
+        let slider_label = cards[1].text((card_w - CARD_PAD - SIDE_W, ROW0 + 40.0, SIDE_W, 20.0));
+        let note_cache = cards[1].text((CARD_CTRL_X, ROW0 + 41.0, ctrl_w, 20.0));
+        let note_data = cards[1].text((CARD_PAD, ROW0 + 100.0, inner, 20.0));
+        // 浏览器标识
+        cards[2].add(Ctl::Ua, (CARD_CTRL_X, ROW0, ua_w, 26.0));
+        if custom {
+            cards[2].add(Ctl::UaCustom, (card_w - CARD_PAD - UA_CUSTOM_W, ROW0 + 2.0, UA_CUSTOM_W, 22.0));
+        }
+        cards[2].add(Ctl::UaSites, (CARD_PAD, ROW0 + 60.0, inner, ua_h));
+        let label_ua = cards[2].text((CARD_PAD, ROW0 + 34.0, inner, 20.0));
+        let note_ua = cards[2].text((CARD_PAD, ROW0 + 60.0 + ua_h + 8.0, inner, 34.0));
+        // 广告过滤
+        cards[3].add(Ctl::AdblockEnabled, (CARD_PAD, ROW0, inner, 20.0));
+        cards[3].add(Ctl::AdblockSubs, (SUBS_CTRL_X, ROW0 + 31.0, (card_w - SUBS_CTRL_X - CARD_PAD).max(40.0), 24.0));
+        cards[3].add(Ctl::AdblockRules, (CARD_PAD, ROW0 + 64.0, 150.0, 28.0));
+        cards[3].add(Ctl::AdblockUpdate, (CARD_PAD + 158.0, ROW0 + 64.0, 90.0, 28.0));
+        cards[3].add(Ctl::AdblockTypeImage, (CARD_PAD, type_row1_y, type_col_w, 20.0));
+        cards[3].add(Ctl::AdblockTypeScript, (CARD_PAD + type_col_w, type_row1_y, type_col_w, 20.0));
+        cards[3].add(Ctl::AdblockTypeMedia, (CARD_PAD, type_row2_y, type_col_w, 20.0));
+        cards[3].add(Ctl::AdblockTypeOther, (CARD_PAD + type_col_w, type_row2_y, type_col_w, 20.0));
+        cards[3].add(Ctl::AdblockTypeHide, (CARD_PAD, type_row3_y, inner, 20.0));
+        cards[3].add(Ctl::AdblockWhitelist, (CARD_PAD, awl_y, inner, awl_h));
+        let label_subs = cards[3].text((CARD_PAD, ROW0 + 34.0, SUBS_CTRL_X - CARD_PAD - 8.0, 20.0));
+        // 状态行在卡片里折行；几份订阅各出一个错时一个错占一行起
+        let status_ad = cards[3].text((CARD_PAD, ROW0 + 98.0, inner, 20.0 + status_extra));
+        let note_ad = cards[3].text((CARD_PAD, ROW0 + 120.0 + status_extra, inner, 20.0));
+        let label_types = cards[3].text((CARD_PAD, types_label_y, inner, 20.0));
+        let label_awl = cards[3].text((CARD_PAD, awl_label_y, inner, 20.0));
+        let note_awl = cards[3].text((CARD_PAD, note_awl_y, inner, 34.0));
+        // 隐私与性能
+        cards[4].add(Ctl::TabSleep, (CARD_CTRL_X, ROW0, ctrl_w, 26.0));
+        cards[4].add(Ctl::PersistCookies, (CARD_PAD, ROW0 + 70.0, inner, 20.0));
+        cards[4].add(Ctl::PersistLocalstorage, (CARD_PAD, ROW0 + 100.0, inner, 20.0));
+        cards[4].add(Ctl::HistoryEnabled, (CARD_PAD, ROW0 + 130.0, inner, 20.0));
+        cards[4].add(Ctl::Whitelist, (CARD_PAD, ROW0 + 186.0, inner, wl_h));
+        cards[4].add(Ctl::Blacklist, (CARD_PAD, bl_sites_y, inner, bl_h));
+        cards[4].add(Ctl::BlacklistKeep, (CARD_PAD, bl_keep_y, inner, 20.0));
+        let note_sleep = cards[4].text((CARD_PAD, ROW0 + 32.0, inner, 34.0));
+        let label_wl = cards[4].text((CARD_PAD, ROW0 + 160.0, inner, 20.0));
+        let note_wl = cards[4].text((CARD_PAD, ROW0 + 186.0 + wl_h + 8.0, inner, 34.0));
+        let label_bl = cards[4].text((CARD_PAD, bl_label_y, inner, 20.0));
+        let note_bl = cards[4].text((CARD_PAD, note_bl_y, inner, 34.0));
+
+        // ---- 卡片多高、在哪儿 ----
+        let heights: [f32; 5] = std::array::from_fn(|i| cards[i].height());
+        let gaps = [CARD_GAP, CARD_GAP, CARD_GAP, CARD_GAP, FORM_BOTTOM];
+        let (ys, content_h) = stack_cards(&heights, &gaps);
+        let scroll = self.scroll.borrow().offset();
+        // 卡片里的位置 → 内容区坐标（算上滚动）。`i` 是第几张卡片
+        let at = |i: usize, r: Rect| (CARD_X + r.0, ys[i] - scroll + r.1, r.2, r.3);
+        let mut ctl = Vec::new();
+        for (i, card) in cards.iter().enumerate() {
+            ctl.extend(card.ctl.iter().map(|(c, r)| (*c, at(i, *r))));
+        }
+        // 底栏上的两个按钮不在卡片里
+        ctl.push((Ctl::Save, (w - FOOTER_EDGE - BTN_W, h - FOOTER_H + 11.0, BTN_W, BTN_H)));
+        ctl.push((Ctl::Cancel, (w - FOOTER_EDGE - BTN_W - 8.0 - BTN_W, h - FOOTER_H + 11.0, BTN_W, BTN_H)));
         Layout {
             view: (0.0, 0.0, w, (h - FOOTER_H).max(0.0)),
             content_h,
-            cards,
+            cards: std::array::from_fn(|i| at(i, (0.0, 0.0, card_w, heights[i]))),
             ctl,
-            slider_label: at(1, (card_w - CARD_PAD - SIDE_W, ROW0 + 40.0, SIDE_W, 20.0)),
-            note_cache: at(1, (CARD_CTRL_X, ROW0 + 41.0, ctrl_w, 20.0)),
-            note_data: at(1, (CARD_PAD, ROW0 + 100.0, inner, 20.0)),
-            label_ua: at(2, (CARD_PAD, ROW0 + 34.0, inner, 20.0)),
-            note_ua: at(2, (CARD_PAD, ROW0 + 60.0 + ua_h + 8.0, inner, 34.0)),
-            label_subs: at(3, (CARD_PAD, ROW0 + 34.0, SUBS_CTRL_X - CARD_PAD - 8.0, 20.0)),
-            status_ad: at(3, (CARD_PAD, ROW0 + 98.0, inner, 20.0 + status_extra)),
+            slider_label: at(1, slider_label),
+            note_cache: at(1, note_cache),
+            note_data: at(1, note_data),
+            label_ua: at(2, label_ua),
+            note_ua: at(2, note_ua),
+            label_subs: at(3, label_subs),
+            status_ad: at(3, status_ad),
             status_lines,
-            note_ad: at(3, (CARD_PAD, ROW0 + 120.0 + status_extra, inner, 20.0)),
-            label_types: at(3, (CARD_PAD, types_label_y, inner, 20.0)),
-            label_awl: at(3, (CARD_PAD, awl_label_y, inner, 20.0)),
-            note_awl: at(3, (CARD_PAD, note_awl_y, inner, 34.0)),
-            note_sleep: at(4, (CARD_PAD, ROW0 + 32.0, inner, 34.0)),
-            label_wl: at(4, (CARD_PAD, ROW0 + 160.0, inner, 20.0)),
-            note_wl: at(4, (CARD_PAD, ROW0 + 186.0 + wl_h + 8.0, inner, 34.0)),
-            label_bl: at(4, (CARD_PAD, bl_label_y, inner, 20.0)),
-            note_bl: at(4, (CARD_PAD, note_bl_y, inner, 34.0)),
+            note_ad: at(3, note_ad),
+            label_types: at(3, label_types),
+            label_awl: at(3, label_awl),
+            note_awl: at(3, note_awl),
+            note_sleep: at(4, note_sleep),
+            label_wl: at(4, label_wl),
+            note_wl: at(4, note_wl),
+            label_bl: at(4, label_bl),
+            note_bl: at(4, note_bl),
         }
     }
 }
@@ -863,7 +934,12 @@ impl SettingsPanel {
     /// 广告过滤卡片里的状态行按 `width`（卡片里去掉留白的宽度）折成的几行，每行都不超过它。
     /// 更新出错时是「地址：原因」，一行放不下；以前照直画，冲出卡片的右缘
     fn status_lines(&self, width: f32) -> Vec<String> {
-        self.status_wrap.borrow_mut().lines(&Self::adblock_status(), width, self.text_scale())
+        self.status_wrap.borrow_mut().lines(&self.status_text(), width, self.text_scale())
+    }
+
+    /// 状态行此刻的文字：自检顶上去的优先（见 [`testing::force_status`]），平时是真状态
+    fn status_text(&self) -> String {
+        self.forced_status.borrow().clone().unwrap_or_else(Self::adblock_status)
     }
 
     /// 广告过滤卡片里那一行状态
@@ -1091,16 +1167,40 @@ fn draw_slider(p: &Painter, r: Rect, pos: f32) {
     p.stroke_circle(x, cy, THUMB - 0.75, 1.5, ACCENT);
 }
 
-/// 左上角对齐、自动换行的说明文字（最多两行）
+/// 一行的文字：在自己的矩形里放不下就截成「…」，所以文字出不了这个矩形
+fn draw_text(p: &Painter, r: Rect, text: &str, px: f32, bold: bool, color: gfx::Color, align: u8) {
+    p.text_in(&p.ellipsis(text, r.2, px), r, px, bold, color, align);
+}
+
+/// 左上角对齐、自动换行的说明文字。只画矩形里放得下的行数（34 高两行、20 高一行）：
+/// 文字出不了自己的矩形，矩形在卡片里，文字就在卡片里
 fn draw_note(p: &Painter, r: Rect, text: &str) {
-    for (i, line) in wrap_text(p, text, r.2, NOTE_PX).into_iter().take(2).enumerate() {
-        p.text(&line, r.0, r.1 + i as f32 * 15.0, NOTE_PX, false, NOTE);
+    let fits = (r.3 / NOTE_LINE_H).max(0.0).floor() as usize;
+    for (i, line) in wrap_text(p, text, r.2, NOTE_PX).into_iter().take(fits).enumerate() {
+        p.text(&line, r.0, r.1 + i as f32 * NOTE_LINE_H, NOTE_PX, false, NOTE);
     }
 }
 
-/// 一行的标签：和右边的控件在同一行，左缘贴卡片里的留白
-fn row_label(p: &Painter, card_x: f32, ctl: Rect, text: &str) {
-    p.text_in(text, (card_x + CARD_PAD, ctl.1 + ctl.3 / 2.0 - 10.0, CARD_CTRL_X - CARD_PAD - 8.0, 20.0), PX, false, TEXT, Canvas::LEFT);
+/// 一行标签的矩形：和右边的控件在同一行，左缘贴卡片里的留白，宽到控件列前面 8
+fn row_label_rect(card_x: f32, ctl: Rect) -> Rect {
+    (card_x + CARD_PAD, ctl.1 + ctl.3 / 2.0 - 10.0, CARD_CTRL_X - CARD_PAD - 8.0, 20.0)
+}
+
+/// 画出来的一行文字（见 [`draw_text`]）。[`SettingsPanel::lines`] 把表单里的都列出来：画的时候照它画，
+/// 检查排版的时候照它量
+struct Line {
+    text: String,
+    at: Rect,
+    px: f32,
+    bold: bool,
+    color: gfx::Color,
+    align: u8,
+}
+
+impl Line {
+    fn draw(&self, p: &Painter) {
+        draw_text(p, self.at, &self.text, self.px, self.bold, self.color, self.align);
+    }
 }
 
 /// 浏览器标识下拉此刻显示的标题
@@ -1132,103 +1232,78 @@ impl SettingsPanel {
         let form = *self.form.borrow();
         let hover = self.hover.get();
         let r = |ctl: Ctl| lay.rect(ctl).unwrap_or_default();
-        let (x0, x1, x2) = (lay.cards[0].0, lay.cards[1].0, lay.cards[2].0);
         p.fill((0.0, 0.0, body.2, body.3), WHITE);
         p.clip(lay.view);
-        for (card, title) in lay.cards.iter().zip(TITLES) {
-            p.fill_round(*card, 8.0, CARD_BG);
-            p.stroke_round(*card, 8.0, CARD_BORDER);
-            p.text_in(title, (card.0 + CARD_PAD, card.1 + 10.0, 240.0, 20.0), PX, true, HEADER, Canvas::LEFT);
+        for card in lay.cards {
+            p.fill_round(card, 8.0, CARD_BG);
+            p.stroke_round(card, 8.0, CARD_BORDER);
         }
 
         // 常规
         draw_check(&p, r(Ctl::AutoSwitch), form.auto_switch, true);
-        row_label(&p, x0, r(Ctl::AutoSwitch), "打开新标签后自动切换");
         draw_check(&p, r(Ctl::NewTabLinks), form.new_tab_links, true);
-        row_label(&p, x0, r(Ctl::NewTabLinks), "点击收藏在新标签打开");
         // 收藏栏：两个复选框同一行；「显示收藏栏」关着时「自动隐藏」是灰的
         let (bar, auto) = (r(Ctl::BookmarkBar), r(Ctl::BookmarkAutoHide));
         draw_check(&p, (bar.0, bar.1 + 2.0, CHECK, CHECK), form.bookmark_bar, true);
-        p.text_in("显示收藏栏", (bar.0 + CHECK + 6.0, bar.1, bar.2 - CHECK - 6.0, bar.3), PX, false, TEXT, Canvas::LEFT);
+        draw_text(&p, (bar.0 + CHECK + 6.0, bar.1, bar.2 - CHECK - 6.0, bar.3), "显示收藏栏", PX, false, TEXT, Canvas::LEFT);
         draw_check(&p, (auto.0, auto.1 + 2.0, CHECK, CHECK), form.bookmark_auto_hide, form.bookmark_bar);
         let color = if form.bookmark_bar { TEXT } else { OFF };
-        p.text_in("自动隐藏", (auto.0 + CHECK + 6.0, auto.1, auto.2 - CHECK - 6.0, auto.3), PX, false, color, Canvas::LEFT);
-        row_label(&p, x0, r(Ctl::Engine), "搜索引擎");
+        draw_text(&p, (auto.0 + CHECK + 6.0, auto.1, auto.2 - CHECK - 6.0, auto.3), "自动隐藏", PX, false, color, Canvas::LEFT);
         draw_popup(&p, r(Ctl::Engine), ["必应", "百度"][form.engine.min(1)], hover == Some(Ctl::Engine));
-        row_label(&p, x0, r(Ctl::Homepage), "主页（新标签页）");
         self.draw_field(&p, self.homepage.get(), r(Ctl::Homepage), "about:start 或任意网址");
 
         // 缓存与下载
-        row_label(&p, x1, r(Ctl::Cache), "缓存模式");
         draw_popup(&p, r(Ctl::Cache), ["内存（重启清空）", "磁盘（保留登录态）"][form.cache.min(1)], hover == Some(Ctl::Cache));
         if form.cache == 1 {
-            row_label(&p, x1, r(Ctl::Slider), "磁盘缓存大小");
             draw_slider(&p, r(Ctl::Slider), slider_pos(form.quota_mb));
-            p.text_in(&quota_label(form.quota_mb), lay.slider_label, PX, false, TEXT, Canvas::RIGHT);
-            // 数据目录：页面引擎把磁盘缓存和站点数据（登录态）都放在里面，不想放系统盘就换到别的盘。
-            // 设置里的目录这次启动没用上的话，下面那句说明换成警告
-            row_label(&p, x1, r(Ctl::DataDir), "数据目录");
+            // 数据目录：页面引擎把磁盘缓存和站点数据（登录态）都放在里面，不想放系统盘就换到别的盘
             self.draw_field(&p, self.data_dir.get(), r(Ctl::DataDir), &self.data_placeholder.borrow());
             draw_button(&p, r(Ctl::DataBrowse), "浏览…", hover == Some(Ctl::DataBrowse), false);
-            let (note, color) = if self.data_dir_broken.get() { (DATA_WARN, WARN) } else { (DATA_NOTE, NOTE) };
-            p.text_in(&p.ellipsis(note, lay.note_data.2, NOTE_PX), lay.note_data, NOTE_PX, false, color, Canvas::LEFT);
-        } else {
-            // 内存模式没有可设的上限：这一行不放滑块，写明缓存在内存里、由页面引擎自适应
-            row_label(&p, x1, lay.note_cache, "缓存大小");
-            p.text_in(&p.ellipsis(CACHE_NOTE, lay.note_cache.2, PX), lay.note_cache, PX, false, NOTE, Canvas::LEFT);
         }
-        row_label(&p, x1, r(Ctl::DownloadDir), "下载目录");
         self.draw_field(&p, self.download_dir.get(), r(Ctl::DownloadDir), "");
         draw_button(&p, r(Ctl::Browse), "浏览…", hover == Some(Ctl::Browse), false);
         draw_check_row(&p, r(Ctl::AskDownload), "每次下载前询问保存位置", form.ask_download, true);
 
         // 浏览器标识
-        row_label(&p, x2, r(Ctl::Ua), "报给网站的名称");
         draw_popup(&p, r(Ctl::Ua), &ua_title(form.ua), hover == Some(Ctl::Ua));
         if let Some(rc) = lay.rect(Ctl::UaCustom) {
             self.draw_field(&p, self.ua_custom.get(), rc, "版本");
         }
-        p.text_in("兼容站点", lay.label_ua, PX, false, TEXT, Canvas::LEFT);
         self.ua_sites.draw(&p, r(Ctl::UaSites));
-        draw_note(&p, lay.note_ua, "兼容站点自动使用系统标识（解决 Cloudflare 验证）；其余站点按上方标识");
 
         // 广告过滤
         draw_check_row(&p, r(Ctl::AdblockEnabled), "启用广告过滤", form.adblock_enabled, true);
-        p.text_in("规则订阅", lay.label_subs, PX, false, TEXT, Canvas::LEFT);
         self.draw_field(&p, self.adblock_subs.get(), r(Ctl::AdblockSubs), "");
         draw_button(&p, r(Ctl::AdblockRules), "编辑自定义规则…", hover == Some(Ctl::AdblockRules), false);
         draw_button(&p, r(Ctl::AdblockUpdate), "更新规则", hover == Some(Ctl::AdblockUpdate), false);
-        // 状态行在卡片里折行；几份订阅各出一个错时一个错占一行起
-        let status = self.status_lines(lay.status_ad.2);
-        for (i, line) in status.iter().enumerate() {
-            p.text_in(line, (lay.status_ad.0, lay.status_ad.1 + i as f32 * STATUS_LINE_H, lay.status_ad.2, 20.0), PX, false, NOTE, Canvas::LEFT);
-        }
-        draw_note(&p, lay.note_ad, "规则更新后对新打开的标签生效");
-        p.text_in("过滤类型（不勾选的不拦截）", lay.label_types, PX, false, TEXT, Canvas::LEFT);
         draw_check_row(&p, r(Ctl::AdblockTypeImage), "图片", form.adblock_types.image, true);
         draw_check_row(&p, r(Ctl::AdblockTypeScript), "脚本", form.adblock_types.script, true);
         draw_check_row(&p, r(Ctl::AdblockTypeMedia), "音视频", form.adblock_types.media, true);
         draw_check_row(&p, r(Ctl::AdblockTypeOther), "其它请求", form.adblock_types.other, true);
         draw_check_row(&p, r(Ctl::AdblockTypeHide), "隐藏页面元素（广告位）", form.adblock_types.hide, true);
-        p.text_in("广告过滤白名单", lay.label_awl, PX, false, TEXT, Canvas::LEFT);
         self.adblock_whitelist.draw(&p, r(Ctl::AdblockWhitelist));
-        draw_note(&p, lay.note_awl, "这些站点不启用广告过滤（拦截和隐藏都不生效）；写域名即含子域名（如 bilibili.com）");
 
         // 隐私与性能
-        row_label(&p, lay.cards[4].0, r(Ctl::TabSleep), "后台标签休眠");
         draw_popup(&p, r(Ctl::TabSleep), lite_core::tab_sleep::label(form.tab_sleep_minutes), hover == Some(Ctl::TabSleep));
-        draw_note(&p, lay.note_sleep, "超过设定时长没看或内存紧张时释放页面内存，切回时重新加载；播放音视频的标签不会休眠");
         draw_check_row(&p, r(Ctl::PersistCookies), "内存模式加密保存 Cookie（重启后保持登录）", form.persist_cookies, true);
         draw_check_row(&p, r(Ctl::PersistLocalstorage), "内存模式加密保存 localStorage（重启后保留）", form.persist_localstorage, true);
         draw_check_row(&p, r(Ctl::HistoryEnabled), "记录浏览历史（地址与标题加密存储，可随时清空）", form.history_enabled, true);
-        p.text_in("清理白名单", lay.label_wl, PX, false, TEXT, Canvas::LEFT);
         self.whitelist.draw(&p, r(Ctl::Whitelist));
-        draw_note(&p, lay.note_wl, "清空历史 / 清除 Cookie 与缓存时保留这些域名；*. 开头包含所有子域名");
         // 历史黑名单：这些域名不记历史；保存时清已有记录，Cookie 是否保留由用户选
-        p.text_in("历史黑名单", lay.label_bl, PX, false, TEXT, Canvas::LEFT);
         self.blacklist.draw(&p, r(Ctl::Blacklist));
         draw_check_row(&p, r(Ctl::BlacklistKeep), "保留黑名单域名的 Cookie", form.blacklist_keep, true);
-        draw_note(&p, lay.note_bl, "黑名单域名永远不记录 / 不保留历史；保存时清除其已有历史。勾选则保留其 Cookie");
+
+        // 文字都只画在自己的矩形里（见文件开头）：一行的（卡片标题、行标签、小标题、几句一句的说明），
+        // 广告过滤的状态行（按卡片的宽度折好了的），折行的几段说明
+        for line in self.lines(&lay, &form) {
+            line.draw(&p);
+        }
+        for (i, line) in self.status_lines(lay.status_ad.2).iter().enumerate() {
+            p.text_in(line, (lay.status_ad.0, lay.status_ad.1 + i as f32 * STATUS_LINE_H, lay.status_ad.2, 20.0), PX, false, NOTE, Canvas::LEFT);
+        }
+        for (text, at) in self.notes(&lay) {
+            draw_note(&p, at, text);
+        }
 
         p.reset_clip();
         // 表单自己的滚动条
@@ -1243,6 +1318,84 @@ impl SettingsPanel {
         draw_button(&p, r(Ctl::Save), "保存", hover == Some(Ctl::Save), true);
         draw_button(&p, r(Ctl::Cancel), "取消", hover == Some(Ctl::Cancel), false);
     }
+
+    /// 表单里一行的文字（卡片标题、行标签、小标题、几句一句的说明）此刻的字和位置。
+    /// 画的时候照这个画，检查排版的时候照这个量，两边不会走样。
+    /// 控件自己带的字（复选框的文字、下拉里的字、输入框里的提示）不在这里：它们画在控件的矩形里
+    fn lines(&self, lay: &Layout, form: &Form) -> Vec<Line> {
+        let (left, right) = (Canvas::LEFT, Canvas::RIGHT);
+        let mut out = Vec::new();
+        for (card, title) in lay.cards.iter().zip(TITLES) {
+            line(&mut out, title, (card.0 + CARD_PAD, card.1 + 10.0, card.2 - CARD_PAD * 2.0, 20.0), PX, true, HEADER, left);
+        }
+        // 行标签：和右边的控件同一行。每张卡片的横坐标都一样；此刻没有的控件（内存模式下的滑块）自动跳过
+        let card_x = lay.cards[0].0;
+        for (ctl, text) in [
+            (Ctl::AutoSwitch, "打开新标签后自动切换"),
+            (Ctl::NewTabLinks, "点击收藏在新标签打开"),
+            (Ctl::Engine, "搜索引擎"),
+            (Ctl::Homepage, "主页（新标签页）"),
+            (Ctl::Cache, "缓存模式"),
+            (Ctl::Slider, "磁盘缓存大小"),
+            (Ctl::DataDir, "数据目录"),
+            (Ctl::DownloadDir, "下载目录"),
+            (Ctl::Ua, "报给网站的名称"),
+            (Ctl::TabSleep, "后台标签休眠"),
+        ] {
+            if let Some(r) = lay.rect(ctl) {
+                line(&mut out, text, row_label_rect(card_x, r), PX, false, TEXT, left);
+            }
+        }
+        if form.cache == 1 {
+            line(&mut out, quota_label(form.quota_mb), lay.slider_label, PX, false, TEXT, right);
+            // 数据目录下面的说明：设置里的目录这次启动没用上（见 shell::data_dir_fallback）的话是警告
+            let (note, color) = if self.data_dir_broken.get() { (DATA_WARN, WARN) } else { (DATA_NOTE, NOTE) };
+            line(&mut out, note, lay.note_data, NOTE_PX, false, color, left);
+        } else {
+            // 内存模式没有可设的上限：那一行不放滑块，写明缓存在内存里、由页面引擎自适应
+            line(&mut out, "缓存大小", row_label_rect(card_x, lay.note_cache), PX, false, TEXT, left);
+            line(&mut out, CACHE_NOTE, lay.note_cache, PX, false, NOTE, left);
+        }
+        // 小标题
+        for (at, text) in [
+            (lay.label_ua, "兼容站点"),
+            (lay.label_subs, "规则订阅"),
+            (lay.label_types, "过滤类型（不勾选的不拦截）"),
+            (lay.label_awl, "广告过滤白名单"),
+            (lay.label_wl, "清理白名单"),
+            (lay.label_bl, "历史黑名单"),
+        ] {
+            line(&mut out, text, at, PX, false, TEXT, left);
+        }
+        out
+    }
+
+    /// 折行的几段说明此刻的位置（字见 NOTE_*）。画和检查排版都用这一份
+    fn notes(&self, lay: &Layout) -> Vec<(&'static str, Rect)> {
+        vec![
+            (NOTE_UA, lay.note_ua),
+            (NOTE_AD, lay.note_ad),
+            (NOTE_AWL, lay.note_awl),
+            (NOTE_SLEEP, lay.note_sleep),
+            (NOTE_WL, lay.note_wl),
+            (NOTE_BL, lay.note_bl),
+        ]
+    }
+
+    /// 此刻排版里所有「只是文字」的地方和它们的字：一行的、折行的说明、广告过滤的状态行。
+    /// 和 [`Layout::ctl`] 合起来就是画在卡片里的全部东西——自检用来核对都收在各自的卡片里
+    fn texts(&self, lay: &Layout) -> Vec<(String, Rect)> {
+        let form = *self.form.borrow();
+        let mut out: Vec<(String, Rect)> = self.lines(lay, &form).into_iter().map(|l| (l.text, l.at)).collect();
+        out.extend(self.notes(lay).into_iter().map(|(text, r)| (format!("说明「{text}」"), r)));
+        out.push(("广告过滤的状态行".to_string(), lay.status_ad));
+        out
+    }
+}
+
+/// 往一列文字里加一行
+fn line(out: &mut Vec<Line>, text: impl Into<String>, at: Rect, px: f32, bold: bool, color: gfx::Color, align: u8) {
+    out.push(Line { text: text.into(), at, px, bold, color, align });
 }
 
 // ---- 鼠标 ----
@@ -1795,6 +1948,19 @@ pub mod testing {
     pub fn adblock_status() -> String {
         SettingsPanel::adblock_status()
     }
+
+    /// 顶掉广告过滤状态行的文字（None = 恢复真状态）并重排：试「地址：原因」折成好几行时卡片够不够高
+    pub fn force_status(text: Option<&str>) {
+        *panel().forced_status.borrow_mut() = text.map(str::to_string);
+        panel().relayout();
+    }
+
+    /// 此刻画在卡片里的文字和它们的位置（浮层坐标）：一行的、折行的说明、广告过滤的状态行。
+    /// 和 `layout().ctl` 合起来就是卡片里的全部东西，自检用来核对都收在各自的卡片里
+    pub fn texts() -> Vec<(String, (f32, f32, f32, f32))> {
+        let (Some(lay), Some((ox, oy))) = (layout(), origin()) else { return Vec::new() };
+        panel().texts(&lay).into_iter().map(|(text, r)| (text, (ox + r.0, oy + r.1, r.2, r.3))).collect()
+    }
 }
 
 #[cfg(test)]
@@ -1804,7 +1970,7 @@ mod tests {
     #[test]
     fn cards_stack_below_each_other_with_their_gaps() {
         let gaps = [CARD_GAP, CARD_GAP, FORM_BOTTOM];
-        let (ys, h) = stack_cards(&[100.0, 80.0, 50.0], &[0.0; 3], &gaps);
+        let (ys, h) = stack_cards(&[100.0, 80.0, 50.0], &gaps);
         assert_eq!(ys, vec![16.0, 128.0, 220.0]);
         assert_eq!(h, 274.0);
     }
@@ -1812,14 +1978,32 @@ mod tests {
     #[test]
     fn taller_cards_push_the_rest_down() {
         let gaps = [CARD_GAP, CARD_GAP, FORM_BOTTOM];
-        let (ys, h) = stack_cards(&[100.0, 80.0, 50.0], &[64.0, 0.0, 32.0], &gaps);
+        let (ys, h) = stack_cards(&[164.0, 80.0, 82.0], &gaps);
         assert_eq!(ys, vec![16.0, 192.0, 284.0]);
         assert_eq!(h, 370.0);
     }
 
     #[test]
     fn no_cards_leaves_only_the_top_margin() {
-        assert_eq!(stack_cards(&[], &[], &[]), (Vec::new(), FORM_TOP));
+        assert_eq!(stack_cards(&[], &[]), (Vec::new(), FORM_TOP));
+    }
+
+    /// 卡片的高度就是「最低的那样东西 + 下边的留白」：控件在最低处留得多一点，说明在最低处留得少一点
+    #[test]
+    fn a_card_is_exactly_as_tall_as_its_lowest_content() {
+        assert_eq!(CardContent::default().height(), CARD_BOTTOM);
+        let mut c = CardContent::default();
+        c.add(Ctl::Engine, (170.0, 36.0, 216.0, 26.0));
+        assert_eq!(c.height(), 36.0 + 26.0 + CARD_BOTTOM);
+        // 说明比控件低：卡片到说明的下沿为止
+        c.text((14.0, 80.0, 300.0, 34.0));
+        assert_eq!(c.height(), 80.0 + 34.0 + NOTE_BOTTOM);
+        // 再加一段不那么低的文字，卡片不变
+        c.text((14.0, 20.0, 300.0, 20.0));
+        assert_eq!(c.height(), 80.0 + 34.0 + NOTE_BOTTOM);
+        // 又加了一个更低的控件
+        c.add(Ctl::Homepage, (170.0, 200.0, 216.0, 24.0));
+        assert_eq!(c.height(), 200.0 + 24.0 + CARD_BOTTOM);
     }
 
     #[test]
@@ -1843,17 +2027,187 @@ mod tests {
         assert_eq!(wrap_with("", 150.0, width_of), Vec::<String>::new());
     }
 
+    // ---- 排版规矩的检查：把各种状态都排一遍 ----
+
+    /// 一轮排版检查的「状态」。抽屉最窄 440（窗口最窄 560 时它也这么宽），往宽了随便拉
+    #[derive(Clone, Copy, Debug)]
+    struct State {
+        width: f32,
+        /// 0 内存 / 1 磁盘
+        cache: usize,
+        /// 浏览器标识选了「自定义版本…」
+        custom: bool,
+        /// 四个站点列表各放几个短域名（折成 1 到 5 行）
+        items: usize,
+        /// 状态行是一句长出错（折成好几行）
+        long_status: bool,
+        /// 数据目录这次启动没用上，那一句说明换成更长的警告
+        broken_dir: bool,
+    }
+
+    const PLAIN: State = State { width: 440.0, cache: 0, custom: false, items: 1, long_status: false, broken_dir: false };
+
+    /// 更新出错时的状态行：一行放不下
+    const LONG_STATUS: &str =
+        "⚠ http://127.0.0.1:1/a-deliberately-long-subscription-address.example.com/rules.txt：由于目标计算机积极拒绝，无法连接。 (os error 10061)";
+
+    /// 要扫的所有状态：宽度 × 缓存模式 × 自定义版本 × 站点列表的条数 ×（短状态、好目录 / 长状态、坏目录）
+    fn states() -> Vec<State> {
+        let mut out = Vec::new();
+        for width in [440.0, 520.0, 700.0, 1100.0] {
+            for cache in [0, 1] {
+                for custom in [false, true] {
+                    for items in [0, 1, 4, 9, 14, 30] {
+                        out.push(State { width, cache, custom, items, long_status: false, broken_dir: false });
+                        out.push(State { width, cache, custom, items, long_status: true, broken_dir: true });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 按状态摆好一个面板，排好版
+    fn laid_out(s: State) -> (SettingsPanel, Layout) {
+        let p = SettingsPanel::new();
+        {
+            let mut f = p.form.borrow_mut();
+            f.cache = s.cache;
+            f.ua = if s.custom { Preset::Custom(0).index() } else { 0 };
+        }
+        p.data_dir_broken.set(s.broken_dir);
+        *p.forced_status.borrow_mut() = s.long_status.then(|| LONG_STATUS.to_string());
+        // 站点列表按它将来的宽度折行：先摆到那么宽的地方
+        let inner = s.width - CARD_X * 2.0 - CARD_PAD * 2.0;
+        for list in [&p.ua_sites, &p.whitelist, &p.blacklist, &p.adblock_whitelist] {
+            list.set_value((0..s.items).map(|i| format!("site{i}.example.com")).collect());
+            list.move_to((0.0, 0.0, inner, 1000.0), Scale(1.0), (0.0, 0.0, inner, 1000.0));
+        }
+        let lay = p.compute(s.width, 900.0);
+        (p, lay)
+    }
+
+    /// `r` 整个在 `card` 里
+    fn within(r: Rect, card: Rect) -> bool {
+        r.0 >= card.0 - 0.5 && r.0 + r.2 <= card.0 + card.2 + 0.5 && r.1 >= card.1 - 0.5 && r.1 + r.3 <= card.1 + card.3 + 0.5
+    }
+
+    /// 两个矩形有没有碰到
+    fn overlap(a: Rect, b: Rect) -> bool {
+        a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+    }
+
+    /// 排版规矩一：每样东西都在自己的卡片里——控件、一行的文字、折行的说明，哪种状态都一样
     #[test]
-    fn a_wrapped_status_line_makes_the_adblock_card_taller() {
-        assert_eq!(card_heights(1, 1, 1, 1, 1, false).1, [0.0, 0.0, 0.0, 0.0, BLACKLIST_SECTION_H]);
-        // 没有行数（状态还不知道）也按一行算，卡片不会变矮
-        assert_eq!(card_heights(1, 1, 1, 1, 0, false).1, [0.0, 0.0, 0.0, 0.0, BLACKLIST_SECTION_H]);
-        assert_eq!(card_heights(1, 1, 1, 1, 3, false).1, [0.0, 0.0, 0.0, 2.0 * STATUS_LINE_H, BLACKLIST_SECTION_H]);
-        // 磁盘模式：只有「缓存与下载」长高（数据目录那一块），别的卡片不受影响
-        assert_eq!(card_heights(1, 1, 1, 1, 3, true).1, [0.0, DATA_SECTION_H, 0.0, 2.0 * STATUS_LINE_H, BLACKLIST_SECTION_H]);
-        // 广告过滤白名单多一行，广告过滤卡跟着长高
-        let tall = card_heights(1, 1, 1, 2, 1, false).1;
-        assert_eq!(tall[3], site_list::height(2) - site_list::height(1));
+    fn every_card_holds_its_own_content_whatever_the_state() {
+        for s in states() {
+            let (p, lay) = laid_out(s);
+            for (ctl, r) in lay.ctl.iter().filter(|(c, _)| !matches!(c, Ctl::Save | Ctl::Cancel)) {
+                assert!(lay.cards.iter().any(|card| within(*r, *card)), "{s:?}：{ctl:?} {r:?} 出了卡片");
+            }
+            for (text, r) in p.texts(&lay) {
+                assert!(lay.cards.iter().any(|card| within(r, *card)), "{s:?}：「{text}」{r:?} 出了卡片");
+            }
+        }
+    }
+
+    /// 规矩一的另一半：卡片的底边正好在最低的那样东西下面。留白多了空一大块，少了就是文字顶出边框
+    #[test]
+    fn every_card_ends_right_below_its_lowest_content() {
+        for s in states() {
+            let (p, lay) = laid_out(s);
+            let texts = p.texts(&lay);
+            for (i, card) in lay.cards.iter().enumerate() {
+                let (mut ctl, mut text): (f32, f32) = (0.0, 0.0);
+                for (_, r) in lay.ctl.iter().filter(|(_, r)| within(*r, *card)) {
+                    ctl = ctl.max(r.1 + r.3);
+                }
+                for (_, r) in texts.iter().filter(|(_, r)| within(*r, *card)) {
+                    text = text.max(r.1 + r.3);
+                }
+                let pad = if text > ctl { NOTE_BOTTOM } else { CARD_BOTTOM };
+                assert!(ctl > 0.0, "{s:?}：第 {i} 张卡片里没有控件");
+                let bottom = card.1 + card.3;
+                assert!(
+                    (bottom - ctl.max(text) - pad).abs() < 0.5,
+                    "{s:?}：第 {i} 张卡片的底边离最低的内容 {}，应该是 {}",
+                    bottom - ctl.max(text),
+                    pad
+                );
+            }
+        }
+    }
+
+    /// 同一张卡片里谁也不压谁：控件和控件、控件和文字、文字和文字都不重叠。
+    /// 以前「广告过滤白名单」下面的说明伸出了卡片、压到下一张卡片的顶边，这一条就该拦下
+    #[test]
+    fn nothing_in_a_card_overlaps_anything_else() {
+        for s in states() {
+            let (p, lay) = laid_out(s);
+            let mut things: Vec<(String, Rect)> = lay.ctl.iter().filter(|(c, _)| !matches!(c, Ctl::Save | Ctl::Cancel)).map(|(c, r)| (format!("{c:?}"), *r)).collect();
+            things.extend(p.texts(&lay));
+            for a in 0..things.len() {
+                for b in a + 1..things.len() {
+                    let ((ta, ra), (tb, rb)) = (&things[a], &things[b]);
+                    assert!(!overlap(*ra, *rb), "{s:?}：「{ta}」{ra:?} 压到了「{tb}」{rb:?}");
+                }
+            }
+        }
+    }
+
+    /// 排版规矩二：文字在自己的矩形里放得下。折行的说明折出来的行数不超出矩形的高度（多出来的行画不出来）；
+    /// 一行的文字不用截就放得下（截了信息就少了）。抽屉拉到最窄也得成立
+    #[test]
+    fn text_fits_the_rect_it_is_drawn_in() {
+        crate::gfx::startup();
+        let width_of = |t: &str, px: f32| gfx::text_width(t, Font::ui(px));
+        for s in states() {
+            let (p, lay) = laid_out(s);
+            let form = *p.form.borrow();
+            for (text, r) in p.notes(&lay) {
+                let lines = wrap_with(text, r.2, |t| width_of(t, NOTE_PX));
+                assert!(lines.len() as f32 * NOTE_LINE_H <= r.3 + 0.5, "{s:?}：说明「{text}」要折 {} 行，矩形只有 {} 高", lines.len(), r.3);
+            }
+            for line in p.lines(&lay, &form) {
+                let w = width_of(&line.text, line.px);
+                assert!(w <= line.at.2 + 0.5, "{s:?}：「{}」量出来 {w} 宽，矩形只有 {} 宽（要被截成「…」）", line.text, line.at.2);
+            }
+            for line in p.status_lines(lay.status_ad.2) {
+                let w = width_of(&line, PX);
+                assert!(w <= lay.status_ad.2 + 0.5, "{s:?}：状态行「{line}」量出来 {w} 宽，卡片里只有 {} 宽", lay.status_ad.2);
+            }
+        }
+    }
+
+    /// 哪张卡片里的东西多了，就只有它长高：磁盘模式多出数据目录那一块、状态行多折几行、站点列表多几行
+    #[test]
+    fn only_the_card_whose_content_grew_gets_taller() {
+        let plain = laid_out(PLAIN).1;
+        let others_unchanged = |lay: &Layout, grown: usize| {
+            for i in 0..5 {
+                if i != grown {
+                    assert_eq!(lay.cards[i].3, plain.cards[i].3, "第 {i} 张卡片的内容没变，不该长高");
+                }
+            }
+            // 表单长出来的正是这一张卡片长出来的
+            let grew = lay.cards[grown].3 - plain.cards[grown].3;
+            assert!((lay.content_h - plain.content_h - grew).abs() < 0.5);
+        };
+        let disk = laid_out(State { cache: 1, ..PLAIN }).1;
+        assert_eq!(disk.cards[1].3, plain.cards[1].3 + DATA_SECTION_H);
+        others_unchanged(&disk, 1);
+        let long = laid_out(State { long_status: true, ..PLAIN }).1;
+        assert!(long.status_lines >= 3, "测试用的状态行要折成不止一行（{}）", long.status_lines);
+        assert_eq!(long.cards[3].3, plain.cards[3].3 + STATUS_LINE_H * (long.status_lines - 1) as f32);
+        others_unchanged(&long, 3);
+        // 只给「兼容站点」塞 14 条：只有浏览器标识卡长高，长出来的正是多出来的那几行
+        let (p, _) = laid_out(PLAIN);
+        p.ua_sites.set_value((0..14).map(|i| format!("site{i}.example.com")).collect());
+        let lay = p.compute(PLAIN.width, 900.0);
+        let more = site_list::height(p.ua_sites.rows()) - site_list::height(1);
+        assert!(more > 0.0, "14 条要折成不止一行");
+        assert_eq!(lay.cards[2].3, plain.cards[2].3 + more);
+        others_unchanged(&lay, 2);
     }
 
     #[test]
@@ -1974,7 +2328,7 @@ mod tests {
             assert!((r.0 - card.0 - CARD_PAD).abs() < 0.5 && (card.0 + card.2 - CARD_PAD - r.0 - r.2).abs() < 0.5);
             assert_eq!(r.3, 24.0);
         }
-        assert_eq!(lay.content_h, 1420.0);
+        assert_eq!(lay.content_h, 1457.0);
         // 拉宽到 700：卡片 660，站点列表 632
         let wide = p.compute(700.0, h);
         assert!(wide.cards.iter().all(|c| (c.2 - 660.0).abs() < 0.5));

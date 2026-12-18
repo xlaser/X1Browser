@@ -246,6 +246,8 @@ Windows 壳的每个面板都有一趟自检（`crates/shell-windows/examples/*_
 `data_dir_selftest` 分两趟、各跑各的：不带参数看设置里的数据目录是不是真被用上（引擎的数据落在那儿、默认目录下没留东西）；
 `--unusable` 看目录用不了时有没有退回默认目录、右下角和设置里有没有说明。
 release 版（`cargo build --release -p shell-windows --examples`）跑出来是同一套结果。
+改了 Windows 设置面板的排版（加控件、加说明）之后跑 `cargo test -p shell-windows --lib settings_panel`：里面有一组把宽度、缓存模式、
+站点列表行数、状态行长短都排一遍的检查（每样东西都收在卡片里、谁也不压谁、文字放得下）。macOS 上编不了这个壳，要到 Windows 上跑。
 自检给窗口的鼠标、键盘消息是投递 / 发送的，不是真实输入：系统怎么处理真实输入（消息的先后、悬停和「离开」
 通知）只有真窗口上才看得全。碰到「自检全过、真鼠标却不灵」，用调试版带环境变量启动
 （PowerShell 里先 `$env:LITE_LOG_MOUSE = 1` 再 `.\start-windows.ps1`，Git Bash 里 `LITE_LOG_MOUSE=1 ./start-windows.sh`；都选「运行（调试版）」），窗口过程收到的鼠标消息会原样打在终端上

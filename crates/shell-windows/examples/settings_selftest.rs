@@ -7,7 +7,8 @@
 //! 站点列表编辑框 1–5 行自适应、录入去重和规范化、下方的卡片跟着下移、缩回后复位。
 //! 另外是 Windows 版自己的：复选框 / 下拉 / 滑块 / 「浏览…」的操作；保存写进设置并马上生效、取消不写、
 //! 回车保存；滚出滚动区的输入控件藏起来；「更新规则」从本机回环地址上的服务器下载（不联外网）；
-//! 更新出错时状态行（地址加原因）在卡片里折行、卡片长高，换回能用的地址再缩回去。
+//! 更新出错时状态行（地址加原因）在卡片里折行、卡片长高，换回能用的地址再缩回去；
+//! 每种状态下每样东西都收在各自的卡片里（控件、一行的文字、折行的说明、状态行）。
 //!
 //! 选目录的对话框不弹（`auto_pick`），下拉不真弹菜单（`select`）。
 
@@ -103,6 +104,20 @@ fn scroll_to_top() {
     }
 }
 
+/// 滚轮一路向下滚到底：滚到位置不再变为止。表单多高都可能，不按固定格数滚
+fn scroll_to_end() {
+    let (bx, by, bw, bh) = body();
+    let spot = (bx + bw - 10.0, by + bh / 2.0);
+    for _ in 0..60 {
+        let before = sp::scroll_offset();
+        ov::wheel(spot.0, spot.1, -120);
+        support::run_for(30);
+        if sp::scroll_offset() == before {
+            return;
+        }
+    }
+}
+
 /// 滚动表单，直到某个控件整个落在滚动区里（底栏会挡住滚到它下面的控件，得先滚进来）
 fn scroll_into_view(ctl: Ctl) {
     let (bx, by, bw, bh) = body();
@@ -154,6 +169,42 @@ fn card_of(ctl: Ctl) -> usize {
         Ctl::Ua | Ctl::UaCustom | Ctl::UaSites => 2,
         Ctl::AdblockEnabled | Ctl::AdblockSubs | Ctl::AdblockRules | Ctl::AdblockUpdate => 3,
         _ => 4,
+    }
+}
+
+/// 排版里的东西都收在各自的卡片里：控件、一行的文字、折行的说明、状态行（底栏的「保存 / 取消」不在卡片里）。
+/// 有出去的就说是谁。和单元测试里 `every_card_holds_its_own_content…` 那一组是同一条规矩，
+/// 这里是在真窗口、真宽度、真的状态行上再核一遍
+fn inside_cards() -> Result<(), String> {
+    let lay = layout();
+    // 排版是内容区的坐标，文字的位置（sp::texts）是浮层坐标：都换成浮层坐标再比
+    let (bx, by, _, _) = body();
+    let at_overlay = |r: (f32, f32, f32, f32)| (bx + r.0, by + r.1, r.2, r.3);
+    let cards: Vec<(f32, f32, f32, f32)> = lay.cards.iter().map(|c| at_overlay(*c)).collect();
+    let within = |r: (f32, f32, f32, f32), c: (f32, f32, f32, f32)| {
+        r.0 >= c.0 - 0.5 && r.0 + r.2 <= c.0 + c.2 + 0.5 && r.1 >= c.1 - 0.5 && r.1 + r.3 <= c.1 + c.3 + 0.5
+    };
+    let mut things: Vec<(String, (f32, f32, f32, f32))> =
+        lay.ctl.iter().filter(|(c, _)| !matches!(c, Ctl::Save | Ctl::Cancel)).map(|(c, r)| (format!("{c:?}"), at_overlay(*r))).collect();
+    things.extend(sp::texts());
+    for (what, r) in things {
+        if !cards.iter().any(|c| within(r, *c)) {
+            return Err(format!("「{what}」{r:?} 出了卡片"));
+        }
+    }
+    for pair in lay.cards.windows(2) {
+        if pair[1].1 < pair[0].1 + pair[0].3 {
+            return Err(format!("卡片压到了下一张：{pair:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// 核一遍「都收在卡片里」；没过的话在断言里说出是谁出去了
+fn check_inside(state: &str) -> bool {
+    match inside_cards() {
+        Ok(()) => check(true, format!("{state}：每样东西都收在各自的卡片里（控件、一行的文字、折行的说明、状态行）")),
+        Err(who) => check(false, format!("{state}：有东西出了卡片——{who}")),
     }
 }
 
@@ -251,6 +302,7 @@ fn main() {
     support::run_for(80);
     let lay = layout();
     check(lay.cards.iter().all(|c| (c.2 - 660.0).abs() < 0.5 && (c.0 - 20.0).abs() < 0.5), "卡片跟着拉宽到 660");
+    check_inside("拉宽到 700");
     check(COLUMN.iter().all(|c| in_column(*c, card_of(*c))), "拉宽后控件列右缘依旧对齐");
     check(subs_uses_space() && (lay.rect(Ctl::AdblockSubs).unwrap().2 - 560.0).abs() < 0.5, "拉宽后订阅输入框跟着变宽到 560");
     check(lay.rect(Ctl::UaSites).unwrap().2 == 632.0 && lay.rect(Ctl::Whitelist).unwrap().2 == 632.0, "站点列表宽 632");
@@ -259,6 +311,7 @@ fn main() {
     shell::resize_drawer(Drawer::Settings, 440.0);
     support::run_for(80);
     check(layout().cards.iter().all(|c| (c.2 - 400.0).abs() < 0.5), "缩回 440：卡片回到 400 宽");
+    check_inside("440 宽、内存模式");
 
     // ---- 4. 「自定义版本…」 ----
     sp::select(Ctl::Ua, 4);
@@ -329,6 +382,7 @@ fn main() {
         (card_h(1) - memory_card - 54.0).abs() < 0.5 && (lay.rect(Ctl::DownloadDir).unwrap().1 - memory_download - 54.0).abs() < 0.5 && (lay.cards[2].1 - memory_next - 54.0).abs() < 0.5,
         "卡片长高 54，下面的各行下移 54，再往下的卡片跟着下移",
     );
+    check_inside("磁盘模式");
     sp::select(Ctl::Cache, 0);
     support::run_for(40);
 
@@ -408,10 +462,7 @@ fn main() {
         check(sp::field_shown(Ctl::AdblockSubs), "「规则订阅」的输入框在滚动区里：显示着");
     }
     let spot = sp::center_of(Ctl::Engine).expect("搜索引擎下拉的位置");
-    for _ in 0..14 {
-        ov::wheel(spot.0, spot.1, -120);
-    }
-    support::run_for(80);
+    scroll_to_end();
     let lay = layout();
     check((sp::scroll_offset() - (lay.content_h - lay.view.3)).abs() < 0.5, format!("滚轮一路向下：滚到底（{}）", sp::scroll_offset() as i32));
     let shown = !sp::field_shown(Ctl::Homepage) && !sp::field_shown(Ctl::DownloadDir) && !sp::field_shown(Ctl::AdblockSubs);
@@ -437,10 +488,7 @@ fn main() {
             support::run_for(60);
             let dragged = sp::scroll_offset();
             check(dragged > 0.0, format!("拖滚动条：表单跟着滚（{}）", dragged as i32));
-            for _ in 0..14 {
-                ov::wheel(x, y, -120);
-            }
-            support::run_for(60);
+            scroll_to_end();
             let bottom = sp::scroll_offset();
             check(bottom > dragged, format!("再滚到底（{bottom}）"));
             // 窗口拉高（要 1100；屏幕不够高时系统只给到整个虚拟桌面那么高，显示缩放 125% 时就是这样）：
@@ -455,10 +503,7 @@ fn main() {
             ui::resize(1200.0, 800.0);
             support::wait(5_000, "窗口缩回来", || sp::layout().is_some_and(|lay| lay.view.3 <= before + 0.5));
             check(sp::thumb().is_some() && sp::scroll_offset() == lifted, "窗口缩回来：又能滚了，位置不变");
-            for _ in 0..14 {
-                ov::wheel(x, y, 120);
-            }
-            support::run_for(60);
+            scroll_to_top();
             check(sp::scroll_offset() == 0.0 && sp::field_shown(Ctl::Homepage), "回到顶部，后面照旧");
         }
         None => {
@@ -613,6 +658,7 @@ fn main() {
         "下面的卡片、表单总高跟着下移",
     );
     check((lay.note_ad.1 - lay.status_ad.1 - lay.status_ad.3 - 2.0).abs() < 0.5, "说明文字还紧跟在状态行下面");
+    check_inside("状态行折成两行");
     // 更新在后台线程里跑，结果回来靠轮询发现：发现了整张表单重排，白名单的输入控件（子窗口）跟着挪
     let in_place = |grown: f32| match (input_y0, sp::site_input_rect(WL), sp::site_input_spot(WL)) {
         (Some(before), Some(actual), Some(drawn)) => {
